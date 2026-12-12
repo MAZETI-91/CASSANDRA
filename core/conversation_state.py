@@ -18,8 +18,18 @@ ZERO hardcoded person names or specific user scenarios.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Sequence
+
+from continual_learning.user_profiles import name_tokens
+from core.attribution import (
+    Basis,
+    Stance,
+    StatementManner,
+    find_named_subject,
+    read_manner,
+    remark_parts,
+)
 
 _WS_RE = re.compile(r"\s+")
 
@@ -135,6 +145,9 @@ _ACTIVITY_PRED_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "lagi ngerjain proyek apa" asks for the activity instead of telling it
+_ASKED_VALUE_RE = re.compile(r"\b(?:apa|apaan|siapa|mana|berapa)\b", re.IGNORECASE)
+
 _EMOTION_PRED_RE = re.compile(
     r"\b(?:(?:lagi|sedang|masih|agak|terlihat|jadi)\s+)?(?P<val>(?:marah|ngambek|kesal|kesel|"
     r"sedih|kecewa|cemas|khawatir|takut|bingung|capek|cape|lelah|stres|stress|bete|tersinggung|"
@@ -144,7 +157,11 @@ _EMOTION_PRED_RE = re.compile(
 
 _RECIPROCAL_DISAGREEMENT_RE = re.compile(
     r"\b(?:(?:sekarang\s+|lagi\s+|sedang\s+|masih\s+)?(?:marahan|berantem|bertengkar|cekcok|"
-    r"selisih\s+paham|salah\s+paham|diem-dieman|diam-dieman|dingin|konflik|ada\s+masalah)|"
+    r"selisih\s+paham|salah\s+paham|diem-dieman|diam-dieman|konflik)|"
+    # A problem or a chill is only a quarrel when it is between people
+    r"(?:ada\s+masalah|dingin)\s+(?:sama|dengan|ama|ke)\s+(?:dia|aku|saya|gue|beliau|pacar\w*|mantan\w*|teman\w*|"
+    r"sahabat\w*|ibu\w*|mama\w*|ayah\w*|papa\w*|orang\s*tua\w*|adik\w*|kakak\w*|dosen\w*|bos\w*|(?-i:[A-Z][a-z]+))|"
+    r"(?:kita|kami|hubungan\w*|sikapnya)\s+(?:\w+\s+){0,2}(?:ada\s+masalah|dingin)|"
     r"having\s+a\s+(?:disagreement|argument|fight))\b",
     re.IGNORECASE,
 )
@@ -236,6 +253,9 @@ def _classify_predicate_attribute(pred_text: str) -> str:
     return "general_fact"
 
 
+_PLAIN_MANNER = StatementManner(Stance.FACT, Basis.FIRSTHAND, None, None)
+
+
 @dataclass
 class SemanticFact:
     """Grounded entity-attribute fact for the active conversation session."""
@@ -249,9 +269,21 @@ class SemanticFact:
     turn_index: int = 0
     status: str = "active"      # 'active' | 'superseded'
     superseded_by_turn: Optional[int] = None
+    manner: StatementManner = _PLAIN_MANNER
+
+    @property
+    def remark(self) -> str:
+        """When it happened and how sure the speaker sounded, for example "kemarin, dugaan"."""
+        manner = self.manner
+        parts = [manner.about_time] if manner.about_time and manner.about_time not in self.value else []
+        return ", ".join(parts + remark_parts(manner.stance, manner.basis, manner.heard_from))
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "stance": self.manner.stance.value,
+            "basis": self.manner.basis.value,
+            "heard_from": self.manner.heard_from,
+            "about_time": self.manner.about_time,
             "attribute": self.attribute,
             "value": self.value,
             "polarity": self.polarity,
@@ -335,6 +367,8 @@ class ConversationStateTracker:
         self._last_correction_note: Optional[str] = None
         self._ambiguous_pronoun_hint: Optional[str] = None
         self._chronology_notes: list[SemanticFact] = []
+        self._active_speaker: Optional[str] = None
+        self._manner = _PLAIN_MANNER
         self.reset()
 
     def reset(self) -> None:
@@ -476,6 +510,7 @@ class ConversationStateTracker:
                 confidence=confidence,
                 turn_index=self._turn_count,
                 status="active",
+                manner=_PLAIN_MANNER if source == "persistent_memory" else self._manner,
             )
         )
 
@@ -594,7 +629,7 @@ class ConversationStateTracker:
                 return None, True
 
         # 5. Unregistered capitalized single proper name in the current conversation
-        cap_match = re.fullmatch(r"[A-Z][a-zA-Z'\-]{1,22}", raw)
+        cap_match = re.fullmatch(r"[A-Z][a-zA-Z'\-]{1,22}(?: [A-Z][a-zA-Z'\-]{1,22})?", raw)
         if cap_match and raw.lower() not in {
             "aku", "saya", "gue", "kamu", "dia", "mereka", "kita", "kami",
             "bukan", "tapi", "tetapi", "sekarang", "kemarin", "nanti", "besok",
@@ -678,9 +713,14 @@ class ConversationStateTracker:
         known_people: Sequence[Any] = (),
         resolved_people: Sequence[Any] = (),
         retrieved_episodes: Sequence[Any] = (),
+        active_speaker: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Reconstruct deterministic working state from active session history + current turn."""
+        """Reconstruct deterministic working state from active session history + current turn.
+
+        ``active_speaker`` is who is talking now; the USER participant is always them.
+        """
         self.reset()
+        self._active_speaker = active_speaker
         # Hydrate resolved persistent entities first so canonical names & aliases are available
         for p in resolved_people:
             self._ensure_person_participant(p)
@@ -722,6 +762,7 @@ class ConversationStateTracker:
         self._turn_count += 1
         self._last_correction_note = None
         self._ambiguous_pronoun_hint = None
+        turn_manner = self._manner = read_manner(text)
 
         # Explicit topic reset clears transient working state cleanly (never touches SQLite!)
         if _TOPIC_RESET_RE.search(text):
@@ -885,6 +926,8 @@ class ConversationStateTracker:
         if not correction_handled:
             clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if len(c.strip()) >= 3]
             for clause in clauses:
+                manner = read_manner(clause)
+                self._manner = replace(manner, about_time=manner.about_time or turn_manner.about_time)
                 self._extract_clause_roles(
                     clause,
                     known_people=known_people,
@@ -917,8 +960,16 @@ class ConversationStateTracker:
         has_first_person = bool(_FIRST_PERSON_SUBJECT_RE.search(clause))
         has_pronoun = bool(_THIRD_PERSON_PRONOUN_RE.search(clause))
 
+        # A name CASSANDRA has not stored yet is still a subject: "Cici marah sama aku"
+        new_name = None if clause_people else find_named_subject(clause)
+
         subject_eid: Optional[str] = None
-        if len(clause_people) == 1 and not has_first_person:
+        if new_name is not None:
+            if name_tokens(new_name) & name_tokens(self._active_speaker):
+                subject_eid = "user"
+            else:
+                subject_eid, _ = self._resolve_subject_token(new_name, known_people=())
+        elif len(clause_people) == 1 and not has_first_person:
             subject_eid = clause_people[0].entity_id
             self._register_active_third_party(subject_eid)
         elif has_first_person and not clause_people and not has_pronoun:
@@ -983,7 +1034,7 @@ class ConversationStateTracker:
             )
 
         am = _ACTIVITY_PRED_RE.search(clause)
-        if am:
+        if am and not _ASKED_VALUE_RE.search(am.group("val")):
             val = _normalize_predicate_for_entity(
                 am.group("val"), subject_is_user=(subject_eid == "user"), target_ref=target_ref
             )
@@ -1118,12 +1169,15 @@ class ConversationStateTracker:
             for f in user_part.active_facts():
                 prefix = "BUKAN " if (f.polarity == "negated" and not f.value.lower().startswith("bukan")) else ""
                 corr_tag = " [koreksi pengguna]" if f.source == "explicit_user_correction" else ""
-                user_bullets.append(f"- {prefix}{f.value}{corr_tag}.")
+                remark = f" ({f.remark})" if f.remark else ""
+                user_bullets.append(f"- {prefix}{f.value}{remark}{corr_tag}.")
         for pl in self._user_plans:
             if pl.get("status") == "active":
                 user_bullets.append(f"- Rencana pengguna: {pl['description']}.")
         if user_bullets:
             lines.append("USER:")
+            if self._active_speaker:
+                lines.append(f"- Pembicara aktif: {self._active_speaker}.")
             lines.extend(user_bullets[:5])
 
         # 2. THIRD-PARTY participants
@@ -1150,7 +1204,7 @@ class ConversationStateTracker:
                 src_note = (
                     " (diklarifikasi pengguna)"
                     if f.source == "explicit_user_correction"
-                    else " (menurut pengguna)"
+                    else f" (menurut pengguna{'; ' + f.remark if f.remark else ''})"
                 )
                 lines.append(f"- {prefix}{f.value}{src_note}.")
 

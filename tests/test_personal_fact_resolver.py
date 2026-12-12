@@ -219,12 +219,12 @@ def test_8_conflicting_name_memories_protected_and_clarified(tmp_path: Path) -> 
     conn.execute(
         """
         INSERT INTO memory_items (
-            memory_id, category, memory_key, memory_value,
+            profile_id, memory_id, category, memory_key, memory_value,
             source_request_id, confidence, importance,
             created_at, updated_at, last_accessed_at, expires_at,
             status, extraction_method, privacy_class, content_hash
         )
-        VALUES (?, 'profile', 'profile.name', 'Budi', 'req-c2', 0.92, 0.85, ?, ?, NULL, NULL, 'active', 'rule_structured', 'personal_local', 'hash-conflict-2')
+        VALUES ('user_owner', ?, 'profile', 'profile.name', 'Budi', 'req-c2', 0.92, 0.85, ?, ?, NULL, NULL, 'active', 'rule_structured', 'personal_local', 'hash-conflict-2')
         """,
         ("mem-conflict-budi", now_iso, now_iso),
     )
@@ -291,12 +291,12 @@ def test_10_and_11_resolver_ignores_expired_and_policy_prohibited_memories(
     conn.execute(
         """
         INSERT INTO memory_items (
-            memory_id, category, memory_key, memory_value,
+            profile_id, memory_id, category, memory_key, memory_value,
             source_request_id, confidence, importance,
             created_at, updated_at, last_accessed_at, expires_at,
             status, extraction_method, privacy_class, content_hash
         )
-        VALUES (?, 'profile', 'profile.name', 'sk-secretkey123456789012345', 'req-bad', 0.99, 0.99, ?, ?, NULL, NULL, 'active', 'manual', 'personal_local', 'hash-bad-secret')
+        VALUES ('user_owner', ?, 'profile', 'profile.name', 'sk-secretkey123456789012345', 'req-bad', 0.99, 0.99, ?, ?, NULL, NULL, 'active', 'manual', 'personal_local', 'hash-bad-secret')
         """,
         ("mem-bad-secret", now_iso, now_iso),
     )

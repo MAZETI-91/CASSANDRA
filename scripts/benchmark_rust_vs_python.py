@@ -148,10 +148,10 @@ def benchmark_size(
             conn.executemany(
                 """
                 INSERT INTO memory_items (
-                    memory_id, category, memory_key, memory_value, content_hash, source_request_id,
+                    profile_id, memory_id, category, memory_key, memory_value, content_hash, source_request_id,
                     confidence, importance, created_at, updated_at, last_accessed_at,
                     expires_at, status, extraction_method, privacy_class
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (

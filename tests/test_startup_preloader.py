@@ -222,7 +222,7 @@ def test_startup_full_8_stages_responsive_gui_native_thread_single_warmup_and_in
         engine=engine,
         memory_manager=mgr,
         greeting_engine=greeter,
-        session_id="sess-startup-1",
+        session=mgr.profiles.start_session(mgr.active_profile.profile_id),
         config={"startup": {"warmup_max_tokens": 8, "dynamic_greeting_enabled": True}},
         gpu_probe=lambda: (6144.0, 2100.0, 4044.0),
     )
@@ -327,7 +327,7 @@ def test_startup_failure_recovery_retry_without_duplicate_server(
         engine=engine,
         memory_manager=mgr,
         greeting_engine=greeter,
-        session_id="sess-retry-1",
+        session=mgr.profiles.start_session(mgr.active_profile.profile_id),
         gpu_probe=lambda: (6144.0, 2000.0, 4144.0),
     )
 
@@ -379,7 +379,7 @@ def test_startup_cancel_during_startup_leaves_no_orphan_server(
         engine=engine,
         memory_manager=mgr,
         greeting_engine=greeter,
-        session_id="sess-cancel-1",
+        session=mgr.profiles.start_session(mgr.active_profile.profile_id),
         gpu_probe=lambda: (6144.0, 1000.0, 5144.0),
     )
 

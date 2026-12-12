@@ -45,6 +45,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
+from continual_learning.social_memory import (
+    UNSPECIFIED_RELATIONSHIPS,
+    forget_contact,
+    move_contact,
+    note_owner_relationship,
+)
 from continual_learning.memory.memory_policy import (
     MemoryCategory,
     MemoryPolicy,
@@ -413,6 +419,7 @@ class EpisodeRecord:
     already_discussed: tuple[str, ...] = ()
     latest_development: Optional[str] = None
     uncertainty_notes: Optional[str] = None
+    attribution: Optional[str] = None  # StatementAttribution as JSON; None before M5.6
 
 
 @dataclass(frozen=True)
@@ -484,6 +491,20 @@ class EntityResolutionResult:
         return len(self.matched_people) == 1 and not self.ambiguous
 
 
+_SELECT_PERSON = (
+    "SELECT * FROM memory_people WHERE profile_id = active_profile() AND person_id = ?"
+)
+_SELECT_EPISODE = (
+    "SELECT * FROM memory_episodes WHERE profile_id = active_profile() AND episode_id = ?"
+)
+_SELECT_THREAD = (
+    "SELECT * FROM memory_threads WHERE profile_id = active_profile() AND thread_id = ?"
+)
+_SELECT_SENSITIVE = (
+    "SELECT * FROM memory_sensitive_records WHERE profile_id = active_profile() AND record_id = ?"
+)
+
+
 class LongitudinalMemoryStore:
     """Manages M5.2 longitudinal personal memory tables inside ``MemoryManager``'s DB."""
 
@@ -508,7 +529,14 @@ class LongitudinalMemoryStore:
     # ------------------------------------------------------------------
 
     def get_preferred_addressing_name(self) -> Optional[str]:
-        """Return ONLY the user's preferred/calling name — NEVER full legal name."""
+        """Return ONLY the user's preferred/calling name — NEVER full legal name.
+
+        The active profile record is authoritative; memories are a fallback for an
+        owner whose profile has no calling name yet.
+        """
+        profile_name = self._mm.active_profile.preferred_name
+        if profile_name:
+            return profile_name
         items = self._mm.list_memories(
             category=MemoryCategory.PROFILE.value,
             status=MemoryStatus.ACTIVE.value,
@@ -792,15 +820,19 @@ class LongitudinalMemoryStore:
         disambiguator: Optional[str] = None,
         source_request_id: Optional[str] = None,
         confidence: float = 0.85,
+        separate_from: Sequence[str] = (),
         now_utc: Optional[datetime] = None,
     ) -> tuple[PersonRecord, str]:
         """Create or update a person record cleanly with transition, alias provenance & disambiguation.
+
+        ``separate_from`` lists people known to be somebody else, whatever their name is.
 
         Returns ``(person_record, action)`` where ``action`` is ``'saved'``,
         ``'updated'``, or ``'transitioned'``.
         """
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
+        self._mm.require_persistence()
         clean_name = _clean_text(canonical_name, max_len=80)
         if not clean_name or len(clean_name) < 2:
             raise MemoryPolicyRejectedError("invalid_person_name", "Nama orang terlalu pendek.")
@@ -839,7 +871,8 @@ class LongitudinalMemoryStore:
 
         with self._mm._transaction() as conn:
             active_rows = conn.execute(
-                "SELECT * FROM memory_people WHERE status = 'active' ORDER BY last_mentioned_at DESC"
+                "SELECT * FROM memory_people "
+                "WHERE profile_id = active_profile() AND status = 'active' ORDER BY last_mentioned_at DESC"
             ).fetchall()
             active_people = [self._row_to_person(r) for r in active_rows]
 
@@ -847,7 +880,7 @@ class LongitudinalMemoryStore:
             for existing in active_people:
                 ex_names = {_norm_key(n) for n in existing.all_names}
                 name_overlap = (norm_name in ex_names) or bool(norm_aliases & ex_names)
-                if not name_overlap:
+                if not name_overlap or existing.person_id in separate_from:
                     continue
 
                 # Check disambiguators to prevent merging two distinct people with the same name
@@ -896,13 +929,13 @@ class LongitudinalMemoryStore:
                 conn.execute(
                     """
                     INSERT INTO memory_people (
-                        person_id, canonical_name, aliases_json, relationship_to_user,
+                        profile_id, person_id, canonical_name, aliases_json, relationship_to_user,
                         relationship_status, relationship_history_json, relevant_context_json,
                         disambiguator, first_mentioned_at, last_mentioned_at, confidence,
                         status, merged_into_person_id, source_request_id, created_at, updated_at,
                         preferred_reference, alias_provenance_json
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?)
+                    VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?)
                     """,
                     (
                         person_id,
@@ -924,10 +957,11 @@ class LongitudinalMemoryStore:
                     ),
                 )
                 row = conn.execute(
-                    "SELECT * FROM memory_people WHERE person_id = ?", (person_id,)
+                    _SELECT_PERSON, (person_id,)
                 ).fetchone()
                 person = self._row_to_person(row)
                 self._index_person_row(conn, person)
+                self._note_relationship(conn, person, previous=None, now_iso=now_iso)
                 return person, "saved"
 
             # Update existing matched person cleanly
@@ -998,7 +1032,7 @@ class LongitudinalMemoryStore:
                     confidence = ?,
                     source_request_id = COALESCE(?, source_request_id),
                     updated_at = ?
-                WHERE person_id = ?
+                WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (
                     json.dumps(merged_aliases, ensure_ascii=False),
@@ -1017,16 +1051,34 @@ class LongitudinalMemoryStore:
                 ),
             )
             row = conn.execute(
-                "SELECT * FROM memory_people WHERE person_id = ?", (matched.person_id,)
+                _SELECT_PERSON, (matched.person_id,)
             ).fetchone()
             person = self._row_to_person(row)
             self._index_person_row(conn, person)
+            if rel not in UNSPECIFIED_RELATIONSHIPS:
+                self._note_relationship(
+                    conn, person, previous=matched.relationship_to_user, now_iso=now_iso
+                )
             return person, action
+
+    def _note_relationship(
+        self, conn: sqlite3.Connection, person: PersonRecord, *, previous: Optional[str], now_iso: str
+    ) -> None:
+        """Record whose word the current relationship is, and close the one before it."""
+        note_owner_relationship(
+            conn,
+            contact_id=person.person_id,
+            previous=previous,
+            known_since=person.first_mentioned_at,
+            current=person.relationship_to_user,
+            now=now_iso,
+            used_device=self._mm.active_speaker.permissions.administer,
+        )
 
     def get_person(self, person_id: str) -> Optional[PersonRecord]:
         with self._mm._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM memory_people WHERE person_id = ?", (person_id,)
+                _SELECT_PERSON, (person_id,)
             ).fetchone()
             return self._row_to_person(row) if row is not None else None
 
@@ -1037,7 +1089,7 @@ class LongitudinalMemoryStore:
         search_query: Optional[str] = None,
         limit: int = 200,
     ) -> list[PersonRecord]:
-        clauses: list[str] = []
+        clauses: list[str] = ["profile_id = active_profile()"]
         params: list[Any] = []
         if status and status != "all":
             clauses.append("status = ?")
@@ -1050,13 +1102,12 @@ class LongitudinalMemoryStore:
                 "OR LOWER(relevant_context_json) LIKE ?)"
             )
             params.extend([like, like, like, like, like])
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
         with self._mm._transaction() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM memory_people
-                {where_sql}
+                WHERE {' AND '.join(clauses)}
                 ORDER BY last_mentioned_at DESC, updated_at DESC
                 LIMIT ?
                 """,
@@ -1085,7 +1136,7 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM memory_people WHERE person_id = ?", (person_id,)
+                _SELECT_PERSON, (person_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(f"Person {person_id!r} not found.")
@@ -1197,7 +1248,7 @@ class LongitudinalMemoryStore:
                     relevant_context_json = ?,
                     disambiguator = ?,
                     updated_at = ?
-                WHERE person_id = ?
+                WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (
                     new_name,
@@ -1214,9 +1265,13 @@ class LongitudinalMemoryStore:
                 ),
             )
             updated = self._row_to_person(
-                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (person_id,)).fetchone()
+                conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
             )
             self._index_person_row(conn, updated)
+            if relationship_to_user is not None:
+                self._note_relationship(
+                    conn, updated, previous=existing.relationship_to_user, now_iso=now_iso
+                )
             return updated
 
     def add_person_alias(
@@ -1292,8 +1347,8 @@ class LongitudinalMemoryStore:
 
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
-            p_row = conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)).fetchone()
-            d_row = conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (duplicate_id,)).fetchone()
+            p_row = conn.execute(_SELECT_PERSON, (primary_id,)).fetchone()
+            d_row = conn.execute(_SELECT_PERSON, (duplicate_id,)).fetchone()
             if p_row is None or d_row is None:
                 raise KeyError("Primary or duplicate person record not found.")
 
@@ -1346,7 +1401,7 @@ class LongitudinalMemoryStore:
                     first_mentioned_at = ?,
                     last_mentioned_at = ?,
                     updated_at = ?
-                WHERE person_id = ?
+                WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (
                     json.dumps(merged_aliases, ensure_ascii=False),
@@ -1361,16 +1416,19 @@ class LongitudinalMemoryStore:
                     primary_id,
                 ),
             )
+            move_contact(conn, duplicate_id, primary_id)
 
             # Re-link episode-people rows safely without PK conflict, recording moved links for unmerge
             ep_links = conn.execute(
-                "SELECT episode_id, role_in_episode FROM memory_episode_people WHERE person_id = ?",
+                "SELECT episode_id, role_in_episode FROM memory_episode_people "
+                "WHERE profile_id = active_profile() AND person_id = ?",
                 (duplicate_id,),
             ).fetchall()
             moved_ep_links: list[dict[str, str]] = []
             for link in ep_links:
                 already_on_primary = conn.execute(
-                    "SELECT 1 FROM memory_episode_people WHERE episode_id = ? AND person_id = ?",
+                    "SELECT 1 FROM memory_episode_people "
+                    "WHERE profile_id = active_profile() AND episode_id = ? AND person_id = ?",
                     (link["episode_id"], primary_id),
                 ).fetchone()
                 moved_ep_links.append(
@@ -1382,15 +1440,16 @@ class LongitudinalMemoryStore:
                 )
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode)
-                    VALUES (?, ?, ?)
+                    INSERT OR IGNORE INTO memory_episode_people (profile_id, episode_id, person_id, role_in_episode)
+                    VALUES (active_profile(), ?, ?, ?)
                     """,
                     (link["episode_id"], primary_id, link["role_in_episode"]),
                 )
-            conn.execute("DELETE FROM memory_episode_people WHERE person_id = ?", (duplicate_id,))
+            conn.execute("DELETE FROM memory_episode_people WHERE profile_id = active_profile() AND person_id = ?", (duplicate_id,))
 
             # Re-link ongoing/historical threads referencing duplicate_id
-            thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads").fetchall()
+            thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads "
+                "WHERE profile_id = active_profile()").fetchall()
             moved_thread_ids: list[str] = []
             for tr in thread_rows:
                 pids = [str(x) for x in _safe_json_list(tr["people_ids_json"])]
@@ -1402,7 +1461,8 @@ class LongitudinalMemoryStore:
                         if mapped not in updated_pids:
                             updated_pids.append(mapped)
                     conn.execute(
-                        "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? WHERE thread_id = ?",
+                        "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? "
+                        "WHERE profile_id = active_profile() AND thread_id = ?",
                         (json.dumps(updated_pids, ensure_ascii=False), now_iso, tr["thread_id"]),
                     )
 
@@ -1423,7 +1483,7 @@ class LongitudinalMemoryStore:
                     merged_into_person_id = ?,
                     merge_snapshot_json = ?,
                     updated_at = ?
-                WHERE person_id = ?
+                WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (primary_id, json.dumps(merge_snapshot, ensure_ascii=False), now_iso, duplicate_id),
             )
@@ -1437,7 +1497,7 @@ class LongitudinalMemoryStore:
             )
 
             merged_person = self._row_to_person(
-                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)).fetchone()
+                conn.execute(_SELECT_PERSON, (primary_id,)).fetchone()
             )
             self._index_person_row(conn, merged_person)
             return merged_person
@@ -1447,12 +1507,14 @@ class LongitudinalMemoryStore:
         with self._mm._transaction() as conn:
             if primary_id:
                 rows = conn.execute(
-                    "SELECT * FROM memory_people WHERE status = 'merged' AND merged_into_person_id = ? ORDER BY updated_at DESC",
+                    "SELECT * FROM memory_people "
+                    "WHERE profile_id = active_profile() AND status = 'merged' AND merged_into_person_id = ? ORDER BY updated_at DESC",
                     (primary_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM memory_people WHERE status = 'merged' ORDER BY updated_at DESC"
+                    "SELECT * FROM memory_people "
+                    "WHERE profile_id = active_profile() AND status = 'merged' ORDER BY updated_at DESC"
                 ).fetchall()
             return [self._row_to_person(r) for r in rows]
 
@@ -1464,7 +1526,7 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             m_row = conn.execute(
-                "SELECT * FROM memory_people WHERE person_id = ?", (merged_person_id,)
+                _SELECT_PERSON, (merged_person_id,)
             ).fetchone()
             if m_row is None:
                 raise KeyError(f"Person {merged_person_id!r} not found.")
@@ -1473,7 +1535,7 @@ class LongitudinalMemoryStore:
 
             primary_id = str(m_row["merged_into_person_id"])
             p_row = conn.execute(
-                "SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)
+                _SELECT_PERSON, (primary_id,)
             ).fetchone()
             if p_row is None:
                 raise KeyError(f"Primary person {primary_id!r} not found.")
@@ -1506,7 +1568,7 @@ class LongitudinalMemoryStore:
                     preferred_reference = ?,
                     alias_provenance_json = ?,
                     updated_at = ?
-                WHERE person_id = ?
+                WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (
                     json.dumps(remaining_aliases, ensure_ascii=False),
@@ -1524,19 +1586,21 @@ class LongitudinalMemoryStore:
                 if not ep_id:
                     continue
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode) VALUES (?, ?, ?)",
+                    "INSERT OR IGNORE INTO memory_episode_people (profile_id, episode_id, person_id, role_in_episode) VALUES (active_profile(), ?, ?, ?)",
                     (ep_id, merged_person_id, role),
                 )
                 if not link.get("was_already_on_primary", False):
                     conn.execute(
-                        "DELETE FROM memory_episode_people WHERE episode_id = ? AND person_id = ?",
+                        "DELETE FROM memory_episode_people "
+                        "WHERE profile_id = active_profile() AND episode_id = ? AND person_id = ?",
                         (ep_id, primary_id),
                     )
 
             # Restore thread links that originated from the unmerged record
             for th_id in snapshot.get("moved_thread_ids", []):
                 tr = conn.execute(
-                    "SELECT people_ids_json FROM memory_threads WHERE thread_id = ?",
+                    "SELECT people_ids_json FROM memory_threads "
+                    "WHERE profile_id = active_profile() AND thread_id = ?",
                     (th_id,),
                 ).fetchone()
                 if tr is None:
@@ -1545,7 +1609,8 @@ class LongitudinalMemoryStore:
                 if merged_person_id not in pids:
                     pids.append(merged_person_id)
                 conn.execute(
-                    "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? WHERE thread_id = ?",
+                    "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? "
+                    "WHERE profile_id = active_profile() AND thread_id = ?",
                     (json.dumps(pids, ensure_ascii=False), now_iso, th_id),
                 )
 
@@ -1557,15 +1622,15 @@ class LongitudinalMemoryStore:
                     merged_into_person_id = NULL,
                     merge_snapshot_json = NULL,
                     updated_at = ?
-                WHERE person_id = ?
+                WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (now_iso, merged_person_id),
             )
             restored = self._row_to_person(
-                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (merged_person_id,)).fetchone()
+                conn.execute(_SELECT_PERSON, (merged_person_id,)).fetchone()
             )
             updated_primary = self._row_to_person(
-                conn.execute("SELECT * FROM memory_people WHERE person_id = ?", (primary_id,)).fetchone()
+                conn.execute(_SELECT_PERSON, (primary_id,)).fetchone()
             )
             self._index_person_row(conn, restored)
             self._index_person_row(conn, updated_primary)
@@ -1575,7 +1640,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE memory_people SET status = 'archived', updated_at = ? WHERE person_id = ? AND status != 'deleted'",
+                "UPDATE memory_people SET status = 'archived', updated_at = ? "
+                "WHERE profile_id = active_profile() AND person_id = ? AND status != 'deleted'",
                 (now_iso, person_id),
             )
             if cur.rowcount:
@@ -1588,19 +1654,23 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE memory_people SET status = 'deleted', updated_at = ? WHERE person_id = ?",
+                "UPDATE memory_people SET status = 'deleted', updated_at = ? "
+                "WHERE profile_id = active_profile() AND person_id = ?",
                 (now_iso, person_id),
             )
             if cur.rowcount:
-                conn.execute("DELETE FROM memory_episode_people WHERE person_id = ?", (person_id,))
+                conn.execute("DELETE FROM memory_episode_people WHERE profile_id = active_profile() AND person_id = ?", (person_id,))
+                forget_contact(conn, person_id)
                 # Detach from ongoing/historical threads without deleting the threads themselves
-                thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads").fetchall()
+                thread_rows = conn.execute("SELECT thread_id, people_ids_json FROM memory_threads "
+                "WHERE profile_id = active_profile()").fetchall()
                 for tr in thread_rows:
                     pids = [str(x) for x in _safe_json_list(tr["people_ids_json"])]
                     if person_id in pids:
                         remaining_pids = [pid for pid in pids if pid != person_id]
                         conn.execute(
-                            "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? WHERE thread_id = ?",
+                            "UPDATE memory_threads SET people_ids_json = ?, updated_at = ? "
+                            "WHERE profile_id = active_profile() AND thread_id = ?",
                             (json.dumps(remaining_pids, ensure_ascii=False), now_iso, tr["thread_id"]),
                         )
                 self._sync_fts(conn, entity_id=person_id, entity_type="person", title="", body="", is_searchable=False)
@@ -1861,8 +1931,8 @@ class LongitudinalMemoryStore:
             """
             SELECT p.person_id, p.canonical_name
             FROM memory_episode_people ep
-            JOIN memory_people p ON p.person_id = ep.person_id
-            WHERE ep.episode_id = ?
+            JOIN memory_people p ON p.person_id = ep.person_id AND p.profile_id = active_profile()
+            WHERE ep.profile_id = active_profile() AND ep.episode_id = ?
             """,
             (ep_id,),
         ).fetchall()
@@ -1941,6 +2011,7 @@ class LongitudinalMemoryStore:
             uncertainty_notes=(
                 row["uncertainty_notes"] if "uncertainty_notes" in keys else None
             ),
+            attribution=row["attribution_json"],
         )
 
     def _index_episode_row(self, conn: sqlite3.Connection, ep: EpisodeRecord) -> None:
@@ -1984,17 +2055,18 @@ class LongitudinalMemoryStore:
         created_at: Optional[str] = None,
     ) -> None:
         v_row = conn.execute(
-            "SELECT COALESCE(MAX(version_number), 0) FROM memory_episode_revisions WHERE episode_id = ?",
+            "SELECT COALESCE(MAX(version_number), 0) FROM memory_episode_revisions "
+            "WHERE profile_id = active_profile() AND episode_id = ?",
             (episode_id,),
         ).fetchone()
         next_ver = (int(v_row[0]) if v_row is not None else 0) + 1
         conn.execute(
             """
             INSERT INTO memory_episode_revisions (
-                revision_id, episode_id, version_number, change_type,
+                profile_id, revision_id, episode_id, version_number, change_type,
                 previous_summary, new_summary, previous_latest_development,
                 new_latest_development, reason, source_request_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(uuid.uuid4()),
@@ -2037,12 +2109,14 @@ class LongitudinalMemoryStore:
         already_discussed: Sequence[str] = (),
         latest_development: Optional[str] = None,
         uncertainty_notes: Optional[str] = None,
+        attribution: Optional[str] = None,
         now_utc: Optional[datetime] = None,
     ) -> tuple[EpisodeRecord, str]:
         """Store a concise structured episode summary (episode-scoped, non-clinical)."""
         import hashlib
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
+        self._mm.require_persistence()
         clean_summary = _clean_text(summary, max_len=480)
         if len(clean_summary) < 6:
             raise MemoryPolicyRejectedError("invalid_episode_summary", "Ringkasan cerita terlalu pendek.")
@@ -2136,7 +2210,7 @@ class LongitudinalMemoryStore:
                 idem_row = conn.execute(
                     """
                     SELECT * FROM memory_episodes
-                    WHERE idempotency_key = ? AND status != 'deleted'
+                    WHERE profile_id = active_profile() AND idempotency_key = ? AND status != 'deleted'
                     LIMIT 1
                     """,
                     (idem_key,),
@@ -2149,7 +2223,7 @@ class LongitudinalMemoryStore:
             dup_rows = conn.execute(
                 """
                 SELECT * FROM memory_episodes
-                WHERE status = 'active' AND topic = ?
+                WHERE profile_id = active_profile() AND status = 'active' AND topic = ?
                 ORDER BY updated_at DESC LIMIT 10
                 """,
                 (clean_topic,),
@@ -2163,16 +2237,16 @@ class LongitudinalMemoryStore:
             conn.execute(
                 """
                 INSERT INTO memory_episodes (
-                    episode_id, occurred_date, topic, summary, user_stated_feelings,
+                    profile_id, episode_id, occurred_date, topic, summary, user_stated_feelings,
                     user_intent, unresolved_context, importance, status,
                     source_request_id, confidence, created_at, updated_at,
                     extraction_provenance, requested_continuation, linked_thread_id,
                     persistence_status, idempotency_key, resolution_state,
                     background_context, key_facts_json, chronology_json,
                     user_perspective, user_concerns, already_discussed_json,
-                    latest_development, uncertainty_notes
+                    latest_development, uncertainty_notes, attribution_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ep_id,
@@ -2200,13 +2274,14 @@ class LongitudinalMemoryStore:
                     json.dumps(clean_discussed, ensure_ascii=False),
                     clean_latest,
                     clean_uncert,
+                    attribution,
                 ),
             )
             for pid in unique_pids:
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO memory_episode_people (episode_id, person_id, role_in_episode)
-                    VALUES (?, ?, 'involved')
+                    INSERT OR IGNORE INTO memory_episode_people (profile_id, episode_id, person_id, role_in_episode)
+                    VALUES (active_profile(), ?, ?, 'involved')
                     """,
                     (ep_id, pid),
                 )
@@ -2222,7 +2297,7 @@ class LongitudinalMemoryStore:
                 source_request_id=source_request_id,
                 created_at=now_iso,
             )
-            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (ep_id,)).fetchone()
+            row = conn.execute(_SELECT_EPISODE, (ep_id,)).fetchone()
             ep = self._hydrate_episode(conn, row)
             self._index_episode_row(conn, ep)
             return ep, "saved"
@@ -2246,6 +2321,7 @@ class LongitudinalMemoryStore:
         """Evolve an existing episode with a new development while preserving original context & history."""
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
+        self._mm.require_persistence()
         clean_dev = _clean_text(development_text, max_len=280)
         if len(clean_dev) < 4:
             raise MemoryPolicyRejectedError("invalid_development", "Ringkasan perkembangan terlalu pendek.")
@@ -2260,7 +2336,7 @@ class LongitudinalMemoryStore:
         dev_date = now_dt.date().isoformat()
 
         with self._mm._transaction() as conn:
-            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            row = conn.execute(_SELECT_EPISODE, (episode_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Episode {episode_id!r} not found.")
             existing = self._hydrate_episode(conn, row)
@@ -2311,7 +2387,7 @@ class LongitudinalMemoryStore:
                     extraction_provenance = ?,
                     importance = 'high',
                     updated_at = ?
-                WHERE episode_id = ?
+                WHERE profile_id = active_profile() AND episode_id = ?
                 """,
                 (
                     bg,
@@ -2341,7 +2417,7 @@ class LongitudinalMemoryStore:
                 created_at=now_iso,
             )
             updated_row = conn.execute(
-                "SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)
+                _SELECT_EPISODE, (episode_id,)
             ).fetchone()
             ep = self._hydrate_episode(conn, updated_row)
             self._index_episode_row(conn, ep)
@@ -2353,7 +2429,7 @@ class LongitudinalMemoryStore:
             rows = conn.execute(
                 """
                 SELECT * FROM memory_episode_revisions
-                WHERE episode_id = ?
+                WHERE profile_id = active_profile() AND episode_id = ?
                 ORDER BY version_number DESC
                 LIMIT ?
                 """,
@@ -2380,7 +2456,8 @@ class LongitudinalMemoryStore:
         """Link an episode to its ongoing conversation thread inside SQLite."""
         with self._mm._transaction() as conn:
             conn.execute(
-                "UPDATE memory_episodes SET linked_thread_id = ?, updated_at = ? WHERE episode_id = ?",
+                "UPDATE memory_episodes SET linked_thread_id = ?, updated_at = ? "
+                "WHERE profile_id = active_profile() AND episode_id = ?",
                 (thread_id, _utc_now_iso(), episode_id),
             )
 
@@ -2400,7 +2477,7 @@ class LongitudinalMemoryStore:
 
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
-            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            row = conn.execute(_SELECT_EPISODE, (episode_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Episode {episode_id!r} not found.")
             existing = self._hydrate_episode(conn, row)
@@ -2441,7 +2518,7 @@ class LongitudinalMemoryStore:
                 UPDATE memory_episodes
                 SET topic = ?, summary = ?, user_stated_feelings = ?, user_intent = ?,
                     unresolved_context = ?, importance = ?, status = ?, updated_at = ?
-                WHERE episode_id = ?
+                WHERE profile_id = active_profile() AND episode_id = ?
                 """,
                 (
                     new_topic,
@@ -2472,7 +2549,7 @@ class LongitudinalMemoryStore:
                     created_at=now_iso,
                 )
             updated = self._hydrate_episode(
-                conn, conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+                conn, conn.execute(_SELECT_EPISODE, (episode_id,)).fetchone()
             )
             self._index_episode_row(conn, updated)
             return updated
@@ -2480,7 +2557,7 @@ class LongitudinalMemoryStore:
     def mark_episode_resolved(self, episode_id: str, resolution_note: str = "") -> EpisodeRecord:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
-            row = conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+            row = conn.execute(_SELECT_EPISODE, (episode_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Episode {episode_id!r} not found.")
             existing = self._hydrate_episode(conn, row)
@@ -2492,7 +2569,7 @@ class LongitudinalMemoryStore:
                 """
                 UPDATE memory_episodes
                 SET status = 'resolved', summary = ?, unresolved_context = NULL, updated_at = ?
-                WHERE episode_id = ?
+                WHERE profile_id = active_profile() AND episode_id = ?
                 """,
                 (new_summary, now_iso, episode_id),
             )
@@ -2513,7 +2590,7 @@ class LongitudinalMemoryStore:
                     created_at=now_iso,
                 )
             updated = self._hydrate_episode(
-                conn, conn.execute("SELECT * FROM memory_episodes WHERE episode_id = ?", (episode_id,)).fetchone()
+                conn, conn.execute(_SELECT_EPISODE, (episode_id,)).fetchone()
             )
             self._index_episode_row(conn, updated)
             return updated
@@ -2522,7 +2599,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE memory_episodes SET status = 'archived', updated_at = ? WHERE episode_id = ?",
+                "UPDATE memory_episodes SET status = 'archived', updated_at = ? "
+                "WHERE profile_id = active_profile() AND episode_id = ?",
                 (now_iso, episode_id),
             )
             if cur.rowcount:
@@ -2534,7 +2612,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE memory_episodes SET status = 'deleted', updated_at = ? WHERE episode_id = ?",
+                "UPDATE memory_episodes SET status = 'deleted', updated_at = ? "
+                "WHERE profile_id = active_profile() AND episode_id = ?",
                 (now_iso, episode_id),
             )
             if cur.rowcount:
@@ -2551,7 +2630,7 @@ class LongitudinalMemoryStore:
         search_query: Optional[str] = None,
         limit: int = 100,
     ) -> list[EpisodeRecord]:
-        clauses: list[str] = []
+        clauses: list[str] = ["e.profile_id = active_profile()"]
         params: list[Any] = []
         join_sql = ""
 
@@ -2580,7 +2659,6 @@ class LongitudinalMemoryStore:
             )
             params.extend([like, like, like])
 
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
 
         with self._mm._transaction() as conn:
@@ -2588,7 +2666,7 @@ class LongitudinalMemoryStore:
                 f"""
                 SELECT e.* FROM memory_episodes e
                 {join_sql}
-                {where_sql}
+                WHERE {' AND '.join(clauses)}
                 ORDER BY e.updated_at DESC, e.occurred_date DESC
                 LIMIT ?
                 """,
@@ -2652,7 +2730,8 @@ class LongitudinalMemoryStore:
         if people_ids:
             placeholders = ",".join("?" for _ in people_ids)
             rows = conn.execute(
-                f"SELECT relationship_to_user FROM memory_people WHERE person_id IN ({placeholders})",
+                f"SELECT relationship_to_user FROM memory_people "
+                f"WHERE profile_id = active_profile() AND person_id IN ({placeholders})",
                 list(people_ids),
             ).fetchall()
             for r in rows:
@@ -2676,6 +2755,7 @@ class LongitudinalMemoryStore:
         """Create or update an ongoing conversation thread cleanly."""
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
+        self._mm.require_persistence()
         clean_title = _clean_text(title, max_len=120)
         clean_ctx = _clean_text(last_known_context, max_len=360)
         clean_topic = _clean_text(topic or "general", max_len=60).lower().replace(" ", "_")
@@ -2705,7 +2785,8 @@ class LongitudinalMemoryStore:
             )
 
             existing_rows = conn.execute(
-                "SELECT * FROM memory_threads WHERE status = 'ongoing' ORDER BY last_discussed_at DESC"
+                "SELECT * FROM memory_threads "
+                "WHERE profile_id = active_profile() AND status = 'ongoing' ORDER BY last_discussed_at DESC"
             ).fetchall()
             matched: Optional[ThreadRecord] = None
             title_tokens = set(_tokenize_fts(clean_title))
@@ -2727,12 +2808,12 @@ class LongitudinalMemoryStore:
                 conn.execute(
                     """
                     INSERT INTO memory_threads (
-                        thread_id, topic, title, people_ids_json, last_known_context,
+                        profile_id, thread_id, topic, title, people_ids_json, last_known_context,
                         already_explained_json, status, user_preference_mode,
                         sensitive_for_greeting, first_discussed_at, last_discussed_at,
                         source_request_id, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 'ongoing', ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (active_profile(), ?, ?, ?, ?, ?, ?, 'ongoing', ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -2751,7 +2832,7 @@ class LongitudinalMemoryStore:
                     ),
                 )
                 row = conn.execute(
-                    "SELECT * FROM memory_threads WHERE thread_id = ?", (thread_id,)
+                    _SELECT_THREAD, (thread_id,)
                 ).fetchone()
                 th = self._row_to_thread(row)
                 self._index_thread_row(conn, th)
@@ -2781,7 +2862,7 @@ class LongitudinalMemoryStore:
                     last_discussed_at = ?,
                     source_request_id = COALESCE(?, source_request_id),
                     updated_at = ?
-                WHERE thread_id = ?
+                WHERE profile_id = active_profile() AND thread_id = ?
                 """,
                 (
                     clean_title or matched.title,
@@ -2797,7 +2878,7 @@ class LongitudinalMemoryStore:
                 ),
             )
             row = conn.execute(
-                "SELECT * FROM memory_threads WHERE thread_id = ?", (matched.thread_id,)
+                _SELECT_THREAD, (matched.thread_id,)
             ).fetchone()
             th = self._row_to_thread(row)
             self._index_thread_row(conn, th)
@@ -2814,7 +2895,7 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         note = _clean_text(resolution_note, max_len=160)
         with self._mm._transaction() as conn:
-            row = conn.execute("SELECT * FROM memory_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            row = conn.execute(_SELECT_THREAD, (thread_id,)).fetchone()
             if row is None:
                 raise KeyError(f"Thread {thread_id!r} not found.")
             existing = self._row_to_thread(row)
@@ -2826,12 +2907,12 @@ class LongitudinalMemoryStore:
                 """
                 UPDATE memory_threads
                 SET status = 'resolved', last_known_context = ?, updated_at = ?
-                WHERE thread_id = ?
+                WHERE profile_id = active_profile() AND thread_id = ?
                 """,
                 (new_ctx, now_iso, thread_id),
             )
             updated = self._row_to_thread(
-                conn.execute("SELECT * FROM memory_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+                conn.execute(_SELECT_THREAD, (thread_id,)).fetchone()
             )
             self._index_thread_row(conn, updated)
 
@@ -2842,18 +2923,21 @@ class LongitudinalMemoryStore:
                         f"""
                         SELECT DISTINCT e.episode_id FROM memory_episodes e
                         JOIN memory_episode_people ep ON ep.episode_id = e.episode_id
-                        WHERE e.status = 'active' AND ep.person_id IN ({placeholders})
+                        WHERE e.profile_id = active_profile() AND e.status = 'active'
+                          AND ep.person_id IN ({placeholders})
                         """,
                         list(existing.people_ids),
                     ).fetchall()
                 else:
                     ep_rows = conn.execute(
-                        "SELECT episode_id FROM memory_episodes WHERE status = 'active' AND topic = ?",
+                        "SELECT episode_id FROM memory_episodes "
+                        "WHERE profile_id = active_profile() AND status = 'active' AND topic = ?",
                         (existing.topic,),
                     ).fetchall()
                 for er in ep_rows:
                     conn.execute(
-                        "UPDATE memory_episodes SET status = 'resolved', unresolved_context = NULL, updated_at = ? WHERE episode_id = ?",
+                        "UPDATE memory_episodes SET status = 'resolved', unresolved_context = NULL, updated_at = ? "
+                        "WHERE profile_id = active_profile() AND episode_id = ?",
                         (now_iso, er["episode_id"]),
                     )
             return updated
@@ -2862,7 +2946,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE memory_threads SET status = 'archived', updated_at = ? WHERE thread_id = ?",
+                "UPDATE memory_threads SET status = 'archived', updated_at = ? "
+                "WHERE profile_id = active_profile() AND thread_id = ?",
                 (now_iso, thread_id),
             )
             if cur.rowcount:
@@ -2874,7 +2959,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE memory_threads SET status = 'deleted', updated_at = ? WHERE thread_id = ?",
+                "UPDATE memory_threads SET status = 'deleted', updated_at = ? "
+                "WHERE profile_id = active_profile() AND thread_id = ?",
                 (now_iso, thread_id),
             )
             if cur.rowcount:
@@ -2897,7 +2983,7 @@ class LongitudinalMemoryStore:
                 """
                 UPDATE memory_threads
                 SET status = 'historical', updated_at = ?
-                WHERE status = 'ongoing' AND last_discussed_at < ?
+                WHERE profile_id = active_profile() AND status = 'ongoing' AND last_discussed_at < ?
                 """,
                 (now_iso, cutoff_iso),
             )
@@ -2909,20 +2995,19 @@ class LongitudinalMemoryStore:
         status: str = "ongoing",
         limit: int = 50,
     ) -> list[ThreadRecord]:
-        clauses: list[str] = []
+        clauses: list[str] = ["profile_id = active_profile()"]
         params: list[Any] = []
         if status and status != "all":
             clauses.append("status = ?")
             params.append(status)
         else:
             clauses.append("status != 'deleted'")
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
         with self._mm._transaction() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM memory_threads
-                {where_sql}
+                WHERE {' AND '.join(clauses)}
                 ORDER BY last_discussed_at DESC
                 LIMIT ?
                 """,
@@ -2990,6 +3075,7 @@ class LongitudinalMemoryStore:
         """
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
+        self._mm.require_persistence()
         rtype = (record_type or "").strip().lower()
         if rtype not in VALID_SENSITIVE_RECORD_TYPES:
             raise MemoryPolicyRejectedError(
@@ -3023,7 +3109,7 @@ class LongitudinalMemoryStore:
             existing = conn.execute(
                 """
                 SELECT record_id FROM memory_sensitive_records
-                WHERE status = 'active' AND record_type = ? AND LOWER(label) = LOWER(?)
+                WHERE profile_id = active_profile() AND status = 'active' AND record_type = ? AND LOWER(label) = LOWER(?)
                 LIMIT 1
                 """,
                 (rtype, clean_label),
@@ -3039,7 +3125,7 @@ class LongitudinalMemoryStore:
                         explicit_user_request = 1,
                         source_request_id = COALESCE(?, source_request_id),
                         updated_at = ?
-                    WHERE record_id = ?
+                    WHERE profile_id = active_profile() AND record_id = ?
                     """,
                     (encrypted_blob, scheme, source_request_id, now_iso, rec_id),
                 )
@@ -3048,10 +3134,10 @@ class LongitudinalMemoryStore:
                 conn.execute(
                     """
                     INSERT INTO memory_sensitive_records (
-                        record_id, record_type, label, encrypted_value, encryption_scheme,
+                        profile_id, record_id, record_type, label, encrypted_value, encryption_scheme,
                         explicit_user_request, source_request_id, status, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, 1, ?, 'active', ?, ?)
+                    VALUES (active_profile(), ?, ?, ?, ?, ?, 1, ?, 'active', ?, ?)
                     """,
                     (
                         rec_id,
@@ -3065,24 +3151,43 @@ class LongitudinalMemoryStore:
                     ),
                 )
             row = conn.execute(
-                "SELECT * FROM memory_sensitive_records WHERE record_id = ?", (rec_id,)
+                _SELECT_SENSITIVE, (rec_id,)
             ).fetchone()
             return self._row_to_sensitive_meta(row)
 
     def list_sensitive_records(self, *, include_deleted: bool = False) -> list[SensitiveRecordMeta]:
         """List metadata of encrypted sensitive records (NEVER returns plaintext)."""
-        where_sql = "" if include_deleted else "WHERE status = 'active'"
+        status_sql = "" if include_deleted else "AND status = 'active'"
         with self._mm._transaction() as conn:
             rows = conn.execute(
-                f"SELECT * FROM memory_sensitive_records {where_sql} ORDER BY updated_at DESC"
+                f"SELECT * FROM memory_sensitive_records WHERE profile_id = active_profile() "
+                f"{status_sql} ORDER BY updated_at DESC"
             ).fetchall()
             return [self._row_to_sensitive_meta(r) for r in rows]
 
     def reveal_sensitive_record(self, record_id: str) -> Optional[str]:
-        """Decrypt a single active sensitive record on explicit local demand."""
+        """Decrypt a single active record to show it, unless the speaker may not read it."""
+        if not self._mm.active_speaker.permissions.sensitive_records:
+            return None
+        return self._decrypt_sensitive_record(record_id)
+
+    def contains_sensitive_value(self, text: str) -> bool:
+        """Whether ``text`` would leak a stored value. Holds for every speaker."""
+        lowered = text.lower()
+        for meta in self.list_sensitive_records(include_deleted=False):
+            try:
+                value = self._decrypt_sensitive_record(meta.record_id)
+            except SensitiveCryptoUnavailableError:
+                continue
+            if value and value.lower() in lowered:
+                return True
+        return False
+
+    def _decrypt_sensitive_record(self, record_id: str) -> Optional[str]:
         with self._mm._transaction() as conn:
             row = conn.execute(
-                "SELECT encrypted_value, encryption_scheme FROM memory_sensitive_records WHERE record_id = ? AND status = 'active'",
+                "SELECT encrypted_value, encryption_scheme FROM memory_sensitive_records "
+                "WHERE profile_id = active_profile() AND record_id = ? AND status = 'active'",
                 (record_id,),
             ).fetchone()
             if row is None:
@@ -3093,13 +3198,18 @@ class LongitudinalMemoryStore:
             )
 
     def get_active_sensitive_value(self, record_type: str) -> Optional[tuple[str, str]]:
-        """Decrypt the most recent active record of ``record_type`` when directly needed."""
+        """Decrypt the most recent active record of ``record_type`` to show it to the speaker.
+
+        None as well when the speaker may not read vault data. See ``SpeakerPermissions``.
+        """
+        if not self._mm.active_speaker.permissions.sensitive_records:
+            return None
         with self._mm._transaction() as conn:
             row = conn.execute(
                 """
                 SELECT label, encrypted_value, encryption_scheme
                 FROM memory_sensitive_records
-                WHERE record_type = ? AND status = 'active'
+                WHERE profile_id = active_profile() AND record_type = ? AND status = 'active'
                 ORDER BY updated_at DESC
                 LIMIT 1
                 """,
@@ -3125,7 +3235,8 @@ class LongitudinalMemoryStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM memory_sensitive_records WHERE record_id = ? AND status = 'active'",
+                "SELECT * FROM memory_sensitive_records "
+                "WHERE profile_id = active_profile() AND record_id = ? AND status = 'active'",
                 (record_id,),
             ).fetchone()
             if row is None:
@@ -3148,12 +3259,12 @@ class LongitudinalMemoryStore:
                 """
                 UPDATE memory_sensitive_records
                 SET label = ?, encrypted_value = ?, encryption_scheme = ?, updated_at = ?
-                WHERE record_id = ?
+                WHERE profile_id = active_profile() AND record_id = ?
                 """,
                 (new_label, new_blob, new_scheme, now_iso, record_id),
             )
             updated = conn.execute(
-                "SELECT * FROM memory_sensitive_records WHERE record_id = ?", (record_id,)
+                _SELECT_SENSITIVE, (record_id,)
             ).fetchone()
             return self._row_to_sensitive_meta(updated)
 
@@ -3161,7 +3272,8 @@ class LongitudinalMemoryStore:
         """Permanently delete an encrypted sensitive record from local SQLite."""
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "DELETE FROM memory_sensitive_records WHERE record_id = ?",
+                "DELETE FROM memory_sensitive_records "
+                "WHERE profile_id = active_profile() AND record_id = ?",
                 (record_id,),
             )
             return cur.rowcount > 0
@@ -3169,7 +3281,9 @@ class LongitudinalMemoryStore:
     def delete_all_sensitive_records(self) -> int:
         """Permanently delete ALL sensitive records separately from normal memories."""
         with self._mm._transaction() as conn:
-            cur = conn.execute("DELETE FROM memory_sensitive_records")
+            cur = conn.execute(
+                "DELETE FROM memory_sensitive_records WHERE profile_id = active_profile()"
+            )
             return cur.rowcount
 
     def get_private_terms_for_sanitization(self) -> list[str]:
@@ -3186,6 +3300,10 @@ class LongitudinalMemoryStore:
         # User profile full/preferred names
         _add(self.get_full_name())
         _add(self.get_preferred_addressing_name())
+        # Every registered person's name is identity data, whoever is searching
+        for profile in self._mm.profiles.list_profiles(include_inactive=True):
+            for name in profile.known_names:
+                _add(name)
 
         # People names and aliases
         for p in self.list_people(status="active", limit=100):
@@ -3196,8 +3314,7 @@ class LongitudinalMemoryStore:
         # Decrypted sensitive values (used ONLY locally for outbound leak prevention)
         for meta in self.list_sensitive_records(include_deleted=False):
             try:
-                val = self.reveal_sensitive_record(meta.record_id)
-                _add(val)
+                _add(self._decrypt_sensitive_record(meta.record_id))
             except SensitiveCryptoUnavailableError:
                 pass
 
@@ -3228,7 +3345,12 @@ class LongitudinalMemoryStore:
                         """
                         SELECT entity_id, entity_type, bm25(memory_longitudinal_fts) AS rank
                         FROM memory_longitudinal_fts
-                        WHERE memory_longitudinal_fts MATCH ?
+                        WHERE memory_longitudinal_fts MATCH ? AND entity_id IN (
+                            SELECT person_id FROM memory_people WHERE profile_id = active_profile()
+                            UNION ALL
+                            SELECT episode_id FROM memory_episodes WHERE profile_id = active_profile()
+                            UNION ALL
+                            SELECT thread_id FROM memory_threads WHERE profile_id = active_profile())
                         ORDER BY rank ASC
                         LIMIT ?
                         """,
@@ -3245,14 +3367,16 @@ class LongitudinalMemoryStore:
             # Hydrate FTS hits
             for pid in matched_ids["person"][:limit]:
                 r = conn.execute(
-                    "SELECT * FROM memory_people WHERE person_id = ? AND status = 'active'", (pid,)
+                    "SELECT * FROM memory_people "
+                    "WHERE profile_id = active_profile() AND person_id = ? AND status = 'active'", (pid,)
                 ).fetchone()
                 if r is not None:
                     result["people"].append(self._row_to_person(r))
 
             for eid in matched_ids["episode"][:limit]:
                 r = conn.execute(
-                    "SELECT * FROM memory_episodes WHERE episode_id = ? AND status IN ('active', 'resolved')",
+                    "SELECT * FROM memory_episodes "
+                    "WHERE profile_id = active_profile() AND episode_id = ? AND status IN ('active', 'resolved')",
                     (eid,),
                 ).fetchone()
                 if r is not None:
@@ -3260,7 +3384,8 @@ class LongitudinalMemoryStore:
 
             for tid in matched_ids["thread"][:limit]:
                 r = conn.execute(
-                    "SELECT * FROM memory_threads WHERE thread_id = ? AND status IN ('ongoing', 'resolved', 'historical')",
+                    "SELECT * FROM memory_threads "
+                    "WHERE profile_id = active_profile() AND thread_id = ? AND status IN ('ongoing', 'resolved', 'historical')",
                     (tid,),
                 ).fetchone()
                 if r is not None:

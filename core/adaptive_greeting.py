@@ -27,6 +27,9 @@ from continual_learning.memory.memory_manager import (
     parse_iso_utc,
 )
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryStatus
+from continual_learning.user_profiles import name_tokens
+from core.identity import ActiveIdentity
+from core.social_profile import LISTENING, wants_listening
 
 logger = logging.getLogger(__name__)
 
@@ -179,8 +182,13 @@ class AdaptiveGreetingEngine:
         session_id: str,
         now_utc: Optional[datetime] = None,
         record_timestamp: bool = True,
+        ignore_cooldown: bool = False,
     ) -> GreetingResult:
-        """Produce at most one opening greeting for a new conversation session."""
+        """Produce at most one opening greeting for a new conversation session.
+
+        ``ignore_cooldown`` is for a change of speaker, where the new person must be
+        greeted as themselves no matter when they were last greeted.
+        """
         if session_id in self._greeted_sessions:
             return GreetingResult(
                 message="",
@@ -200,7 +208,7 @@ class AdaptiveGreetingEngine:
                 should_display=True,
             )
 
-        if self._is_in_cooldown(now_dt):
+        if not ignore_cooldown and self._is_in_cooldown(now_dt):
             self._greeted_sessions.add(session_id)
             return GreetingResult(
                 message=COOLDOWN_NEUTRAL_GREETING_ID,
@@ -218,7 +226,10 @@ class AdaptiveGreetingEngine:
             limit=100,
         )
 
-        name = self._extract_name(active_items)
+        name = (
+            self._manager.longitudinal.get_preferred_addressing_name()
+            or self._extract_name(active_items)
+        )
         salutation = f"Hai {name}!" if name else "Hai!"
 
         # Check explicit user preference for listening-first style
@@ -227,7 +238,8 @@ class AdaptiveGreetingEngine:
                 m
                 for m in active_items
                 if m.category == MemoryCategory.PREFERENCE.value
-                and m.memory_key == "preference.listening_first"
+                and m.memory_key == LISTENING
+                and wants_listening(m.memory_value)
             ),
             None,
         )
@@ -383,6 +395,7 @@ class AdaptiveGreetingEngine:
             limit=80,
         )
         store = self._manager.longitudinal
+        active_profile_id = self._manager.active_profile.profile_id
         preferred_name = store.get_preferred_addressing_name() or self._extract_name(active_items)
         full_name = store.get_full_name()
         pronoun_style = store.get_pronoun_style()
@@ -418,10 +431,12 @@ class AdaptiveGreetingEngine:
 
         listening_pref = any(
             m.category == MemoryCategory.PREFERENCE.value
-            and m.memory_key == "preference.listening_first"
+            and m.memory_key == LISTENING
+            and wants_listening(m.memory_value)
             for m in active_items
         )
-        is_returning = bool(preferred_name or safe_topic_hint or active_items)
+        # A name alone proves nothing: a newly remembered person has one before their first chat
+        is_returning = bool(safe_topic_hint or active_items or last_greeting_text)
 
         style_map = {
             "gue-lo": "santai akrab pakai gue/lo",
@@ -456,7 +471,8 @@ class AdaptiveGreetingEngine:
             "2. Jika pengguna baru, JANGAN bilang 'senang bertemu kembali' atau mengarang percakapan lalu.\n"
             "3. Panggil hanya dengan nama panggilan yang diberikan (jika ada); jangan mengarang nama.\n"
             "4. Jangan menyinggung topik sensitif (konflik, mantan, kesehatan, alamat) dan jangan mengklaim perasaan/aktivitas fisik manusia pada dirimu.\n"
-            "5. Buat sapaan terasa tulus, santai, dan tidak kaku."
+            "5. Buat sapaan terasa tulus, santai, dan tidak kaku.\n\n"
+            f"{ActiveIdentity.load(self._manager).prompt_block}"
         )
         user_prompt = "Susun 1 sapaan pembuka sesi berdasarkan konteks berikut:\n" + "\n".join(context_lines)
 
@@ -493,6 +509,13 @@ class AdaptiveGreetingEngine:
                 invalid_reason = "length_out_of_bounds"
             elif _SENSITIVE_GREETING_LEAK_RE.search(cleaned):
                 invalid_reason = "sensitive_topic_leak"
+            elif any(
+                other.profile_id != active_profile_id
+                and name_tokens(cleaned) & name_tokens(*other.known_names)
+                - name_tokens(preferred_name)
+                for other in self._manager.profiles.list_profiles(include_inactive=True)
+            ):
+                invalid_reason = "other_profile_named"
             elif _FAKE_HUMAN_EXPERIENCE_RE.search(cleaned):
                 invalid_reason = "fake_human_experience"
             elif (
@@ -515,15 +538,8 @@ class AdaptiveGreetingEngine:
                 invalid_reason = "exact_repetition_of_last_greeting"
 
             # Also verify no decrypted sensitive value leaked into greeting
-            if invalid_reason is None:
-                for meta in store.list_sensitive_records(include_deleted=False):
-                    try:
-                        secret_val = store.reveal_sensitive_record(meta.record_id)
-                        if secret_val and secret_val.lower() in cleaned.lower():
-                            invalid_reason = "sensitive_record_leak"
-                            break
-                    except Exception:
-                        pass
+            if invalid_reason is None and store.contains_sensitive_value(cleaned):
+                invalid_reason = "sensitive_record_leak"
 
             if invalid_reason is not None:
                 logger.info(

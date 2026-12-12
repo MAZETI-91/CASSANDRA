@@ -13,11 +13,10 @@ import logging
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from continual_learning.experience_store import DEFAULT_DB_PATH, utc_now_iso
 from continual_learning.memory.memory_policy import (
@@ -28,10 +27,20 @@ from continual_learning.memory.memory_policy import (
     MemoryStatus,
     PrivacyClass,
 )
+from continual_learning.user_profiles import (
+    ActiveSpeaker,
+    ProfileContext,
+    UserProfile,
+    UserProfileStore,
+    add_person_columns,
+    add_social_schema,
+    ensure_profile_schema,
+    profile_transaction,
+)
 
 logger = logging.getLogger(__name__)
 
-CURRENT_MEMORY_SCHEMA_VERSION = 7
+CURRENT_MEMORY_SCHEMA_VERSION = 10
 
 VALID_WRITE_EVENT_STATES: frozenset[str] = frozenset(
     {
@@ -57,6 +66,13 @@ SETTING_GREETING_COOLDOWN_MINUTES = "greeting_cooldown_minutes"
 SETTING_LAST_GREETING_AT = "last_greeting_at"
 SETTING_LAST_GREETING_MODE = "last_greeting_mode"
 SETTING_LAST_GREETING_TEXT = "last_greeting_text"
+
+REASON_MEMORY_DISABLED = "profile_memory_disabled"
+
+
+_SELECT_OWN_MEMORY = (
+    "SELECT * FROM memory_items WHERE profile_id = active_profile() AND memory_id = ?"
+)
 
 
 class MemoryStoreError(RuntimeError):
@@ -90,6 +106,7 @@ class MemoryItem:
     status: str
     extraction_method: str
     privacy_class: str
+    attribution: Optional[str] = None  # StatementAttribution as JSON; None before M5.6
 
 
 @dataclass(frozen=True)
@@ -105,6 +122,7 @@ class MemoryCandidate:
     expires_at: Optional[str] = None
     extraction_method: str = "rule_structured"
     source_utterance: Optional[str] = None
+    attribution: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -195,7 +213,7 @@ def verify_database_integrity(db_path: Path | str) -> tuple[bool, str]:
 def create_verified_db_backup(
     db_path: Path | str,
     *,
-    tag: str = "pre_m52_v2",
+    tag: str = f"pre_v{CURRENT_MEMORY_SCHEMA_VERSION}",
     backup_dir: Optional[Path] = None,
 ) -> Optional[Path]:
     """Create a consistent SQLite backup via the online backup API and verify integrity."""
@@ -227,6 +245,38 @@ def create_verified_db_backup(
         )
     logger.info("Verified pre-migration SQLite backup created at %s", dst.name)
     return dst
+
+
+def needs_upgrade_backup(db_path: Path | str) -> bool:
+    """Return True when an existing non-empty DB is below CURRENT_MEMORY_SCHEMA_VERSION."""
+    path = Path(db_path)
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    conn = sqlite3.connect(str(path), timeout=10.0)
+    try:
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_schema_migrations'"
+        ).fetchone()
+        if tbl is None:
+            # Existing pre-memory DB (e.g. M3/M4 DB) about to receive memory tables
+            return True
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) FROM memory_schema_migrations"
+        ).fetchone()
+        return (int(row[0]) if row is not None else 0) < CURRENT_MEMORY_SCHEMA_VERSION
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def backup_before_migration(db_path: Path | str) -> Optional[Path]:
+    """Create a verified backup if opening ``db_path`` is about to migrate it.
+
+    Every store that runs ``apply_memory_migrations`` must call this first, because
+    whichever store opens the database first is the one that migrates it.
+    """
+    return create_verified_db_backup(db_path) if needs_upgrade_backup(db_path) else None
 
 
 def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
@@ -809,6 +859,29 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
             "Applied non-destructive Person Entity Resolution SQLite migration v7."
         )
 
+    # Runs on every open: feedback and memory tables may be created by different stores.
+    ensure_profile_schema(conn)
+    if mem_ver < 8:
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (8, utc_now_iso()),
+        )
+        logger.info("Applied non-destructive M5.5 profile ownership SQLite migration v8.")
+    if mem_ver < 9:
+        add_person_columns(conn)
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (9, utc_now_iso()),
+        )
+        logger.info("Applied additive M5.6 attribution SQLite migration v9.")
+    if mem_ver < 10:
+        add_social_schema(conn)
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (10, utc_now_iso()),
+        )
+        logger.info("Applied additive M5.6.2 social memory SQLite migration v10.")
+
     return fts5_ready
 
 
@@ -823,6 +896,7 @@ class MemoryManager:
         auto_memory_enabled_default: bool = True,
         adaptive_greeting_enabled_default: bool = True,
         greeting_cooldown_minutes_default: int = 180,
+        profile_context: Optional[ProfileContext] = None,
     ) -> None:
         self._db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -836,7 +910,12 @@ class MemoryManager:
         self._longitudinal: Optional[Any] = None
         self._interaction_rules: Optional[Any] = None
         self._interaction_rule_engine: Optional[Any] = None
+        self._profiles = UserProfileStore(self._db_path)
         self._initialize()
+        # Without an explicit context the store serves the owner, as it did before M5.5.
+        self._profile_context = profile_context or ProfileContext(
+            self._profiles.get_owner().profile_id
+        )
 
     @property
     def db_path(self) -> Path:
@@ -853,6 +932,55 @@ class MemoryManager:
     @property
     def last_migration_backup_path(self) -> Optional[Path]:
         return self._last_migration_backup_path
+
+    @property
+    def profiles(self) -> UserProfileStore:
+        return self._profiles
+
+    @property
+    def profile_context(self) -> ProfileContext:
+        return self._profile_context
+
+    @property
+    def active_profile(self) -> UserProfile:
+        """Space that owns every read and write issued right now."""
+        return self._profiles.get(self._profile_context.require())
+
+    @property
+    def active_speaker(self) -> ActiveSpeaker:
+        """Who is talking. Callers that only picked a space speak as its own person."""
+        speaker, profile = self._profile_context.speaker, self.active_profile
+        if speaker is None:
+            return ActiveSpeaker.of(profile)
+        # People may give or correct their name after the conversation started
+        return replace(speaker, name=ActiveSpeaker.of(profile).name) if speaker.has_record else speaker
+
+    def rename_profile(
+        self, profile_id: str, display_name: str, *, actor: UserProfile
+    ) -> UserProfile:
+        """Rename a profile and correct the calling name its memories already hold."""
+        renamed = self._profiles.rename(profile_id, display_name, actor=actor)
+        with self._profile_context.bound(profile_id):
+            for item in self.list_memories(category=MemoryCategory.PROFILE.value, limit=40):
+                if item.memory_key in ("profile.preferred_name", "profile.nickname") or (
+                    item.memory_key == "profile.name" and len(item.memory_value.split()) == 1
+                ):
+                    self.update_memory(item.memory_id, memory_value=renamed.display_name)
+        return renamed
+
+    def persistence_allowed(self) -> bool:
+        """False for guests and for profiles whose memory permission is off."""
+        return self.active_profile.persists_memory
+
+    def require_persistence(self) -> None:
+        profile = self.active_profile
+        if not profile.persists_memory:
+            raise MemoryPolicyRejectedError(
+                REASON_MEMORY_DISABLED,
+                "Obrolan ini tidak disimpan."
+                if not profile.has_memory_space
+                else "Pemilik menonaktifkan memori untuk pembicara ini.",
+            )
 
     @property
     def longitudinal(self) -> Any:
@@ -883,73 +1011,28 @@ class MemoryManager:
             self._interaction_rule_engine = InteractionRuleEngine(self)
         return self._interaction_rule_engine
 
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON;")
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    def _needs_upgrade_backup(self) -> bool:
-        """Return True when an existing non-empty DB is below CURRENT_MEMORY_SCHEMA_VERSION."""
-        if not self._db_path.is_file() or self._db_path.stat().st_size == 0:
-            return False
-        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
-        try:
-            tbl = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='memory_schema_migrations'"
-            ).fetchone()
-            if tbl is None:
-                # Existing pre-memory DB (e.g. M3/M4 DB) about to receive memory tables
-                return True
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version), 0) FROM memory_schema_migrations"
-            ).fetchone()
-            cur_v = int(row[0]) if row is not None else 0
-            return cur_v < CURRENT_MEMORY_SCHEMA_VERSION
-        except sqlite3.Error:
-            return False
-        finally:
-            conn.close()
+    def _transaction(self) -> Any:
+        """Atomic transaction scoped to the active profile via ``active_profile()``."""
+        return profile_transaction(self._db_path, self._profile_context)
 
     def _initialize(self) -> None:
-        if self._needs_upgrade_backup():
-            self._last_migration_backup_path = create_verified_db_backup(
-                self._db_path, tag="pre_m52_v2"
-            )
-        with self._transaction() as conn:
+        self._last_migration_backup_path = backup_before_migration(self._db_path)
+        with profile_transaction(self._db_path, None) as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             self._fts5_available = apply_memory_migrations(conn)
-            self._ensure_default_settings(conn)
 
-    def _ensure_default_settings(self, conn: sqlite3.Connection) -> None:
-        now = utc_now_iso()
-        defaults = {
+    def _default_setting(self, key: str) -> Optional[str]:
+        return {
             SETTING_AUTO_MEMORY_ENABLED: "true" if self._auto_memory_default else "false",
             SETTING_TEMP_EXPIRY_DAYS: str(self._default_temp_expiry_days),
             SETTING_ADAPTIVE_GREETING_ENABLED: (
                 "true" if self._adaptive_greeting_default else "false"
             ),
             SETTING_GREETING_COOLDOWN_MINUTES: str(self._greeting_cooldown_default),
-        }
-        for key, value in defaults.items():
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO memory_settings (setting_key, setting_value, updated_at)
-                VALUES (?, ?, ?)
-                """,
-                (key, value, now),
-            )
+        }.get(key)
 
     def get_memory_schema_version(self) -> int:
-        with self._transaction() as conn:
+        with profile_transaction(self._db_path, None) as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(version), 0) AS v FROM memory_schema_migrations"
             ).fetchone()
@@ -962,18 +1045,25 @@ class MemoryManager:
     def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
         with self._transaction() as conn:
             row = conn.execute(
-                "SELECT setting_value FROM memory_settings WHERE setting_key = ?",
+                "SELECT setting_value FROM memory_settings "
+                "WHERE profile_id = active_profile() AND setting_key = ?",
                 (key,),
             ).fetchone()
-            return str(row["setting_value"]) if row is not None else default
+        if row is not None:
+            return str(row["setting_value"])
+        return default if default is not None else self._default_setting(key)
 
     def set_setting(self, key: str, value: str) -> None:
+        if not self.active_profile.has_memory_space:
+            raise MemoryPolicyRejectedError(
+                REASON_MEMORY_DISABLED, "Pengaturan untuk obrolan ini tidak disimpan."
+            )
         with self._transaction() as conn:
             conn.execute(
                 """
-                INSERT INTO memory_settings (setting_key, setting_value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(setting_key) DO UPDATE SET
+                INSERT INTO memory_settings (profile_id, setting_key, setting_value, updated_at)
+                VALUES (active_profile(), ?, ?, ?)
+                ON CONFLICT(profile_id, setting_key) DO UPDATE SET
                     setting_value = excluded.setting_value,
                     updated_at = excluded.updated_at
                 """,
@@ -981,7 +1071,10 @@ class MemoryManager:
             )
 
     def is_auto_memory_enabled(self) -> bool:
-        val = self.get_setting(SETTING_AUTO_MEMORY_ENABLED, "true")
+        """True when the user left it on and the profile is permitted to keep memory."""
+        if not self.persistence_allowed():
+            return False
+        val = self.get_setting(SETTING_AUTO_MEMORY_ENABLED)
         return str(val).strip().lower() in ("1", "true", "yes", "on")
 
     def pause_auto_memory(self) -> None:
@@ -995,7 +1088,7 @@ class MemoryManager:
         logger.info("Automatic personal memory storage resumed by user.")
 
     def get_temp_expiry_days(self) -> int:
-        raw = self.get_setting(SETTING_TEMP_EXPIRY_DAYS, str(self._default_temp_expiry_days))
+        raw = self.get_setting(SETTING_TEMP_EXPIRY_DAYS)
         try:
             return max(1, min(365, int(str(raw))))
         except (TypeError, ValueError):
@@ -1007,16 +1100,14 @@ class MemoryManager:
         return clamped
 
     def is_adaptive_greeting_enabled(self) -> bool:
-        val = self.get_setting(SETTING_ADAPTIVE_GREETING_ENABLED, "true")
+        val = self.get_setting(SETTING_ADAPTIVE_GREETING_ENABLED)
         return str(val).strip().lower() in ("1", "true", "yes", "on")
 
     def set_adaptive_greeting_enabled(self, enabled: bool) -> None:
         self.set_setting(SETTING_ADAPTIVE_GREETING_ENABLED, "true" if enabled else "false")
 
     def get_greeting_cooldown_minutes(self) -> int:
-        raw = self.get_setting(
-            SETTING_GREETING_COOLDOWN_MINUTES, str(self._greeting_cooldown_default)
-        )
+        raw = self.get_setting(SETTING_GREETING_COOLDOWN_MINUTES)
         try:
             return max(0, min(10080, int(str(raw))))
         except (TypeError, ValueError):
@@ -1042,6 +1133,8 @@ class MemoryManager:
         timestamp: Optional[str] = None,
         message: Optional[str] = None,
     ) -> None:
+        if not self.active_profile.has_memory_space:
+            return
         ts = timestamp or utc_now_iso()
         self.set_setting(SETTING_LAST_GREETING_AT, ts)
         self.set_setting(SETTING_LAST_GREETING_MODE, mode)
@@ -1069,6 +1162,7 @@ class MemoryManager:
             status=str(row["status"]),
             extraction_method=str(row["extraction_method"]),
             privacy_class=str(row["privacy_class"]),
+            attribution=row["attribution_json"],
         )
 
     def _fts_upsert(
@@ -1113,10 +1207,10 @@ class MemoryManager:
         conn.execute(
             """
             INSERT INTO memory_history (
-                history_id, memory_id, action, old_value, new_value,
+                profile_id, history_id, memory_id, action, old_value, new_value,
                 old_status, new_status, source_request_id, reason, timestamp
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 str(uuid.uuid4()),
@@ -1136,6 +1230,18 @@ class MemoryManager:
     # Core memory CRUD, duplicate detection, conflict resolution, expiry
     # ------------------------------------------------------------------
 
+    def _sync_profile_name(self, conn: sqlite3.Connection, memory_key: str, value: str) -> None:
+        """Mirror the user's own calling name into their profile record."""
+        if memory_key in ("profile.preferred_name", "profile.nickname"):
+            only_if_unknown = False
+        elif memory_key == "profile.name" and len(value.split()) == 1:
+            only_if_unknown = True
+        else:
+            return
+        self._profiles.sync_name_from_memory(
+            conn, self._profile_context.require(), value, only_if_unknown=only_if_unknown
+        )
+
     def save_candidate(
         self,
         candidate: MemoryCandidate,
@@ -1152,6 +1258,12 @@ class MemoryManager:
         - Temporary context without explicit ``expires_at`` automatically gets
           ``now + temp_memory_expiry_days``.
         """
+        if not self.persistence_allowed():
+            return MemorySaveOutcome(
+                action="rejected_policy",
+                reason_code=REASON_MEMORY_DISABLED,
+                reason_detail="Memori tidak disimpan untuk profil ini.",
+            )
         decision = self._policy.evaluate(
             category=candidate.category,
             memory_key=candidate.memory_key,
@@ -1197,7 +1309,7 @@ class MemoryManager:
             dup_row = conn.execute(
                 """
                 SELECT * FROM memory_items
-                WHERE status = 'active' AND content_hash = ?
+                WHERE profile_id = active_profile() AND status = 'active' AND content_hash = ?
                 LIMIT 1
                 """,
                 (content_hash,),
@@ -1210,12 +1322,12 @@ class MemoryManager:
                         """
                         UPDATE memory_items
                         SET confidence = ?, updated_at = ?
-                        WHERE memory_id = ?
+                        WHERE profile_id = active_profile() AND memory_id = ?
                         """,
                         (confidence, now_iso, existing.memory_id),
                     )
                     updated_row = conn.execute(
-                        "SELECT * FROM memory_items WHERE memory_id = ?",
+                        _SELECT_OWN_MEMORY,
                         (existing.memory_id,),
                     ).fetchone()
                     existing = self._row_to_item(updated_row)
@@ -1230,7 +1342,7 @@ class MemoryManager:
             conflict_row = conn.execute(
                 """
                 SELECT * FROM memory_items
-                WHERE status = 'active' AND category = ? AND memory_key = ?
+                WHERE profile_id = active_profile() AND status = 'active' AND category = ? AND memory_key = ?
                 ORDER BY updated_at DESC
                 LIMIT 1
                 """,
@@ -1267,8 +1379,9 @@ class MemoryManager:
                         expires_at = ?,
                         extraction_method = ?,
                         privacy_class = ?,
-                        content_hash = ?
-                    WHERE memory_id = ?
+                        content_hash = ?,
+                        attribution_json = ?
+                    WHERE profile_id = active_profile() AND memory_id = ?
                     """,
                     (
                         memory_value,
@@ -1280,6 +1393,7 @@ class MemoryManager:
                         candidate.extraction_method,
                         decision.privacy_class,
                         content_hash,
+                        candidate.attribution,
                         old_item.memory_id,
                     ),
                 )
@@ -1303,8 +1417,10 @@ class MemoryManager:
                     reason="Pernyataan terbaru pengguna menggantikan fakta sebelumnya.",
                     timestamp=now_iso,
                 )
+                if expires_at is None:
+                    self._sync_profile_name(conn, memory_key, memory_value)
                 refreshed = conn.execute(
-                    "SELECT * FROM memory_items WHERE memory_id = ?",
+                    _SELECT_OWN_MEMORY,
                     (old_item.memory_id,),
                 ).fetchone()
                 return MemorySaveOutcome(
@@ -1320,12 +1436,12 @@ class MemoryManager:
             conn.execute(
                 """
                 INSERT INTO memory_items (
-                    memory_id, category, memory_key, memory_value,
+                    profile_id, memory_id, category, memory_key, memory_value,
                     source_request_id, confidence, importance,
                     created_at, updated_at, last_accessed_at, expires_at,
-                    status, extraction_method, privacy_class, content_hash
+                    status, extraction_method, privacy_class, content_hash, attribution_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'active', ?, ?, ?)
+                VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'active', ?, ?, ?, ?)
                 """,
                 (
                     memory_id,
@@ -1341,6 +1457,7 @@ class MemoryManager:
                     candidate.extraction_method,
                     decision.privacy_class,
                     content_hash,
+                    candidate.attribution,
                 ),
             )
             self._fts_upsert(
@@ -1363,8 +1480,10 @@ class MemoryManager:
                 reason=f"Disimpan ({candidate.extraction_method}).",
                 timestamp=now_iso,
             )
+            if expires_at is None:
+                self._sync_profile_name(conn, memory_key, memory_value)
             inserted = conn.execute(
-                "SELECT * FROM memory_items WHERE memory_id = ?",
+                _SELECT_OWN_MEMORY,
                 (memory_id,),
             ).fetchone()
             return MemorySaveOutcome(
@@ -1385,7 +1504,7 @@ class MemoryManager:
             """
             SELECT memory_id, category, memory_key, memory_value, expires_at
             FROM memory_items
-            WHERE status = 'active' AND expires_at IS NOT NULL
+            WHERE profile_id = active_profile() AND status = 'active' AND expires_at IS NOT NULL
             """
         ).fetchall()
         expired_count = 0
@@ -1397,7 +1516,7 @@ class MemoryManager:
                     """
                     UPDATE memory_items
                     SET status = 'expired', updated_at = ?
-                    WHERE memory_id = ?
+                    WHERE profile_id = active_profile() AND memory_id = ?
                     """,
                     (now_iso, mid),
                 )
@@ -1434,7 +1553,7 @@ class MemoryManager:
     def get_memory(self, memory_id: str) -> Optional[MemoryItem]:
         with self._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM memory_items WHERE memory_id = ?",
+                _SELECT_OWN_MEMORY,
                 (memory_id,),
             ).fetchone()
             return self._row_to_item(row) if row is not None else None
@@ -1453,7 +1572,7 @@ class MemoryManager:
         if include_expired_sweep:
             self.expire_stale_memories(now_utc=now_utc)
 
-        clauses: list[str] = []
+        clauses: list[str] = ["profile_id = active_profile()"]
         params: list[Any] = []
         if status and status != "all":
             if status not in VALID_MEMORY_STATUSES:
@@ -1477,14 +1596,13 @@ class MemoryManager:
             )
             params.extend([like_pat, like_pat, like_pat])
 
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, int(limit)))
 
         with self._transaction() as conn:
             rows = conn.execute(
                 f"""
                 SELECT * FROM memory_items
-                {where_sql}
+                WHERE {' AND '.join(clauses)}
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
@@ -1541,7 +1659,7 @@ class MemoryManager:
                     updated_at = ?,
                     privacy_class = ?,
                     content_hash = ?
-                WHERE memory_id = ?
+                WHERE profile_id = active_profile() AND memory_id = ?
                 """,
                 (
                     new_cat,
@@ -1574,8 +1692,10 @@ class MemoryManager:
                 reason=reason,
                 timestamp=now_iso,
             )
+            if existing.status == MemoryStatus.ACTIVE.value:
+                self._sync_profile_name(conn, existing.memory_key, new_val)
             refreshed = conn.execute(
-                "SELECT * FROM memory_items WHERE memory_id = ?",
+                _SELECT_OWN_MEMORY,
                 (memory_id,),
             ).fetchone()
             return self._row_to_item(refreshed)
@@ -1591,7 +1711,7 @@ class MemoryManager:
                 """
                 UPDATE memory_items
                 SET status = 'archived', updated_at = ?
-                WHERE memory_id = ?
+                WHERE profile_id = active_profile() AND memory_id = ?
                 """,
                 (now_iso, memory_id),
             )
@@ -1628,7 +1748,7 @@ class MemoryManager:
                 """
                 UPDATE memory_items
                 SET status = 'active', updated_at = ?
-                WHERE memory_id = ?
+                WHERE profile_id = active_profile() AND memory_id = ?
                 """,
                 (now_iso, memory_id),
             )
@@ -1669,7 +1789,10 @@ class MemoryManager:
                 existing.memory_value,
                 MemoryStatus.DELETED.value,
             )
-            conn.execute("DELETE FROM memory_items WHERE memory_id = ?", (memory_id,))
+            conn.execute(
+                "DELETE FROM memory_items WHERE profile_id = active_profile() AND memory_id = ?",
+                (memory_id,),
+            )
             self._insert_history(
                 conn,
                 memory_id=memory_id,
@@ -1685,40 +1808,155 @@ class MemoryManager:
         return True
 
     def clear_all_memories(self) -> int:
-        """Permanently clear all stored personal memories and FTS index entries."""
+        """Permanently clear the active profile's personal memories and index entries."""
         with self._transaction() as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM memory_items").fetchone()
-            count = int(row["cnt"]) if row is not None else 0
-            conn.execute("DELETE FROM memory_items")
-            conn.execute("DELETE FROM memory_history")
-            conn.execute("DELETE FROM memory_access_logs")
-            conn.execute("DELETE FROM conversation_summaries")
-            for tbl in (
+            count = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM memory_items WHERE profile_id = active_profile()"
+                ).fetchone()[0]
+            )
+            if self._fts5_available:
+                conn.execute(
+                    """
+                    DELETE FROM memory_items_fts WHERE memory_id IN (
+                        SELECT memory_id FROM memory_items WHERE profile_id = active_profile())
+                    """
+                )
+                conn.execute(
+                    """
+                    DELETE FROM memory_longitudinal_fts WHERE entity_id IN (
+                        SELECT person_id FROM memory_people WHERE profile_id = active_profile()
+                        UNION ALL
+                        SELECT episode_id FROM memory_episodes WHERE profile_id = active_profile()
+                        UNION ALL
+                        SELECT thread_id FROM memory_threads WHERE profile_id = active_profile())
+                    """
+                )
+            for table in (
+                "memory_items",
+                "memory_history",
+                "memory_access_logs",
+                "conversation_summaries",
                 "memory_episode_people",
                 "memory_episodes",
                 "memory_threads",
                 "memory_people",
                 "memory_sensitive_records",
+                "relationship_records",
             ):
-                try:
-                    conn.execute(f"DELETE FROM {tbl}")
-                except sqlite3.Error:
-                    pass
-            if self._fts5_available:
-                for fts_tbl in ("memory_items_fts", "memory_longitudinal_fts"):
-                    try:
-                        conn.execute(f"DELETE FROM {fts_tbl}")
-                    except sqlite3.Error:
-                        pass
+                conn.execute(f"DELETE FROM {table} WHERE profile_id = active_profile()")
         logger.info("Cleared %d personal memory items at user request.", count)
         return count
+
+    def retract_turn(self, request_id: str, *, since: str) -> int:
+        """Undo what one message stored in the active space, after a speaker correction.
+
+        Records created by the message are archived, and values it replaced are restored
+        from ``memory_history``; nothing is deleted. A story it only extended is listed
+        for the owner's review, because merged text cannot be split reliably.
+        """
+        now = utc_now_iso()
+        reason = "Ditarik karena pesan ini diketik oleh orang lain."
+        undone = 0
+        with self._transaction() as conn:
+            changes = conn.execute(
+                """
+                SELECT * FROM memory_history
+                WHERE profile_id = active_profile() AND source_request_id = ?
+                  AND action IN ('created', 'conflict_updated')
+                ORDER BY timestamp DESC
+                """,
+                (request_id,),
+            ).fetchall()
+            for change in changes:
+                row = conn.execute(_SELECT_OWN_MEMORY, (change["memory_id"],)).fetchone()
+                if row is None or row["status"] != MemoryStatus.ACTIVE.value:
+                    continue
+                if row["memory_value"] != change["new_value"]:
+                    continue  # already undone, or replaced since by a later message
+                restored = change["old_value"] if change["action"] == "conflict_updated" else None
+                status = MemoryStatus.ACTIVE.value if restored else MemoryStatus.ARCHIVED.value
+                value = restored or row["memory_value"]
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET memory_value = ?, status = ?, updated_at = ?, content_hash = ?,
+                        attribution_json = CASE WHEN ? THEN NULL ELSE attribution_json END
+                    WHERE profile_id = active_profile() AND memory_id = ?
+                    """,
+                    (
+                        value, status, now,
+                        compute_memory_content_hash(row["category"], row["memory_key"], value),
+                        restored is not None, row["memory_id"],
+                    ),
+                )
+                self._fts_upsert(
+                    conn, row["memory_id"], row["category"], row["memory_key"], value, status
+                )
+                self._insert_history(
+                    conn, memory_id=row["memory_id"], action="speaker_corrected",
+                    old_value=row["memory_value"], new_value=value, old_status=row["status"],
+                    new_status=status, source_request_id=request_id, reason=reason, timestamp=now,
+                )
+                undone += 1
+            for table, pk in (
+                ("memory_people", "person_id"),
+                ("memory_episodes", "episode_id"),
+                ("memory_threads", "thread_id"),
+            ):
+                created = "source_request_id = ? AND created_at >= ?"
+                if self._fts5_available:
+                    conn.execute(
+                        f"DELETE FROM memory_longitudinal_fts WHERE entity_id IN "
+                        f"(SELECT {pk} FROM {table} WHERE profile_id = active_profile() AND {created})",
+                        (request_id, since),
+                    )
+                # Without its key, the same story can be saved again if it was theirs after all
+                reset = ", idempotency_key = NULL" if table == "memory_episodes" else ""
+                undone += conn.execute(
+                    f"UPDATE {table} SET status = 'archived', updated_at = ?{reset} "
+                    f"WHERE profile_id = active_profile() AND {created}",
+                    (now, request_id, since),
+                ).rowcount
+            undone += conn.execute(
+                "UPDATE interaction_rules SET enabled = 0, updated_at = ? "
+                "WHERE profile_id = active_profile() AND source_request_id = ? AND created_at >= ?",
+                (now, request_id, since),
+            ).rowcount
+            undone += conn.execute(
+                "UPDATE memory_sensitive_records SET status = 'deleted', updated_at = ? "
+                "WHERE profile_id = active_profile() AND source_request_id = ? AND created_at >= ?",
+                (now, request_id, since),
+            ).rowcount
+            extended = conn.execute(
+                """
+                SELECT DISTINCT r.episode_id FROM memory_episode_revisions r
+                JOIN memory_episodes e ON e.episode_id = r.episode_id
+                WHERE r.profile_id = active_profile() AND r.source_request_id = ?
+                  AND e.status != 'archived'
+                """,
+                (request_id,),
+            ).fetchall()
+            for row in extended:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO profile_ownership_review (
+                        review_id, table_name, record_id, reason_code, detail,
+                        provisional_profile_id, status, created_at
+                    ) VALUES (?, 'memory_episodes', ?, 'speaker_corrected', ?, active_profile(),
+                              'pending', ?)
+                    """,
+                    (str(uuid.uuid4()), row["episode_id"], reason, now),
+                )
+        logger.info("Retracted %d records of a message typed by someone else.", undone)
+        return undone
 
     def get_memory_history(self, memory_id: str, limit: int = 30) -> list[MemoryHistoryEntry]:
         with self._transaction() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM memory_history
-                WHERE memory_id = ?
+                WHERE profile_id = active_profile() AND memory_id = ?
                 ORDER BY timestamp DESC
                 LIMIT ?
                 """,
@@ -1762,16 +2000,16 @@ class MemoryManager:
                     """
                     UPDATE memory_items
                     SET last_accessed_at = ?
-                    WHERE memory_id = ?
+                    WHERE profile_id = active_profile() AND memory_id = ?
                     """,
                     (now_iso, mid),
                 )
                 conn.execute(
                     """
                     INSERT INTO memory_access_logs (
-                        access_id, memory_id, request_id, access_type, relevance_score, timestamp
+                        profile_id, access_id, memory_id, request_id, access_type, relevance_score, timestamp
                     )
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    VALUES (active_profile(), ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(uuid.uuid4()),
@@ -1800,16 +2038,18 @@ class MemoryManager:
     ) -> str:
         """Record metadata-only extraction audit (never logs raw text or rejected secrets)."""
         event_id = str(uuid.uuid4())
+        if not self.active_profile.has_memory_space:
+            return event_id
         with self._transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO memory_extraction_events (
-                    event_id, source_request_id, timestamp, extraction_method,
+                    profile_id, event_id, source_request_id, timestamp, extraction_method,
                     status, candidates_found, saved_count, updated_count,
                     duplicate_count, rejected_policy_count,
                     rejected_low_confidence_count, latency_ms, error_type
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -1834,6 +2074,7 @@ class MemoryManager:
             rows = conn.execute(
                 """
                 SELECT * FROM memory_extraction_events
+                WHERE profile_id = active_profile()
                 ORDER BY timestamp DESC
                 LIMIT ?
                 """,
@@ -1861,13 +2102,16 @@ class MemoryManager:
             raise ValueError(f"Unsupported write event state: {state!r}")
 
         eid = event_id or str(uuid.uuid4())
+        if not self.active_profile.has_memory_space:
+            return eid
         now_iso = utc_now_iso()
         clean_detail = _WS_RE.sub(" ", (reason_detail or "").strip())[:220] or None
         clean_topic = _WS_RE.sub(" ", (topic or "").strip())[:60] or None
 
         with self._transaction() as conn:
             existing = conn.execute(
-                "SELECT state_history_json FROM memory_write_events WHERE event_id = ?",
+                "SELECT state_history_json FROM memory_write_events "
+                "WHERE profile_id = active_profile() AND event_id = ?",
                 (eid,),
             ).fetchone()
             if existing is not None:
@@ -1891,7 +2135,7 @@ class MemoryManager:
                         reason_code = COALESCE(?, reason_code),
                         reason_detail = COALESCE(?, reason_detail),
                         updated_at = ?
-                    WHERE event_id = ?
+                    WHERE profile_id = active_profile() AND event_id = ?
                     """,
                     (
                         target_id,
@@ -1911,10 +2155,10 @@ class MemoryManager:
                 conn.execute(
                     """
                     INSERT INTO memory_write_events (
-                        event_id, source_request_id, intent_type, target_type,
+                        profile_id, event_id, source_request_id, intent_type, target_type,
                         target_id, topic, state, state_history_json,
                         reason_code, reason_detail, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         eid,
@@ -1945,7 +2189,7 @@ class MemoryManager:
                 rows = conn.execute(
                     """
                     SELECT * FROM memory_write_events
-                    WHERE state = ?
+                    WHERE profile_id = active_profile() AND state = ?
                     ORDER BY updated_at DESC
                     LIMIT ?
                     """,
@@ -1955,6 +2199,7 @@ class MemoryManager:
                 rows = conn.execute(
                     """
                     SELECT * FROM memory_write_events
+                    WHERE profile_id = active_profile()
                     ORDER BY updated_at DESC
                     LIMIT ?
                     """,
@@ -1978,6 +2223,7 @@ class MemoryManager:
         topics: Sequence[str] = (),
         turn_count: int = 0,
     ) -> ConversationSummary:
+        self.require_persistence()
         cleaned = _WS_RE.sub(" ", (summary_text or "").strip())
         violation = self._policy.contains_sensitive_or_prohibited_content(cleaned)
         if violation is not None:
@@ -1990,10 +2236,10 @@ class MemoryManager:
             conn.execute(
                 """
                 INSERT INTO conversation_summaries (
-                    summary_id, session_id, summary_text, topics_json,
+                    profile_id, summary_id, session_id, summary_text, topics_json,
                     turn_count, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     summary_id,
@@ -2020,6 +2266,7 @@ class MemoryManager:
             rows = conn.execute(
                 """
                 SELECT * FROM conversation_summaries
+                WHERE profile_id = active_profile()
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,

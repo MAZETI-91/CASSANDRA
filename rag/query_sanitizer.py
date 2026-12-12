@@ -187,18 +187,13 @@ class QuerySanitizer:
                 seen.add(s.lower())
                 values.append(s)
 
+        # Errors propagate on purpose: an incomplete list would let private terms out.
         if hasattr(memory_manager, "list_memories"):
-            try:
-                for item in memory_manager.list_memories(status="active", limit=150):
-                    _push(getattr(item, "memory_value", None))
-            except Exception:
-                pass
+            for item in memory_manager.list_memories(status="active", limit=150):
+                _push(getattr(item, "memory_value", None))
 
         if hasattr(memory_manager, "longitudinal"):
-            try:
-                for term in memory_manager.longitudinal.get_private_terms_for_sanitization():
-                    _push(term)
-            except Exception:
-                pass
+            for term in memory_manager.longitudinal.get_private_terms_for_sanitization():
+                _push(term)
 
         return values

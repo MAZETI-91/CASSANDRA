@@ -54,6 +54,8 @@ class BackendGenerateRequest:
     formatted_text: Optional[str] = None
     thinking_disabled: bool = True
     seed: Optional[int] = None
+    # False makes the server evaluate the whole prompt instead of reusing cached context
+    reuse_prompt_cache: bool = True
 
 
 @dataclass(frozen=True)

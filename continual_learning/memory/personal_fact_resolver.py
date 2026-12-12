@@ -409,6 +409,22 @@ class PersonalFactResolver:
         except Exception as exc:
             logger.warning("Failed to record personal fact access log: %s", exc)
 
+    def _name_from_profile(
+        self, intent: PersonalFactIntent, target_keys: tuple[str, ...], template: str
+    ) -> Optional[PersonalFactResolution]:
+        """Answer with the selected profile's own name when no memory holds it yet."""
+        name = self._manager.active_profile.preferred_name
+        if not name:
+            return None
+        return PersonalFactResolution(
+            matched=True,
+            intent=intent,
+            target_keys=target_keys,
+            resolved_values=(name,),
+            response_text=template.format(name=name),
+            status="resolved",
+        )
+
     def resolve(
         self,
         user_message: str,
@@ -444,6 +460,11 @@ class PersonalFactResolver:
                 memory_key="profile.name",
             )
             if not items:
+                from_profile = self._name_from_profile(
+                    intent, target_keys, "Betul, kamu {name} dan aku CASSANDRA. Maaf tadi tertukar."
+                )
+                if from_profile is not None:
+                    return from_profile
                 return PersonalFactResolution(
                     matched=True,
                     intent=intent,
@@ -490,6 +511,11 @@ class PersonalFactResolver:
                 memory_key="profile.name",
             )
             if not items:
+                from_profile = self._name_from_profile(
+                    intent, target_keys, "Namamu {name}, sedangkan namaku CASSANDRA."
+                )
+                if from_profile is not None:
+                    return from_profile
                 return PersonalFactResolution(
                     matched=True,
                     intent=intent,
@@ -590,6 +616,11 @@ class PersonalFactResolver:
                     memory_key="profile.name",
                 )
             if not pref_items:
+                from_profile = self._name_from_profile(
+                    intent, target_keys, "Nama panggilanmu {name}."
+                )
+                if from_profile is not None:
+                    return from_profile
                 return PersonalFactResolution(
                     matched=True,
                     intent=intent,
@@ -660,6 +691,11 @@ class PersonalFactResolver:
                     memory_key="profile.full_name",
                 )
             if not items:
+                from_profile = self._name_from_profile(
+                    intent, target_keys, "Namamu {name}."
+                )
+                if from_profile is not None:
+                    return from_profile
                 return PersonalFactResolution(
                     matched=True,
                     intent=intent,
@@ -980,6 +1016,9 @@ class PersonalFactResolver:
                 parts.append(f"namamu {item.memory_value.strip()}")
                 used_ids.append(item.memory_id)
                 used_vals.append(item.memory_value.strip())
+            elif self._manager.active_profile.preferred_name:
+                used_vals.append(self._manager.active_profile.preferred_name)
+                parts.append(f"namamu {used_vals[0]}")
 
             major_val: Optional[str] = None
             inst_val: Optional[str] = None

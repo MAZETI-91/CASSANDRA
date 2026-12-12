@@ -614,6 +614,8 @@ class LlamaCppBackend:
         if request.seed is not None:
             payload["seed"] = int(request.seed)
 
+        if not request.reuse_prompt_cache:
+            payload["cache_prompt"] = False
         if request.tools:
             payload["tools"] = request.tools
             payload["tool_choice"] = "auto"

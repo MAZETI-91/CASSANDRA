@@ -14,6 +14,8 @@ PRIVACY:
   are NEVER stored or displayed.
 - Sensitive records stay encrypted at rest (Windows DPAPI) and are NEVER exported
   in plaintext JSON.
+- Everything listed, edited, exported, or deleted here belongs to the person who is
+  talking, who is named at the top of the window.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -63,6 +65,9 @@ from continual_learning.memory.memory_manager import (
 )
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryStatus
 from continual_learning.memory.sensitive_crypto import SensitiveCryptoUnavailableError
+from continual_learning.user_profiles import ProfileError
+from core.identity import sensitive_data_reply
+from desktop.ui.speaker_badge import SpeakerBadge
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +360,9 @@ class PersonEditDialog(QDialog):
 class MemoryManagementDialog(QDialog):
     """Six-category Personal & Longitudinal Memory management page with full user control."""
 
+    people_requested = Signal()
+    own_data_erased = Signal()
+
     def __init__(
         self,
         memory_manager: MemoryManager,
@@ -380,7 +388,6 @@ class MemoryManagementDialog(QDialog):
         self.setStyleSheet(_MEMORY_QSS)
 
         self._build_ui()
-        self._sync_controls_from_store()
         self.refresh_memories()
 
     def _build_ui(self) -> None:
@@ -389,9 +396,14 @@ class MemoryManagementDialog(QDialog):
         root.setSpacing(10)
 
         header = QHBoxLayout()
+        header.setSpacing(12)
+        self._speaker_badge = SpeakerBadge(42, self)
+        header.addWidget(self._speaker_badge, 0, Qt.AlignmentFlag.AlignTop)
         title_box = QVBoxLayout()
-        title = QLabel("Memori Pribadi & Longitudinal Lokal", self)
-        title.setObjectName("titleLabel")
+        self._title_lbl = QLabel("", self)
+        self._title_lbl.setObjectName("titleLabel")
+        self._profile_summary_lbl = QLabel("", self)
+        self._profile_summary_lbl.setObjectName("sectionTitle")
         subtitle = QLabel(
             "Semua memori pribadi disimpan lokal di perangkat ini saja — tidak pernah "
             "dikirim ke pencarian web atau cloud. Kamu memegang kendali penuh atas setiap kategori.",
@@ -399,9 +411,14 @@ class MemoryManagementDialog(QDialog):
         )
         subtitle.setObjectName("mutedHint")
         subtitle.setWordWrap(True)
-        title_box.addWidget(title)
+        title_box.addWidget(self._title_lbl)
+        title_box.addWidget(self._profile_summary_lbl)
         title_box.addWidget(subtitle)
         header.addLayout(title_box, 1)
+        self._people_btn = QPushButton("Orang yang dikenal", self)
+        self._people_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._people_btn.clicked.connect(self.people_requested.emit)
+        header.addWidget(self._people_btn, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(header)
 
         # Global control card: visible automatic-memory pause/resume, greeting toggle, temp expiry
@@ -460,6 +477,11 @@ class MemoryManagementDialog(QDialog):
         self._clear_all_btn.setObjectName("dangerButton")
         self._clear_all_btn.clicked.connect(self._clear_all_memories)
         bottom_row.addWidget(self._clear_all_btn)
+
+        self._erase_own_data_btn = QPushButton("Hapus Seluruh Dataku", self)
+        self._erase_own_data_btn.setObjectName("dangerButton")
+        self._erase_own_data_btn.clicked.connect(self._erase_own_data)
+        bottom_row.addWidget(self._erase_own_data_btn)
 
         bottom_row.addStretch(1)
 
@@ -931,9 +953,55 @@ class MemoryManagementDialog(QDialog):
     # Global Controls & Refresh
     # ------------------------------------------------------------------
 
+    def _refresh_profile_header(self) -> None:
+        """Name the person whose memory is on screen and apply the owner's permissions."""
+        profile = self._manager.active_profile
+        stats = self._manager.profiles.memory_stats(profile.profile_id)
+        self._speaker_badge.set_identity(profile.display_name)
+        self._title_lbl.setText(f"Memori {profile.display_name}")
+        self._profile_summary_lbl.setText(
+            f"{profile.type_label}  ·  {stats.memories} memori  ·  {stats.episodes} cerita  ·  "
+            f"{stats.ongoing_threads} topik berjalan  ·  {stats.interaction_rules} aturan interaksi"
+        )
+        self._people_btn.setVisible(self._manager.active_speaker.permissions.administer)
+        may_delete = profile.may_delete_own_data
+        self._erase_own_data_btn.setVisible(not profile.is_owner)
+        for button in (self._clear_all_btn, self._erase_own_data_btn):
+            button.setEnabled(may_delete)
+            button.setToolTip("" if may_delete else "Pemilik belum mengizinkan penghapusan massal.")
+
+    def _erase_own_data(self, *, skip_confirmation: bool = False) -> None:
+        profile = self._manager.active_profile
+        if not skip_confirmation:
+            reply = QMessageBox.question(
+                self,
+                "Hapus Seluruh Dataku",
+                f"Semua memori, aturan, preferensi, dan feedback milik {profile.display_name} akan "
+                "dihapus permanen, lalu percakapan dimulai dari awal. Lanjutkan?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            self._manager.profiles.delete_profile_data(profile.profile_id, actor=profile)
+        except ProfileError as exc:
+            self._set_feedback(str(exc))
+            return
+        self.refresh_memories()
+        self._set_feedback(f"Seluruh data {profile.display_name} sudah dihapus.")
+        self.own_data_erased.emit()
+
     def _sync_controls_from_store(self) -> None:
         auto_on = self._manager.is_auto_memory_enabled()
-        if auto_on:
+        permitted = self._manager.persistence_allowed()
+        self._pause_resume_btn.setEnabled(permitted)
+        if not permitted:
+            self._auto_memory_status_lbl.setText(
+                "Penyimpanan Memori Otomatis: TIDAK DIIZINKAN oleh pemilik perangkat"
+            )
+            self._pause_resume_btn.setText("Lanjutkan Memori Otomatis")
+        elif auto_on:
             self._auto_memory_status_lbl.setText(
                 "Penyimpanan Memori Otomatis: AKTIF (dengan gerbang privasi ketat)"
             )
@@ -974,7 +1042,9 @@ class MemoryManagementDialog(QDialog):
         self._status_feedback.setText(msg)
 
     def refresh_memories(self) -> None:
-        """Refresh all six category tables from local SQLite."""
+        """Refresh every category for the person who is talking."""
+        self._refresh_profile_header()
+        self._sync_controls_from_store()
         # Tab 1: Profile & structured memory items
         cat = str(self._category_filter.currentData() or "all")
         status = str(self._status_filter.currentData() or MemoryStatus.ACTIVE.value)
@@ -1562,6 +1632,9 @@ class MemoryManagementDialog(QDialog):
     # ------------------------------------------------------------------
 
     def _save_quick_addressing_preferences(self) -> None:
+        if not self._manager.persistence_allowed():
+            self._set_feedback("Tidak disimpan: pemilik perangkat mematikan memori untukmu.")
+            return
         pref_name = self._pref_name_input.text().strip()
         pronoun_style = str(self._pronoun_combo.currentData() or "auto_mirror")
         if pref_name:
@@ -1615,6 +1688,8 @@ class MemoryManagementDialog(QDialog):
             self._render_sensitive_table()
             self._set_feedback("Nilai sensitif disembunyikan kembali.")
             return
+        if not self._may_read_sensitive():
+            return
         try:
             plaintext = self._manager.longitudinal.reveal_sensitive_record(meta.record_id)
             if plaintext is not None:
@@ -1624,9 +1699,16 @@ class MemoryManagementDialog(QDialog):
         except SensitiveCryptoUnavailableError as exc:
             QMessageBox.warning(self, "Dekripsi Tidak Tersedia", str(exc))
 
+    def _may_read_sensitive(self) -> bool:
+        speaker = self._manager.active_speaker
+        if speaker.permissions.sensitive_records:
+            return True
+        self._set_feedback(sensitive_data_reply(speaker))
+        return False
+
     def _edit_selected_sensitive(self) -> None:
         meta = self._selected_sensitive()
-        if meta is None:
+        if meta is None or not self._may_read_sensitive():
             return
         current_val = ""
         try:
@@ -1693,7 +1775,8 @@ class MemoryManagementDialog(QDialog):
 
     def _export_local(self) -> Path:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        out_path = self._export_dir / f"cassandra_memories_{stamp}.json"
+        profile_dir = self._export_dir / self._manager.active_profile.profile_id
+        out_path = profile_dir / f"cassandra_memories_{stamp}.json"
         written = self._manager.export_memories_local(out_path)
         self._set_feedback(f"Diekspor lokal ke: {written}")
         return written

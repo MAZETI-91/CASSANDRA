@@ -242,6 +242,7 @@ class InteractionRuleStore:
                     COALESCE(SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END), 0) AS enabled_cnt,
                     COALESCE(SUM(COALESCE(trigger_count, 0)), 0) AS trig_sum
                 FROM interaction_rules
+                WHERE profile_id = active_profile()
                 """
             ).fetchone()
         return (
@@ -305,6 +306,7 @@ class InteractionRuleStore:
         """Create or update a persistent deterministic interaction rule in SQLite."""
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
+        self._mm.require_persistence()
         clean_trigger = _WS_RE.sub(" ", (trigger_text or "").strip())
         clean_response = (response_text or "").strip()
         if not clean_trigger or not clean_response:
@@ -332,7 +334,7 @@ class InteractionRuleStore:
             existing = conn.execute(
                 """
                 SELECT * FROM interaction_rules
-                WHERE normalized_trigger = ? AND action_type = ?
+                WHERE profile_id = active_profile() AND normalized_trigger = ? AND action_type = ?
                 LIMIT 1
                 """,
                 (norm_trigger, action_type),
@@ -348,7 +350,7 @@ class InteractionRuleStore:
                         source_provenance = ?,
                         source_request_id = COALESCE(?, source_request_id),
                         updated_at = ?
-                    WHERE rule_id = ?
+                    WHERE profile_id = active_profile() AND rule_id = ?
                     """,
                     (
                         rule_type,
@@ -372,12 +374,12 @@ class InteractionRuleStore:
                 conn.execute(
                     """
                     INSERT INTO interaction_rules (
-                        rule_id, user_scope, rule_type, trigger_text, normalized_trigger,
+                        profile_id, rule_id, user_scope, rule_type, trigger_text, normalized_trigger,
                         trigger_mode, action_type, response_text, match_mode,
                         normalize_punctuation, enabled, priority, scope,
                         source_provenance, source_request_id, created_at, updated_at,
                         last_triggered_at, trigger_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)
+                    ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)
                     """,
                     (
                         rule_id,
@@ -400,7 +402,8 @@ class InteractionRuleStore:
                     ),
                 )
             row = conn.execute(
-                "SELECT * FROM interaction_rules WHERE rule_id = ?", (rule_id,)
+                "SELECT * FROM interaction_rules "
+                "WHERE profile_id = active_profile() AND rule_id = ?", (rule_id,)
             ).fetchone()
             saved = self._row_to_rule(row)
         self._notify_changed("saved", saved.rule_id)
@@ -422,7 +425,8 @@ class InteractionRuleStore:
         now_iso = _utc_now_iso()
         with self._mm._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM interaction_rules WHERE rule_id = ?", (rule_id,)
+                "SELECT * FROM interaction_rules "
+                "WHERE profile_id = active_profile() AND rule_id = ?", (rule_id,)
             ).fetchone()
             if row is None:
                 raise KeyError(f"InteractionRule {rule_id!r} not found.")
@@ -447,7 +451,7 @@ class InteractionRuleStore:
                 UPDATE interaction_rules
                 SET trigger_text = ?, normalized_trigger = ?, response_text = ?,
                     normalize_punctuation = ?, enabled = ?, priority = ?, updated_at = ?
-                WHERE rule_id = ?
+                WHERE profile_id = active_profile() AND rule_id = ?
                 """,
                 (
                     new_trig,
@@ -461,7 +465,8 @@ class InteractionRuleStore:
                 ),
             )
             updated = conn.execute(
-                "SELECT * FROM interaction_rules WHERE rule_id = ?", (rule_id,)
+                "SELECT * FROM interaction_rules "
+                "WHERE profile_id = active_profile() AND rule_id = ?", (rule_id,)
             ).fetchone()
             res = self._row_to_rule(updated)
         self._notify_changed("updated", res.rule_id)
@@ -476,7 +481,7 @@ class InteractionRuleStore:
                 UPDATE interaction_rules
                 SET trigger_count = COALESCE(trigger_count, 0) + 1,
                     last_triggered_at = ?
-                WHERE rule_id = ?
+                WHERE profile_id = active_profile() AND rule_id = ?
                 """,
                 (now_iso, rule_id),
             )
@@ -495,7 +500,7 @@ class InteractionRuleStore:
             rows = conn.execute(
                 """
                 SELECT * FROM interaction_rules
-                WHERE enabled = 1 AND action_type = 'fixed_response'
+                WHERE profile_id = active_profile() AND enabled = 1 AND action_type = 'fixed_response'
                   AND normalized_trigger IN (?, ?)
                 ORDER BY priority DESC, updated_at DESC
                 """,
@@ -533,11 +538,13 @@ class InteractionRuleStore:
         with self._mm._transaction() as conn:
             if enabled_only:
                 rows = conn.execute(
-                    "SELECT * FROM interaction_rules WHERE enabled = 1 ORDER BY priority DESC, updated_at DESC"
+                    "SELECT * FROM interaction_rules WHERE profile_id = active_profile() AND enabled = 1 "
+                    "ORDER BY priority DESC, updated_at DESC"
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM interaction_rules ORDER BY priority DESC, updated_at DESC"
+                    "SELECT * FROM interaction_rules WHERE profile_id = active_profile() "
+                    "ORDER BY priority DESC, updated_at DESC"
                 ).fetchall()
             rules = [self._row_to_rule(r) for r in rows]
         if search_query and search_query.strip():
@@ -554,7 +561,8 @@ class InteractionRuleStore:
     def set_rule_enabled(self, rule_id: str, enabled: bool) -> bool:
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "UPDATE interaction_rules SET enabled = ?, updated_at = ? WHERE rule_id = ?",
+                "UPDATE interaction_rules SET enabled = ?, updated_at = ? "
+                "WHERE profile_id = active_profile() AND rule_id = ?",
                 (1 if enabled else 0, _utc_now_iso(), rule_id),
             )
             ok = cur.rowcount > 0
@@ -566,7 +574,8 @@ class InteractionRuleStore:
         """Atomically delete a rule from SQLite, invalidate runtime cache, and record audit."""
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "DELETE FROM interaction_rules WHERE rule_id = ?", (rule_id,)
+                "DELETE FROM interaction_rules "
+                "WHERE profile_id = active_profile() AND rule_id = ?", (rule_id,)
             )
             deleted = cur.rowcount > 0
         if deleted:
@@ -592,7 +601,8 @@ class InteractionRuleStore:
             return 0
         with self._mm._transaction() as conn:
             cur = conn.execute(
-                "DELETE FROM interaction_rules WHERE normalized_trigger = ?", (norm,)
+                "DELETE FROM interaction_rules "
+                "WHERE profile_id = active_profile() AND normalized_trigger = ?", (norm,)
             )
             removed = int(cur.rowcount)
         if removed > 0:
@@ -656,12 +666,14 @@ class InteractionRuleEngine:
         self._store = memory_manager.interaction_rules
         self._cached_rules: list[InteractionRule] = []
         self._cache_valid: bool = False
-        self._cached_db_sig: Optional[tuple[int, str, int, int]] = None
+        # (profile_id, *store signature): one profile's rules never satisfy another's cache
+        self._cached_db_sig: Optional[tuple[Any, ...]] = None
         self._last_refresh_at: Optional[str] = None
         self._persistence_errors: list[dict[str, str]] = []
         self._inconsistency_refreshes: int = 0
         self._store.register_change_listener(self._on_store_changed)
-        self.refresh_cache()
+        if memory_manager.profile_context.active_profile_id is not None:
+            self.refresh_cache()
 
     @property
     def store(self) -> InteractionRuleStore:
@@ -688,10 +700,13 @@ class InteractionRuleEngine:
         if len(self._persistence_errors) > 20:
             self._persistence_errors = self._persistence_errors[-20:]
 
+    def _current_signature(self) -> tuple[Any, ...]:
+        return (self._mm.profile_context.require(), *self._store.get_db_signature())
+
     def refresh_cache(self) -> list[InteractionRule]:
         """Reload all rules from persistent SQLite and update consistency fingerprint."""
         try:
-            sig = self._store.get_db_signature()
+            sig = self._current_signature()
             rules = self._store.list_rules(enabled_only=False)
             self._cached_rules = rules
             self._cached_db_sig = sig
@@ -706,9 +721,13 @@ class InteractionRuleEngine:
 
     def ensure_consistent(self) -> bool:
         """Verify runtime cache matches SQLite; refresh and report if out of sync."""
-        current_sig = self._store.get_db_signature()
+        current_sig = self._current_signature()
         if not self._cache_valid or self._cached_db_sig != current_sig:
-            was_external_drift = self._cache_valid and self._cached_db_sig is not None and self._cached_db_sig != current_sig
+            was_external_drift = (
+                self._cache_valid
+                and self._cached_db_sig is not None
+                and self._cached_db_sig[0] == current_sig[0]
+            )
             if was_external_drift:
                 self._inconsistency_refreshes += 1
                 logger.warning(

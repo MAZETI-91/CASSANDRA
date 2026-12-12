@@ -21,9 +21,9 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from continual_learning.memory.memory_manager import (
     MemoryCandidate,
@@ -31,6 +31,16 @@ from continual_learning.memory.memory_manager import (
     MemorySaveOutcome,
 )
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryPolicy
+from continual_learning.user_profiles import name_tokens
+from core.attribution import (
+    ClauseSubject,
+    StatementAttribution,
+    asks_for_a_fact,
+    attribute_statement,
+    find_clause_subject,
+    split_by_subject,
+)
+from core.social_profile import AVOIDED, LIKED, read_style_statements, values_to_store
 
 logger = logging.getLogger(__name__)
 
@@ -383,106 +393,6 @@ _GOAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-_PREFERENCE_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    (
-        "preference.response_length",
-        re.compile(
-            r"\b(?:aku|saya)\s+(?:lebih\s+suka|suka|pilih|maunya|ingin)\s+"
-            r"(?:jawaban|respons|balasan|penjelasan)\s+(?:yang\s+)?(singkat|ringkas|pendek|padat|to\s+the\s+point|langsung\s+ke\s+inti|detail|mendalam|panjang)\b",
-            re.IGNORECASE,
-        ),
-        "Preferensi panjang respons: {val}",
-    ),
-    (
-        "preference.response_length",
-        re.compile(
-            r"\b(?:tolong|mohon|please)\s+(?:jawab|balas|jelaskan)\s+(?:dengan\s+)?(singkat|ringkas|padat|langsung\s+ke\s+inti|detail|mendalam|briefly|concisely)\b",
-            re.IGNORECASE,
-        ),
-        "Preferensi panjang respons: {val}",
-    ),
-    (
-        "preference.communication_style",
-        re.compile(
-            r"\b(?:aku|saya)\s+(?:lebih\s+suka|suka|nyaman)\s+(?:gaya\s+|bahasa\s+|ngobrol\s+|komunikasi\s+)(?:yang\s+)?([^,.!?]{3,70})",
-            re.IGNORECASE,
-        ),
-        "Preferensi gaya komunikasi: {val}",
-    ),
-    (
-        "preference.communication_style",
-        re.compile(
-            r"\b(?:i\s+prefer|please\s+keep)\s+(?:responses?|replies?|answers?)\s+([^,.!?]{3,70})",
-            re.IGNORECASE,
-        ),
-        "Preferensi komunikasi: {val}",
-    ),
-    (
-        "preference.listening_first",
-        re.compile(
-            r"\b(?:aku|saya)\s+(?:cuma|hanya)\s+(?:mau|ingin)\s+(?:didengarkan|cerita|curhat)\s*(?:tanpa\s+saran|dulu)?\b",
-            re.IGNORECASE,
-        ),
-        "Lebih nyaman didengarkan terlebih dahulu sebelum diberi saran",
-    ),
-    (
-        "preference.pronoun_style",
-        re.compile(
-            r"\b(?:pakai|pake|ngobrol\s+(?:pakai|pake)|gaya)\s+(?:sapaan\s+)?(?:gue[\s\-/]+(?:lo|lu)|gw[\s\-/]+(?:lo|lu))\b",
-            re.IGNORECASE,
-        ),
-        "gue-lo",
-    ),
-    (
-        "preference.pronoun_style",
-        re.compile(
-            r"\b(?:pakai|pake|ngobrol\s+(?:pakai|pake)|gaya)\s+(?:sapaan\s+|bahasa\s+)?(?:saya[\s\-/]+anda|formal(?:\s+saya[\s\-/]+anda)?)\b",
-            re.IGNORECASE,
-        ),
-        "saya-Anda",
-    ),
-    (
-        "preference.pronoun_style",
-        re.compile(
-            r"\b(?:pakai|pake|ngobrol\s+(?:pakai|pake)|gaya)\s+(?:sapaan\s+)?aku[\s\-/]+kamu\b",
-            re.IGNORECASE,
-        ),
-        "aku-kamu",
-    ),
-    (
-        "preference.pronoun_style",
-        re.compile(
-            r"\b(?:panggil|sebut)\s+(?:pakai|pake)\s+nama\s+(?:aja|saja)\b",
-            re.IGNORECASE,
-        ),
-        "name_based",
-    ),
-    (
-        "preference.pronoun_style",
-        re.compile(
-            r"\b(?:pakai|pake|gunakan)\s+(?:gaya\s+|sapaan\s+)?netral\b",
-            re.IGNORECASE,
-        ),
-        "neutral",
-    ),
-    (
-        "preference.liked_topics",
-        re.compile(
-            r"\b(?:aku|saya|gue)\s+(?:suka\s+(?:banget\s+)?(?:bahas|ngobrol(?:in)?|diskusi)|tertarik\s+(?:sama|dengan))\s+([^,.!?]{3,80})",
-            re.IGNORECASE,
-        ),
-        "Topik yang disukai: {val}",
-    ),
-    (
-        "preference.avoid_topics",
-        re.compile(
-            r"\b(?:(?:aku|saya|gue)\s+(?:nggak|gak|ga|tidak)\s+suka\s+(?:bahas|ngomongin)|jangan\s+bahas|hindari\s+topik)\s+([^,.!?]{3,80})",
-            re.IGNORECASE,
-        ),
-        "Topik yang dihindari: {val}",
-    ),
-)
-
 _HOBBY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:hobi(?:ku|\s+(?:saya|aku))(?:\s+adalah)?|(?:aku|saya)\s+(?:punya\s+)?hobi|my\s+hobb(?:y|ies)\s+(?:is|are))\s+([^,.!?]{3,90})",
@@ -557,6 +467,14 @@ _PERSON_ROLE_BEFORE_NAME_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[st
     (re.compile(r"\b(?i:(?:nama\s+)?(?:teman|temen)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "friend", None),
     (re.compile(r"\b(?i:(?:nama\s+)?dosen(?:\s+pembimbing)?(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+((?:(?:Pak|Bu|Prof\.?)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "lecturer", None),
     (re.compile(r"\b(?i:(?:nama\s+)?mentor(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+((?:(?:Mas|Mbak|Pak|Bu)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "mentor", None),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:mantan)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "ex_partner", None),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:pacar|pasangan)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:kakak|adik|adek)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "sibling", None),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?sahabat(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "best_friend", None),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:teman|temen)\s+(?:kampus|kuliah|sekelas|kelas)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "classmate", "teman kampus"),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:rekan\s+kerja|(?:teman|temen)\s+(?:kerja|kantor))(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "colleague", "rekan kerja"),
+    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:teman|temen)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "friend", None),
+    (re.compile(r"\b(?i:punya\s+kenalan\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "acquaintance", None),
 )
 
 _PERSON_NAME_BEFORE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[str]], ...] = (
@@ -608,6 +526,15 @@ _PERSON_EXPLICIT_PAIR_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], 
 
 # Inline / anaphoric alias patterns: (pattern, sets_preferred_reference_bool)
 _PERSON_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
+    (  # "namanya Cinta, biasa aku panggil Cici"; "aku panggil Budi" alone may be calling out to Budi
+        re.compile(
+            r"\b(?i:namanya|bernama)\s+[A-Z][a-zA-Z'\-]{1,22}\s*,?\s*"
+            r"(?i:(?:tapi|dan|yang)\s+)?(?i:(?:biasa(?:nya)?|sering|suka)\s+)?"
+            r"(?i:(?:aku|saya|gue)\s+(?:(?:biasa|sering|suka)\s+)?(?:manggil|panggil)(?:nya|\s+dia)?|dipanggil)\s+"
+            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
+        ),
+        True,
+    ),
     (
         re.compile(
             r"\b(?i:(?:aku|saya|gue)\s+(?:biasa|sering|suka)?\s*(?:manggil|panggil)\s+(?:dia|orangnya|beliau|nya)|"
@@ -702,6 +629,9 @@ _STORY_BACKREF_RE = re.compile(
     r"percakapan\s+ini|yang\s+baru|sebelumnya|di\s+atas)\b",
     re.IGNORECASE,
 )
+
+# "Simpan cerita ini: hari ini aku menang lomba"
+_STORY_AFTER_COLON_RE = re.compile(r"^[^:\n]{4,70}:\s*(?P<story>\S+(?:\s+\S+){4,})\s*$")
 
 _FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE = re.compile(
     r"\b(?:aku|saya|gue|gw)\b.*\b(?:pernah|waktu\s+itu|akhir-akhir\s+ini|belakangan\s+ini|"
@@ -955,8 +885,35 @@ _NAME_BLACKLIST: frozenset[str] = frozenset(
         "gue", "gw", "dia", "mereka", "beliau", "pacar", "pacarku",
         "pasangan", "pasanganku", "mantan", "mantanku", "nama", "panggilan",
         "biasa", "sering", "orangnya",
+        "muslim", "islam", "kristen", "katolik", "hindu", "buddha", "konghucu",
+        "indonesia", "jawa", "sunda", "batak", "minang", "betawi", "bugis", "madura",
+        "introvert", "ekstrovert",
     }
 )
+
+
+def _clean_extracted_name(raw_group: str, *, max_len: int = 40) -> str:
+    cut = re.split(
+        r"\b(?:dan|tapi|tetapi|yang|dari|di|aku|saya|bukan|and|but|who|from|in|not)\b",
+        raw_group,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    cut = _TRAILING_NAME_PARTICLES_RE.sub("", cut.strip())
+    return _clean_phrase(cut, max_len=max_len)
+
+
+def _is_clean_person_name(name_str: str) -> bool:
+    if not name_str or len(name_str) < 2 or not _is_valid_declarative_value(name_str):
+        return False
+    tokens = [w.lower() for w in name_str.split()]
+    if not tokens or tokens[0] in _NAME_BLACKLIST:
+        return False
+    if "cassandra" in tokens:
+        return False
+    if any(tok in ("bukan", "namamu", "namaku", "lengkap", "panggilan") for tok in tokens):
+        return False
+    return True
 
 
 class MemoryExtractor:
@@ -994,8 +951,17 @@ class MemoryExtractor:
         now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
         candidates: list[MemoryCandidate] = []
         seen_keys: set[tuple[str, str]] = set()
+        own_names = self._manager.active_profile.known_names
+        known_names = self._known_people_names()
+        previous_subject: Optional[ClauseSubject] = None
+        attribution: Optional[str] = None
 
         def _add(cand: MemoryCandidate) -> None:
+            # "Cici mengambil jurusan Psikologi" is not a fact about the person speaking
+            about_other = previous_subject is not None and not previous_subject.is_speaker
+            if about_other and cand.category != MemoryCategory.TEMPORARY_CONTEXT.value:
+                return
+            cand = replace(cand, attribution=attribution)
             sig = (cand.category, cand.memory_key)
             if sig not in seen_keys:
                 seen_keys.add(sig)
@@ -1003,34 +969,22 @@ class MemoryExtractor:
 
         utterance_has_first_person = bool(_FIRST_PERSON_UTTERANCE_RE.search(text))
 
-        def _clean_extracted_name(raw_group: str, *, max_len: int = 40) -> str:
-            cut = re.split(
-                r"\b(?:dan|tapi|tetapi|yang|dari|di|aku|saya|bukan|and|but|who|from|in|not)\b",
-                raw_group,
-                maxsplit=1,
-                flags=re.IGNORECASE,
-            )[0]
-            cut = _TRAILING_NAME_PARTICLES_RE.sub("", cut.strip())
-            return _clean_phrase(cut, max_len=max_len)
-
-        def _is_clean_person_name(name_str: str) -> bool:
-            if not name_str or len(name_str) < 2 or not _is_valid_declarative_value(name_str):
-                return False
-            tokens = [w.lower() for w in name_str.split()]
-            if not tokens or tokens[0] in _NAME_BLACKLIST:
-                return False
-            if "cassandra" in tokens:
-                return False
-            if any(tok in ("bukan", "namamu", "namaku", "lengkap", "panggilan") for tok in tokens):
-                return False
-            return True
-
         explicit_preferred_seen = False
 
-        for clause, is_question in _split_clauses_with_question_flag(text):
+        for clause, is_question in (
+            (part, is_question)
+            for sentence, is_question in _split_clauses_with_question_flag(text)
+            for part in split_by_subject(sentence)
+        ):
             # Never extract declarative facts from direct questions (e.g. "aku kuliah di mana?", "namaku siapa?")
             if is_question:
                 continue
+            previous_subject = find_clause_subject(
+                clause, speaker_names=own_names, known_names=known_names, previous=previous_subject
+            )
+            attribution = self._attribute(
+                clause, now_dt, known_names, default_subject=previous_subject is None
+            ).to_json()
 
             # 1A. Profile — Full Legal Name (stored separately; NEVER used as default greeting name)
             if not _IDENTITY_NEGATION_RE.search(clause):
@@ -1335,31 +1289,7 @@ class MemoryExtractor:
                         )
                         break
 
-            # 7. Communication Preferences
-            for pref_key, pat, template in _PREFERENCE_PATTERNS:
-                m = pat.search(clause)
-                if m:
-                    if "{val}" in template and m.lastindex and m.lastindex >= 1:
-                        raw_val = _clean_phrase(m.group(1), max_len=90)
-                        if len(raw_val) < 3:
-                            continue
-                        val_text = template.format(val=raw_val)
-                    else:
-                        val_text = template
-                    _add(
-                        MemoryCandidate(
-                            category=MemoryCategory.PREFERENCE.value,
-                            memory_key=pref_key,
-                            memory_value=val_text,
-                            confidence=0.88,
-                            importance=0.85,
-                            source_request_id=source_request_id,
-                            extraction_method="rule_structured",
-                            source_utterance=text,
-                        )
-                    )
-
-            # 8. Routines
+            # 7. Routines
             for pat in _ROUTINE_PATTERNS:
                 m = pat.search(clause)
                 if m:
@@ -1384,7 +1314,7 @@ class MemoryExtractor:
                         )
                         break
 
-            # 9. Temporary context / commitments with explicit expiration
+            # 8. Temporary context / commitments with explicit expiration
             for pat, default_days in _TEMPORARY_COMMITMENT_PATTERNS:
                 m = pat.search(clause)
                 if m:
@@ -1415,6 +1345,8 @@ class MemoryExtractor:
                         )
                         break
 
+        candidates += self._preference_candidates(text, source_request_id, now_dt, known_names)
+
         # Optional local LLM-assisted structured extraction (same sequential model only)
         if self._llm_extract_fn is not None and not candidates:
             llm_cands = self._extract_via_optional_llm(
@@ -1424,6 +1356,76 @@ class MemoryExtractor:
                 _add(cand)
 
         return candidates
+
+    def _preference_candidates(
+        self, text: str, source_request_id: Optional[str], now_dt: datetime, known_names: Sequence[str]
+    ) -> list[MemoryCandidate]:
+        """Lasting wishes about CASSANDRA's way of talking, and topics the speaker likes or avoids."""
+        people = name_tokens(*known_names)
+        statements = [
+            statement
+            for statement in read_style_statements(text, lasting_only=True)
+            # "Aku tertarik sama Rina" is about a person, not a topic
+            if statement.key not in (LIKED, AVOIDED) or not name_tokens(statement.value) & people
+        ]
+        if not statements:
+            return []
+        attribution = self._attribute(text, now_dt, known_names, default_subject=True)
+        if attribution.heard_from is not None:
+            return []  # "Cici bilang aku suka ..." is somebody else's claim
+        stored = {
+            item.memory_key: item.memory_value
+            for item in self._manager.list_memories(
+                category=MemoryCategory.PREFERENCE.value, include_expired_sweep=False
+            )
+        }
+        return [
+            MemoryCandidate(
+                category=MemoryCategory.PREFERENCE.value,
+                memory_key=key,
+                memory_value=value,
+                confidence=0.88,
+                importance=0.85,
+                source_request_id=source_request_id,
+                extraction_method="rule_structured",
+                source_utterance=text,
+                attribution=attribution.to_json(),
+            )
+            for key, value in values_to_store(statements, stored).items()
+        ]
+
+    def _known_people_names(self) -> list[str]:
+        return [
+            name
+            for person in self._manager.longitudinal.list_people(status="active", limit=100)
+            for name in person.all_names
+        ]
+
+    def _attribute(
+        self,
+        text: str,
+        now_dt: datetime,
+        known_names: Sequence[str],
+        *,
+        default_subject: bool = False,
+        people: Sequence[str] = (),
+    ) -> StatementAttribution:
+        """Provenance stored with a memory. ``people`` were linked to it by other rules."""
+        speaker = self._manager.active_speaker
+        found = attribute_statement(
+            text,
+            speaker=speaker.name,
+            speaker_id=speaker.profile_id,
+            speaker_names=self._manager.active_profile.known_names,
+            known_names=known_names,
+            said_at=now_dt.isoformat(timespec="seconds"),
+            speaker_confidence=speaker.confidence,
+        )
+        subjects = found.subjects or (
+            (speaker.name or "pembicara",) if default_subject and not people else ()
+        )
+        extra = [p for p in people if not any(name_tokens(p) & name_tokens(s) for s in subjects)]
+        return replace(found, subjects=(*subjects, *extra)[:4])
 
     def _extract_via_optional_llm(
         self,
@@ -1645,6 +1647,9 @@ class MemoryExtractor:
                 return False
             return True
 
+        own_names = {n.lower() for n in self._manager.active_profile.known_names}
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+
         # Build synthetic recent-turn history for multi-turn pronoun & alias resolution
         recent_history: list[dict[str, str]] = [
             {"role": "user", "content": str(m)}
@@ -1723,6 +1728,9 @@ class MemoryExtractor:
                     nm = _clean_phrase(m.group(1), max_len=50)
                     if not _valid_third_party_name(nm):
                         continue
+                    # "Aku Cici pacarnya Aris": the active user is not a third party
+                    if pattern_group is _PERSON_NAME_BEFORE_ROLE_PATTERNS and nm.lower() in own_names:
+                        continue
                     aliases_for_person = [
                         a for a, _sp in inline_aliases if a.lower() != nm.lower()
                     ]
@@ -1757,7 +1765,7 @@ class MemoryExtractor:
                 name_b = _clean_phrase(pm.group(2), max_len=40)
                 if not (_valid_third_party_name(name_a) and _valid_third_party_name(name_b)):
                     continue
-                if name_a.lower() == name_b.lower():
+                if name_a.lower() == name_b.lower() or own_names & {name_a.lower(), name_b.lower()}:
                     continue
                 target_nm = name_a if target_first else name_b
                 alias_nm = name_b if target_first else name_a
@@ -1939,7 +1947,10 @@ class MemoryExtractor:
         recovered_count = 0
         if explicit_story_save:
             meta_stripped = _WS_RE.sub(" ", _META_SAVE_STRIP_RE.sub(" ", text)).strip(_PUNCT_STRIP)
-            needs_prior_recovery = (
+            own_story = _STORY_AFTER_COLON_RE.match(text)
+            if own_story is not None:
+                story_source_text = own_story.group("story")
+            needs_prior_recovery = own_story is None and (
                 len(meta_stripped.split()) < 12 or bool(_STORY_BACKREF_RE.search(text))
             )
             if needs_prior_recovery and recent_user_messages:
@@ -1950,6 +1961,9 @@ class MemoryExtractor:
                         continue
                     if detect_explicit_story_save_intent(prev_clean):
                         continue
+                    prev_clean = " ".join(
+                        s for s in re.split(r"(?<=[.!?])\s+|\n+", prev_clean) if not asks_for_a_fact(s)
+                    ).strip()
                     if len(prev_clean.split()) >= 4:
                         prior_chunks.append(prev_clean)
                     if len(prior_chunks) >= 3:
@@ -2200,6 +2214,13 @@ class MemoryExtractor:
                         user_perspective=narrative.user_perspective,
                         user_concerns=narrative.user_concerns,
                         already_discussed=narrative.already_discussed,
+                        attribution=self._attribute(
+                            story_source_text,
+                            now_dt,
+                            self._known_people_names(),
+                            default_subject=True,
+                            people=linked_names,
+                        ).to_json(),
                         now_utc=now_utc,
                     )
                     if ep_action == "saved":
@@ -2313,6 +2334,33 @@ class MemoryExtractor:
                 )
         except Exception:
             pass
+
+        # Speakers who did not agree to be remembered leave nothing behind.
+        if not self._manager.persistence_allowed():
+            return ExtractionBatchResult(
+                source_request_id=source_request_id,
+                status="skipped_profile_memory_disabled",
+                latency_ms=round((time.perf_counter() - start_ts) * 1000.0, 2),
+                write_state="policy_rejected",
+                explicit_save_requested=detect_explicit_story_save_intent(user_message),
+                explicit_save_reason="obrolan dengan pembicara ini tidak disimpan",
+            )
+
+        # The app settles who is talking before a message gets here. Other callers do not, so
+        # a message that says "aku Cici" must not be stored as the active person's own.
+        from core.speaker_identity import names_someone_else
+
+        if self._manager.profile_context.speaker is None and names_someone_else(
+            user_message, self._manager
+        ):
+            return ExtractionBatchResult(
+                source_request_id=source_request_id,
+                status="skipped_identity_unconfirmed",
+                latency_ms=round((time.perf_counter() - start_ts) * 1000.0, 2),
+                write_state="cancelled",
+                explicit_save_requested=detect_explicit_story_save_intent(user_message),
+                explicit_save_reason="identitas pembicara belum dikonfirmasi",
+            )
 
         # M5.3.4 Section 8: Deduplicate sync pre-commit + async post-turn extraction
         # for the exact same source_request_id so one save produces ONE write event!

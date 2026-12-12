@@ -18,6 +18,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from continual_learning.memory.memory_extractor import MemoryExtractor
 from continual_learning.memory.memory_manager import MemoryManager
 from continual_learning.memory.memory_retriever import MemoryRetriever
@@ -470,3 +472,27 @@ def test_singular_vs_plural_indonesian_reference_policy(tmp_path: Path) -> None:
     )
     assert "pertimbangan mereka dulu." in plural_sent
     assert "pelan-pelan ke dia." in plural_sent
+
+
+@pytest.mark.parametrize(
+    "text, name, nickname, relationship",
+    (
+        ("Aku punya teman namanya Nabila, biasanya kupanggil Bila", "Nabila", "Bila", "friend"),
+        ("Aku punya teman dekat, namanya Nabila, biasa aku panggil Bila", "Nabila", "Bila", "friend"),
+        ("Pacarku namanya Nabila, aku panggil Bila", "Nabila", "Bila", "partner"),
+        ("Aku punya teman kuliah namanya Budi", "Budi", None, "classmate"),
+        ("Aku punya kenalan namanya Budi", "Budi", None, "acquaintance"),
+        ("Aku punya teman namanya Budi. Nanti aku panggil Sari", "Budi", None, "friend"),
+    ),
+)
+def test_a_person_introduced_with_punya(
+    tmp_path: Path, text: str, name: str, nickname: str | None, relationship: str
+) -> None:
+    manager = MemoryManager(tmp_path / "people.db")
+    MemoryExtractor(manager).process_turn(
+        user_message=text, assistant_response="Oke.", source_request_id="r1"
+    )
+    (person,) = manager.longitudinal.list_people()
+    assert (person.canonical_name, person.preferred_reference, person.relationship_to_user) == (
+        name, nickname, relationship,
+    )

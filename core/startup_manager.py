@@ -15,6 +15,8 @@ Concurrency & Safety Guarantees:
   early application shutdown — preventing duplicate or orphan processes.
 - Warm-up inference is minimal, silent, executed at most once per startup, and
   NEVER added to chat history, personal memory, or UI messages.
+- The pipeline prepares the conversation it is constructed with: the device owner's.
+  Nothing waits for a person to choose who they are (M5.6).
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from continual_learning.memory.memory_manager import (
     MemoryManager,
     verify_database_integrity,
 )
+from continual_learning.user_profiles import ConversationSession
 from core.adaptive_greeting import AdaptiveGreetingEngine, GreetingResult
 from core.backends.base_backend import BackendCancelledError, BackendGenerateRequest
 from core.backends.llama_cpp_backend import query_nvidia_smi_vram_mb
@@ -119,7 +122,7 @@ class StartupManager(QObject):
         engine: Any,
         memory_manager: MemoryManager,
         greeting_engine: AdaptiveGreetingEngine,
-        session_id: str,
+        session: ConversationSession,
         config: Optional[dict[str, Any]] = None,
         project_root: Optional[Path] = None,
         gpu_probe: Optional[Callable[[], tuple[Optional[float], Optional[float], Optional[float]]]] = None,
@@ -129,7 +132,7 @@ class StartupManager(QObject):
         self._engine = engine
         self._memory_manager = memory_manager
         self._greeting_engine = greeting_engine
-        self._session_id = session_id
+        self._session = session
         self._config = config or {}
         self._project_root = project_root or Path(__file__).resolve().parent.parent
         self._gpu_probe = gpu_probe or query_nvidia_smi_vram_mb
@@ -453,7 +456,10 @@ class StartupManager(QObject):
             warmup_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             stage_timings[StartupStage.MODEL_WARMUP.value] = warmup_latency_ms
 
-            # --- STAGE 6: MEMORY_INIT (lightweight startup slice only) ---
+            # --- STAGE 6: MEMORY_INIT (lightweight startup slice of the owner's memory) ---
+            session = self._session
+            as_speaker = self._memory_manager.profile_context.bound
+
             t0 = time.perf_counter()
             self._emit_stage(6, StartupStage.MEMORY_INIT, STARTUP_STAGE_SEQUENCE[5][1])
             self._check_cancelled()
@@ -466,12 +472,14 @@ class StartupManager(QObject):
                         "Pemeriksaan integritas database memori lokal mendeteksi masalah.",
                         f"PRAGMA integrity_check failed: {integrity_msg}",
                     )
-                self._memory_manager.expire_stale_memories()
-                store = self._memory_manager.longitudinal
-                retired_count = store.retire_stale_threads(max_age_days=self._stale_thread_days)
-                preferred_name = store.get_preferred_addressing_name()
-                safe_threads = store.list_greeting_safe_threads(limit=3)
-                safe_thread_count = len(safe_threads)
+                with as_speaker(session.profile_id, session.speaker):
+                    self._memory_manager.expire_stale_memories()
+                    store = self._memory_manager.longitudinal
+                    retired_count = store.retire_stale_threads(
+                        max_age_days=self._stale_thread_days
+                    )
+                    preferred_name = store.get_preferred_addressing_name()
+                    safe_thread_count = len(store.list_greeting_safe_threads(limit=3))
             except StartupStageError:
                 raise
             except Exception as exc:
@@ -490,18 +498,19 @@ class StartupManager(QObject):
             self._emit_stage(7, StartupStage.GENERATE_GREETING, STARTUP_STAGE_SEQUENCE[6][1])
             self._check_cancelled()
 
-            if self._dynamic_greeting_enabled and backend_name == "llama.cpp" and llama is not None:
-                greeting_result = self._greeting_engine.generate_dynamic_llm_greeting(
-                    llama,
-                    session_id=self._session_id,
-                    cancel_event=self._cancel_event,
-                    record_timestamp=True,
-                )
-            else:
-                greeting_result = self._greeting_engine.generate_greeting(
-                    session_id=self._session_id,
-                    record_timestamp=True,
-                )
+            with as_speaker(session.profile_id, session.speaker):
+                if self._dynamic_greeting_enabled and backend_name == "llama.cpp" and llama is not None:
+                    greeting_result = self._greeting_engine.generate_dynamic_llm_greeting(
+                        llama,
+                        session_id=session.session_id,
+                        cancel_event=self._cancel_event,
+                        record_timestamp=True,
+                    )
+                else:
+                    greeting_result = self._greeting_engine.generate_greeting(
+                        session_id=session.session_id,
+                        record_timestamp=True,
+                    )
 
             self._check_cancelled()
             stage_timings[StartupStage.GENERATE_GREETING.value] = round(

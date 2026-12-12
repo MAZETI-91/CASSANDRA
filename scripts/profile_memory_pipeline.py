@@ -234,10 +234,10 @@ def profile_size(n_records: int, *, runs: int = 15) -> dict[str, Any]:
                 conn.executemany(
                     """
                     INSERT INTO memory_items (
-                        memory_id, category, memory_key, memory_value, content_hash, source_request_id,
+                        profile_id, memory_id, category, memory_key, memory_value, content_hash, source_request_id,
                         confidence, importance, created_at, updated_at, last_accessed_at,
                         expires_at, status, extraction_method, privacy_class
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (

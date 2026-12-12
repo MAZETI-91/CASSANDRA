@@ -53,8 +53,15 @@ from core.conversation_policy import (
     sanitize_first_meeting_claims,
 )
 from core.conversation_state import ConversationStateTracker
+from core.identity import (
+    ActiveIdentity,
+    find_asked_about_person,
+    other_person_privacy_reply,
+    sensitive_data_reply,
+)
 from core.prompt_manager import PROMPT_VERSION, PromptManager
 from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
+from core.social_profile import HOBBIES
 from core.tool_orchestrator import ToolOrchestrator
 
 logger = logging.getLogger(__name__)
@@ -214,6 +221,7 @@ class InferenceEngine:
         self._critical_min_free_vram_mb = float(critical_min_free_vram_mb)
         self._max_memory_context_tokens = max(48, int(max_memory_context_tokens))
         self._conversation_state = ConversationStateTracker()
+        self._drop_prompt_cache = False
         self._inference_lock = threading.Lock()
 
     @property
@@ -229,6 +237,7 @@ class InferenceEngine:
         resolved_people: Sequence[Any] = (),
         retrieved_episodes: Sequence[Any] = (),
         allow_card: bool = True,
+        active_speaker: Optional[str] = None,
     ) -> tuple[str, Optional[str]]:
         """Update working semantic-role state and build compact context card when relevant."""
         try:
@@ -246,6 +255,7 @@ class InferenceEngine:
                 known_people=known_people,
                 resolved_people=resolved_people,
                 retrieved_episodes=retrieved_episodes,
+                active_speaker=active_speaker,
             )
             if not allow_card:
                 return "", None
@@ -663,42 +673,69 @@ class InferenceEngine:
     def conversation_controller(self) -> ConversationDepthController:
         return self._conversation_controller
 
+    def _load_identity(self, message: str) -> Optional[ActiveIdentity]:
+        """Identity of the active speaker. Raises when no memory space is active."""
+        manager = getattr(self._memory_retriever, "manager", None)
+        return ActiveIdentity.load(manager, message) if hasattr(manager, "active_profile") else None
+
+    def _asks_for_locked_address(self, message: str, identity: ActiveIdentity) -> bool:
+        """A stored address is requested by somebody whose identity rests on a typed name."""
+        from continual_learning.memory.memory_extractor import _EXPLICIT_SAVE_INTENT_RE
+        from continual_learning.memory.memory_retriever import _EXPLICIT_ADDRESS_QUERY_RE
+
+        return (
+            not identity.speaker.permissions.sensitive_records
+            and _EXPLICIT_ADDRESS_QUERY_RE.search(message) is not None
+            and _EXPLICIT_SAVE_INTENT_RE.search(message) is None
+            and bool(self._memory_retriever.manager.longitudinal.list_sensitive_records())
+        )
+
+    def reset_session_context(self) -> None:
+        """Drop everything derived from the previous speaker before a new session starts.
+
+        Raw history is owned by the chat panel and passed in per call, so the engine
+        only holds the working state card, the rule cache, and the server's reusable
+        prompt context.
+        """
+        self._conversation_state.reset()
+        self._drop_prompt_cache = True
+        manager = getattr(self._memory_retriever, "manager", None)
+        if manager is not None and hasattr(manager, "interaction_rule_engine"):
+            manager.interaction_rule_engine.invalidate_cache()
+
     def _read_user_preferences_and_familiarity(self) -> tuple[dict[str, str], bool]:
-        """Read active preference memories, preferred name, & prior familiarity flag safely."""
+        """The active person's own preferences, and whether CASSANDRA talked with them before."""
         prefs: dict[str, str] = {}
         has_known_history = False
         if self._memory_retriever is None or not hasattr(self._memory_retriever, "manager"):
             return prefs, has_known_history
         try:
             mgr = self._memory_retriever.manager
-            active_items = mgr.list_memories(status="active", include_expired_sweep=False, limit=50)
-            has_known_history = bool(active_items)
+            for item in mgr.list_memories(category="preference", include_expired_sweep=False):
+                prefs[item.memory_key.strip().lower()] = item.memory_value.strip()
+            active_items = mgr.list_memories(category="profile", include_expired_sweep=False)
             for item in active_items:
-                if getattr(item, "category", "") == "preference":
-                    key = str(getattr(item, "memory_key", "") or "").strip().lower()
-                    val = str(getattr(item, "memory_value", "") or "").strip()
-                    if key and val:
-                        prefs[key] = val
-            if hasattr(mgr, "longitudinal"):
-                store = mgr.longitudinal
-                pref_name = store.get_preferred_addressing_name()
-                if pref_name:
-                    prefs["_preferred_name"] = pref_name
-                if "preference.pronoun_style" not in prefs:
-                    prefs["preference.pronoun_style"] = store.get_pronoun_style()
-                people = store.list_people(status="active", limit=30)
-                if people:
-                    has_known_history = True
-                    names: list[str] = []
-                    for p in people:
-                        names.append(p.canonical_name)
-                        names.extend(p.aliases)
-                    prefs["_known_person_names"] = "|".join(dict.fromkeys(names))
-                if not has_known_history and (
-                    store.list_episodes(status="non_deleted", limit=1)
-                    or store.list_threads(status="all", limit=1)
-                ):
-                    has_known_history = True
+                if item.memory_key == HOBBIES:
+                    prefs[HOBBIES] = item.memory_value.strip()
+            store = mgr.longitudinal
+            pref_name = store.get_preferred_addressing_name()
+            if pref_name:
+                prefs["_preferred_name"] = pref_name
+            prefs["preference.pronoun_style"] = store.get_pronoun_style()
+            people = store.list_people(status="active", limit=30)
+            if people:
+                names = [name for person in people for name in person.all_names]
+                prefs["_known_person_names"] = "|".join(dict.fromkeys(names))
+            has_known_history = bool(
+                people
+                or mgr.list_memories(include_expired_sweep=False, limit=1)
+                or store.list_episodes(status="non_deleted", limit=1)
+                or store.list_threads(status="all", limit=1)
+                or (
+                    mgr.persistence_allowed()
+                    and mgr.profiles.interaction_counts(mgr.active_profile.profile_id)[0] > 0
+                )
+            )
         except Exception as exc:
             logger.debug("Could not read user conversation preferences safely: %s", exc)
         return prefs, has_known_history
@@ -709,6 +746,7 @@ class InferenceEngine:
         *,
         history: Optional[Sequence[dict[str, str]]],
         retrieved_memories: Optional[Sequence[Any]] = None,
+        may_ask: bool = True,
     ) -> ConversationStrategy:
         user_prefs, has_known = self._read_user_preferences_and_familiarity()
         return self._conversation_controller.decide(
@@ -717,6 +755,7 @@ class InferenceEngine:
             user_preferences=user_prefs,
             has_known_user_history=has_known,
             retrieved_memories=retrieved_memories,
+            may_ask=may_ask,
         )
 
     def generate_reply(
@@ -727,9 +766,11 @@ class InferenceEngine:
         cancel_event: Optional[threading.Event] = None,
         max_new_tokens: Optional[int] = None,
         seed: Optional[int] = None,
+        may_ask: bool = True,
     ) -> InferenceResult:
         """Generate a safe local conversational response in Indonesian.
 
+        ``may_ask=False`` keeps the reply free of questions, for when the app asks one next.
         Must be called from a background thread (never directly on the Qt GUI thread).
         """
         cleaned_message = (user_message or "").strip()
@@ -739,6 +780,7 @@ class InferenceEngine:
         if cancel_event is not None and cancel_event.is_set():
             raise InferenceCancelledError("Permintaan dibatalkan.")
 
+        identity = self._load_identity(cleaned_message)
         start_ts = time.perf_counter()
         request_id = str(uuid.uuid4())
         active_model_id = self.active_model_id
@@ -835,6 +877,45 @@ class InferenceEngine:
                 model_sha256=model_sha256,
             )
 
+        def _local_result(text: str, source: str) -> InferenceResult:
+            elapsed = (time.perf_counter() - start_ts) * 1000.0
+            _safe_log(status="success", latency_ms=elapsed, device=source)
+            return InferenceResult(
+                response_text=text,
+                latency_ms=round(elapsed, 2),
+                prompt_tokens=0,
+                generated_tokens=0,
+                peak_vram_mb=None,
+                used_model=False,
+                safety_action=assessment.action,
+                risk_level=assessment.risk_level,
+                thinking_disabled=True,
+                model_id=active_model_id,
+                device=source,
+                dtype=self.active_backend.dtype_name,
+                request_id=request_id,
+                adapter_sha256=adapter_sha256,
+                resolution_source=source,
+                runtime_backend=runtime_backend,
+                runtime_version=runtime_version,
+                model_sha256=model_sha256,
+            )
+
+        # 1.2 Limits of the active speaker, answered without the model: it cannot see other
+        # people's conversations and would rather guess than say so
+        if identity is not None:
+            manager = self._memory_retriever.manager
+            other = find_asked_about_person(cleaned_message, manager)
+            if other is not None:
+                return _local_result(
+                    other_person_privacy_reply(
+                        other, identity.speaker, identity.owner.preferred_name
+                    ),
+                    "speaker_privacy",
+                )
+            if self._asks_for_locked_address(cleaned_message, identity):
+                return _local_result(sensitive_data_reply(identity.speaker), "speaker_privacy")
+
         # 1.5 Deterministic personal fact lookup from verified local SQLite memories
         if self._fact_resolver is not None:
             try:
@@ -847,6 +928,15 @@ class InferenceEngine:
                     type(exc).__name__,
                     exc,
                 )
+                resolution = None
+
+            if (
+                resolution is not None
+                and resolution.status == "unknown"
+                and identity is not None
+                and not identity.profile.persists_memory
+            ):
+                # Nothing is ever stored for this speaker; the session history may know.
                 resolution = None
 
             if resolution is not None and resolution.matched:
@@ -904,6 +994,21 @@ class InferenceEngine:
                 rule_store = rule_engine.store
                 create_cmd = extract_interaction_rule_command(cleaned_message)
                 delete_cmd = extract_interaction_rule_delete_command(cleaned_message)
+
+                if (
+                    create_cmd is not None
+                    and identity is not None
+                    and not identity.profile.persists_memory
+                ):
+                    return _local_result(
+                        "Aturan balasan tidak bisa kusimpan, karena "
+                        + (
+                            "isi obrolan ini tidak disimpan."
+                            if not identity.profile.has_memory_space
+                            else "pemilik perangkat menonaktifkan memori untukmu."
+                        ),
+                        "interaction_rule_unavailable",
+                    )
 
                 if create_cmd is not None:
                     trig, resp = create_cmd
@@ -1112,6 +1217,8 @@ class InferenceEngine:
                     max_new_tokens=max_new_tokens,
                     safe_log=_safe_log,
                     seed=seed,
+                    identity=identity,
+                    may_ask=may_ask,
                 )
                 if llama_result is not None:
                     return llama_result
@@ -1161,7 +1268,9 @@ class InferenceEngine:
                 status_callback("CASSANDRA sedang menyusun respons...")
 
             # 3. Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
-            strategy = self._decide_conversation_strategy(cleaned_message, history=history)
+            strategy = self._decide_conversation_strategy(
+                cleaned_message, history=history, may_ask=may_ask
+            )
             memory_context_block: Optional[str] = None
             retrieved_memory_ids: tuple[str, ...] = ()
             resolved_people_for_turn: Sequence[Any] = ()
@@ -1195,6 +1304,7 @@ class InferenceEngine:
                 cleaned_message=cleaned_message,
                 resolved_people=resolved_people_for_turn,
                 allow_card=allow_state_card,
+                active_speaker=identity.speaker.name if identity else None,
             )
             effective_mem_tokens = (
                 max(self._max_memory_context_tokens, 500)
@@ -1210,6 +1320,8 @@ class InferenceEngine:
                 max_memory_tokens=effective_mem_tokens,
                 conversation_guidance=strategy.instruction_block,
                 conversation_context=conv_context_card or None,
+                identity_block=identity.prompt_block if identity else None,
+                reply_language=strategy.reply_language,
             )
 
             torch_module = self._loader._get_torch()
@@ -1360,6 +1472,8 @@ class InferenceEngine:
                         extra_safety_note=assessment.extra_system_instruction,
                         memory_context=memory_context_block,
                         max_memory_tokens=self._max_memory_context_tokens,
+                        identity_block=identity.prompt_block if identity else None,
+                        reply_language=strategy.reply_language,
                     )
                     retry_encoded = tokenizer(
                         retry_built.formatted_text,
@@ -1417,6 +1531,10 @@ class InferenceEngine:
                     )
 
                 # 4. Post-generation safety verification
+                if identity is not None:
+                    cleaned_reply = identity.clean_reply(
+                        cleaned_reply, user_message=cleaned_message, history=history
+                    )
                 post_check = self._safety.validate_assistant_output(
                     cleaned_reply, assessment=assessment
                 )
@@ -1529,6 +1647,8 @@ class InferenceEngine:
         max_new_tokens: Optional[int],
         safe_log: Callable[..., None],
         seed: Optional[int] = None,
+        identity: Optional[ActiveIdentity] = None,
+        may_ask: bool = True,
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
@@ -1623,7 +1743,9 @@ class InferenceEngine:
             status_callback("CASSANDRA sedang menyusun respons...")
 
         # Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
-        strategy = self._decide_conversation_strategy(cleaned_message, history=history)
+        strategy = self._decide_conversation_strategy(
+            cleaned_message, history=history, may_ask=may_ask
+        )
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
         resolved_people_for_turn: Sequence[Any] = ()
@@ -1888,6 +2010,7 @@ class InferenceEngine:
             resolved_people=resolved_people_for_turn,
             retrieved_episodes=retrieved_eps_for_turn,
             allow_card=allow_state_card,
+            active_speaker=identity.speaker.name if identity else None,
         )
         if state_ambig_hint and "KLARIFIKASI AMBIGUITAS" not in turn_guidance:
             turn_guidance += (
@@ -1909,6 +2032,8 @@ class InferenceEngine:
             max_memory_tokens=effective_mem_tokens,
             conversation_guidance=turn_guidance,
             conversation_context=conv_context_card or None,
+            identity_block=identity.prompt_block if identity else None,
+            reply_language=strategy.reply_language,
         )
 
         # Enforce critical low-memory guard before calling llama-server
@@ -1971,7 +2096,9 @@ class InferenceEngine:
             cancel_event=cancel_event,
             thinking_disabled=not self._enable_thinking,
             seed=seed,
+            reuse_prompt_cache=not self._drop_prompt_cache,
         )
+        self._drop_prompt_cache = False
 
         tool_rounds = 0
         tool_names_executed: tuple[str, ...] = ()
@@ -2021,6 +2148,8 @@ class InferenceEngine:
                     max_memory_tokens=effective_mem_tokens,
                     conversation_guidance=turn_guidance,
                     conversation_context=conv_context_card or None,
+                    identity_block=identity.prompt_block if identity else None,
+                    reply_language=strategy.reply_language,
                 )
                 retry_req = BackendGenerateRequest(
                     messages=retry_built.messages,
@@ -2055,6 +2184,10 @@ class InferenceEngine:
                     cleaned_reply = retry_text
                     resp = retry_resp
 
+            if identity is not None:
+                cleaned_reply = identity.clean_reply(
+                    cleaned_reply, user_message=cleaned_message, history=history
+                )
             post_check = self._safety.validate_assistant_output(
                 cleaned_reply, assessment=assessment
             )

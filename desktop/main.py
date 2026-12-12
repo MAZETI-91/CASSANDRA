@@ -5,6 +5,9 @@ Usage:
     python -m desktop.main --start-compact
     python -m desktop.main --auto-close-ms 1500
     python -m desktop.main --smoke-prompt "Halo CASSANDRA, aku sedikit lelah hari ini."
+
+The app opens straight into the device owner's conversation. Who is talking is worked out
+from the conversation itself, see ``desktop.speaker_sessions``.
 """
 
 from __future__ import annotations
@@ -16,9 +19,10 @@ import queue
 import sys
 import threading
 import uuid
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ContextManager, Optional, Sequence
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
@@ -44,6 +48,10 @@ from continual_learning.memory.memory_manager import MemoryManager
 from continual_learning.memory.memory_policy import MemoryPolicy
 from continual_learning.memory.memory_ranker import MemoryRanker
 from continual_learning.memory.memory_retriever import MemoryRetriever
+from continual_learning.user_profiles import (
+    ConversationSession,
+    ProfileContext,
+)
 from core.adaptive_greeting import AdaptiveGreetingEngine
 from core.backends.llama_cpp_backend import LlamaCppBackend
 from core.inference import (
@@ -67,7 +75,8 @@ from core.model_monitor import ModelMonitor
 from core.model_registry import ModelRegistry, ModelVersion
 from core.startup_manager import StartupManager, StartupResult
 from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
-from desktop.ui.chat_panel import ChatPanel
+from desktop.speaker_sessions import SpeakerSessionManager
+from desktop.ui.chat_panel import LOCAL_REPLY_META_ID, ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
 from desktop.ui.memory_dialog import MemoryManagementDialog
@@ -255,8 +264,15 @@ class _PythonWorkerThread:
             try:
                 kind = task[0]
                 if kind == "generate":
-                    _, user_message, history = task
-                    self._worker.run_generation(user_message, history)
+                    _, user_message, history, session, may_ask = task
+                    self._worker.run_generation(user_message, history, session, may_ask)
+                elif kind == "close_session":
+                    self._worker.run_close_session()
+                elif kind == "reset_context":
+                    self._worker.run_reset_context()
+                elif kind == "retract_turn":
+                    _, request_id, since, session = task
+                    self._worker.run_retract_turn(request_id, since, session)
                 elif kind == "preload":
                     self._worker.run_preload()
                 elif kind == "unload":
@@ -265,16 +281,13 @@ class _PythonWorkerThread:
                     _, target_version, fallback_version = task
                     self._worker.run_switch_model(target_version, fallback_version)
                 elif kind == "extract_memory":
-                    if len(task) >= 5:
-                        _, user_message, assistant_response, request_id, recent_user_messages = task
-                    else:
-                        _, user_message, assistant_response, request_id = task
-                        recent_user_messages = ()
+                    _, user_message, assistant_response, request_id, recent, session = task
                     self._worker.run_memory_extraction(
                         user_message=user_message,
                         assistant_response=assistant_response,
                         request_id=request_id,
-                        recent_user_messages=recent_user_messages,
+                        recent_user_messages=recent,
+                        session=session,
                     )
             except Exception:
                 logger.exception("Unhandled error in background worker loop.")
@@ -296,20 +309,25 @@ class InferenceWorker(QObject):
     preload_finished = Signal(bool, str)
     unload_finished = Signal()
     switch_finished = Signal(object)
-    memory_extracted = Signal(object)
+    memory_extracted = Signal(object, object)  # ExtractionBatchResult, its ConversationSession
+    session_closed = Signal()
 
     def __init__(
         self,
         engine: InferenceEngine,
         cancel_event: threading.Event,
+        shutdown_event: threading.Event,
         memory_extractor: Optional[MemoryExtractor] = None,
         min_free_ram_for_extraction_mb: float = 256.0,
         on_extraction_done: Optional[Any] = None,
+        profile_context: Optional[ProfileContext] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._cancel_event = cancel_event
+        self._shutdown_event = shutdown_event
+        self._profile_context = profile_context
         self._memory_extractor = memory_extractor
         self._min_free_ram_for_extraction_mb = max(0.0, float(min_free_ram_for_extraction_mb))
         self._on_extraction_done = on_extraction_done
@@ -333,8 +351,44 @@ class InferenceWorker(QObject):
     def _engine_backend_name(self) -> str:
         return str(getattr(self._engine, "active_backend_name", "llama.cpp"))
 
+    def _as_speaker_of(self, session: Optional[ConversationSession]) -> ContextManager[None]:
+        """Read and write as the person who sent the message, whoever is talking now."""
+        if session is None or self._profile_context is None:
+            return nullcontext()
+        return self._profile_context.bound(session.profile_id, session.speaker)
+
+    def run_close_session(self) -> None:
+        """Clear speaker-specific engine state once every earlier task is finished.
+
+        Tasks run in order and queued signals arrive in order, so when the GUI receives
+        ``session_closed`` nothing from the old session can still reach it.
+        """
+        try:
+            self.run_reset_context()
+        finally:
+            self.session_closed.emit()
+
+    def run_reset_context(self) -> None:
+        """Forget what the engine derived from the previous speaker."""
+        if hasattr(self._engine, "reset_session_context"):
+            self._engine.reset_session_context()
+
+    def run_retract_turn(
+        self, request_id: str, since: str, session: ConversationSession
+    ) -> None:
+        """Take back what one message stored for a person who did not write it."""
+        if self._memory_extractor is None:
+            return
+        with self._as_speaker_of(session):
+            undone = self._memory_extractor._manager.retract_turn(request_id, since=since)
+        logger.info("Retracted %d records after a speaker correction.", undone)
+
     def run_generation(
-        self, user_message: str, history: list[dict[str, str]]
+        self,
+        user_message: str,
+        history: list[dict[str, str]],
+        session: Optional[ConversationSession] = None,
+        may_ask: bool = True,
     ) -> None:
         """Execute local inference off the GUI thread."""
         if self._cancel_event.is_set():
@@ -344,12 +398,14 @@ class InferenceWorker(QObject):
         prev_model_id = self._engine_active_model_id()
         prev_backend = self._engine_backend_name()
         try:
-            result = self._engine.generate_reply(
-                user_message=user_message,
-                history=history,
-                status_callback=self._emit_status,
-                cancel_event=self._cancel_event,
-            )
+            with self._as_speaker_of(session):
+                result = self._engine.generate_reply(
+                    user_message=user_message,
+                    history=history,
+                    status_callback=self._emit_status,
+                    cancel_event=self._cancel_event,
+                    **({} if may_ask else {"may_ask": False}),
+                )
             if self._cancel_event.is_set():
                 return
 
@@ -471,6 +527,25 @@ class InferenceWorker(QObject):
         assistant_response: str,
         request_id: str,
         recent_user_messages: Sequence[str] = (),
+        session: Optional[ConversationSession] = None,
+    ) -> None:
+        with self._as_speaker_of(session):
+            self._extract_memory(
+                user_message=user_message,
+                assistant_response=assistant_response,
+                request_id=request_id,
+                recent_user_messages=recent_user_messages,
+                session=session,
+            )
+
+    def _extract_memory(
+        self,
+        *,
+        user_message: str,
+        assistant_response: str,
+        request_id: str,
+        recent_user_messages: Sequence[str],
+        session: Optional[ConversationSession],
     ) -> None:
         """Process low-priority local memory extraction safely after chat inference.
 
@@ -479,7 +554,7 @@ class InferenceWorker(QObject):
         bypass the RAM defer check since they are lightweight SQLite writes).
         """
         try:
-            if self._cancel_event.is_set() or self._memory_extractor is None:
+            if self._shutdown_event.is_set() or self._memory_extractor is None:
                 return
             from continual_learning.memory.memory_extractor import (
                 detect_explicit_story_save_intent,
@@ -505,12 +580,13 @@ class InferenceWorker(QObject):
                         )
                     except Exception:
                         pass
-                    if not self._cancel_event.is_set():
+                    if not self._shutdown_event.is_set():
                         self.memory_extracted.emit(
                             ExtractionBatchResult(
                                 source_request_id=request_id or None,
                                 status="skipped_low_resource",
-                            )
+                            ),
+                            session,
                         )
                     return
             batch = self._memory_extractor.process_turn(
@@ -519,8 +595,8 @@ class InferenceWorker(QObject):
                 source_request_id=request_id or None,
                 recent_user_messages=recent_user_messages,
             )
-            if not self._cancel_event.is_set():
-                self.memory_extracted.emit(batch)
+            if not self._shutdown_event.is_set():
+                self.memory_extracted.emit(batch, session)
         except Exception as exc:
             logger.warning(
                 "Background memory extraction isolated safely (%s): %s",
@@ -543,6 +619,7 @@ class ChatSessionController(QObject):
     turn_failed = Signal(str)
     model_switched = Signal(object)
     memory_updated = Signal(object)
+    session_closed = Signal()
 
     def __init__(
         self,
@@ -551,6 +628,7 @@ class ChatSessionController(QObject):
         registry: Optional[ModelRegistry] = None,
         config: Optional[dict[str, Any]] = None,
         memory_extractor: Optional[MemoryExtractor] = None,
+        profile_context: Optional[ProfileContext] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -560,8 +638,14 @@ class ChatSessionController(QObject):
         self._config = config or {}
         self._memory_extractor = memory_extractor
         self._cancel_event = threading.Event()
+        self._shutdown_event = threading.Event()
         self._shutting_down = False
         self._busy = False
+        self._generating = False
+        self._closing_session = False
+        self._session: Optional[ConversationSession] = None
+        self.next_reply_may_ask = True  # False when the app asks something right after it
+        self.keeps_next_turn = True  # False after "jangan bilang Aris": nothing is learned from it
         self._pending_switch_target: Optional[str] = None
         self._last_submitted_user_message: str = ""
         self._task_queue: queue.Queue[Any] = queue.Queue()
@@ -575,7 +659,9 @@ class ChatSessionController(QObject):
         self._worker = InferenceWorker(
             engine=self._engine,
             cancel_event=self._cancel_event,
+            shutdown_event=self._shutdown_event,
             memory_extractor=self._memory_extractor,
+            profile_context=profile_context,
             min_free_ram_for_extraction_mb=float(
                 mem_cfg.get("min_free_ram_for_extraction_mb", 64.0)
             ),
@@ -613,6 +699,9 @@ class ChatSessionController(QObject):
         self._worker.memory_extracted.connect(
             self._on_memory_extracted, Qt.ConnectionType.QueuedConnection
         )
+        self._worker.session_closed.connect(
+            self._on_session_closed, Qt.ConnectionType.QueuedConnection
+        )
 
         # Bind UI submissions
         self._chat_panel.message_submitted.connect(self._on_message_submitted)
@@ -625,6 +714,68 @@ class ChatSessionController(QObject):
     @property
     def worker_thread(self) -> _PythonWorkerThread:
         return self._thread
+
+    def begin_session(self, session: ConversationSession) -> None:
+        """Attribute every following message to ``session``."""
+        self._session = session
+
+    def request_context_reset(self) -> None:
+        """Clear the engine's working context before the next speaker's first message."""
+        if not self._shutting_down:
+            self._task_queue.put(("reset_context",))
+
+    def retract_turn(self, request_id: str, *, since: str, session: ConversationSession) -> None:
+        """Take back what a message stored, on the worker and after pending extractions."""
+        if not self._shutting_down:
+            self._task_queue.put(("retract_turn", request_id, since, session))
+
+    def extract_earlier_turns(self, history: Sequence[dict[str, str]]) -> None:
+        """Learn from turns that were not stored for this speaker when they were said."""
+        if self._shutting_down or self._memory_extractor is None or self._session is None:
+            return
+        said: list[str] = []
+        for message, reply in zip(history, history[1:]):
+            if message.get("role") != "user" or reply.get("role") != "assistant":
+                continue
+            with self._extraction_lock:
+                self._pending_extractions += 1
+            self._task_queue.put(
+                (
+                    "extract_memory",
+                    message["content"],
+                    reply["content"],
+                    f"req-{uuid.uuid4()}",
+                    tuple(said[-4:]),
+                    self._session,
+                )
+            )
+            said.append(message["content"])
+
+    def close_session(self) -> None:
+        """Stop the running reply and report ``session_closed`` once nothing is pending.
+
+        Memories of replies that already finished are still saved for their own speaker.
+        """
+        if self._shutting_down or self._closing_session:
+            return
+        self._closing_session = True
+        if self._generating:
+            self._cancel_event.set()
+        self._chat_panel.set_loading(True, "Menyiapkan obrolan...")
+        self._task_queue.put(("close_session",))
+
+    @Slot()
+    def _on_session_closed(self) -> None:
+        self._session = None
+        self._busy = self._generating = self._closing_session = False
+        self._cancel_event.clear()
+        self._last_submitted_user_message = ""
+        self._last_submitted_user_history = []
+        if self._shutting_down:
+            return
+        self._chat_panel.rollback_last_unanswered_user_turn()
+        self._chat_panel.set_loading(False)
+        self.session_closed.emit()
 
     @property
     def pending_extraction_count(self) -> int:
@@ -676,6 +827,7 @@ class ChatSessionController(QObject):
                 assistant_response,
                 request_id,
                 tuple(recent_user_messages),
+                self._session,
             )
         )
         return True
@@ -684,9 +836,9 @@ class ChatSessionController(QObject):
     def _on_message_submitted(
         self, user_message: str, history: list[dict[str, str]]
     ) -> None:
-        if self._shutting_down or self._busy:
+        if self._shutting_down or self._busy or self._closing_session:
             return
-        self._busy = True
+        self._busy = self._generating = True
         self._last_submitted_user_message = user_message
         self._last_submitted_user_history = [
             str(m.get("content", ""))
@@ -695,7 +847,9 @@ class ChatSessionController(QObject):
         ][-4:]
         self._cancel_event.clear()
         history_copy = [dict(item) for item in history]
-        self._task_queue.put(("generate", user_message, history_copy))
+        self._task_queue.put(
+            ("generate", user_message, history_copy, self._session, self.next_reply_may_ask)
+        )
 
     def request_preload(self) -> None:
         """Trigger explicit background model loading."""
@@ -758,7 +912,8 @@ class ChatSessionController(QObject):
 
     @Slot(object)
     def _on_generation_finished(self, result: object) -> None:
-        if self._shutting_down:
+        self._generating = False
+        if self._shutting_down or self._closing_session:
             self._busy = False
             return
 
@@ -769,6 +924,7 @@ class ChatSessionController(QObject):
             if (
                 self._memory_extractor is not None
                 and result.used_model
+                and self.keeps_next_turn
                 and self._last_submitted_user_message
             ):
                 self.enqueue_memory_extraction(
@@ -787,8 +943,10 @@ class ChatSessionController(QObject):
                 )
             if res_source == "personal_memory":
                 meta = f"Memori pribadi lokal · {result.model_id}"
-            elif res_source in ("interaction_rule", "interaction_rule_saved", "interaction_rule_deleted"):
+            elif res_source.startswith("interaction_rule"):
                 meta = f"Aturan interaksi lokal · {result.model_id}"
+            elif res_source == "speaker_privacy":
+                meta = LOCAL_REPLY_META_ID
             elif result.used_model:
                 backend_tag = (
                     f" ({result.runtime_backend})"
@@ -813,12 +971,18 @@ class ChatSessionController(QObject):
             self._busy = False
             self._chat_panel.set_loading(False)
 
-    @Slot(object)
-    def _on_memory_extracted(self, batch: object) -> None:
+    @Slot(object, object)
+    def _on_memory_extracted(
+        self, batch: object, session: Optional[ConversationSession] = None
+    ) -> None:
         if self._shutting_down:
             return
         if isinstance(batch, ExtractionBatchResult):
-            if batch.total_persisted > 0:
+            # What was kept for one person is not announced to the next one
+            same_person = session is None or self._session is None or (
+                session.profile_id == self._session.profile_id
+            )
+            if batch.total_persisted > 0 and same_person:
                 self._chat_panel.show_memory_saved_notice(
                     batch.total_persisted,
                     batch.persisted_categories,
@@ -827,8 +991,8 @@ class ChatSessionController(QObject):
 
     @Slot(str)
     def _on_generation_failed(self, error_text: str) -> None:
-        self._busy = False
-        if self._shutting_down:
+        self._busy = self._generating = False
+        if self._shutting_down or self._closing_session:
             return
         self._chat_panel.rollback_last_unanswered_user_turn()
         self._chat_panel.set_loading(False)
@@ -893,6 +1057,7 @@ class ChatSessionController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._shutdown_event.set()
         self._cancel_event.set()
 
         if self._thread.isRunning():
@@ -1145,6 +1310,7 @@ def create_tray_icon(
     feedback_controller: Optional[FeedbackUIController] = None,
     open_monitoring_cb: Optional[Any] = None,
     open_memory_cb: Optional[Any] = None,
+    sessions: Optional[SpeakerSessionManager] = None,
 ) -> Optional[QSystemTrayIcon]:
     """Create and wire Windows system tray controls if tray is available."""
     if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -1170,6 +1336,7 @@ def create_tray_icon(
     widget.always_on_top_changed.connect(pin_action.setChecked)
     menu.addAction(pin_action)
 
+    owner_actions: list[QAction] = []
     if controller is not None:
         menu.addSeparator()
         preload_action = QAction("Muat Model Lokal Aktif", menu)
@@ -1179,22 +1346,36 @@ def create_tray_icon(
         unload_action = QAction("Lepas Model (Bebaskan VRAM)", menu)
         unload_action.triggered.connect(controller.request_unload)
         menu.addAction(unload_action)
+        owner_actions += [preload_action, unload_action]
 
+    personal_actions: list[QAction] = []
     if feedback_controller is not None:
         menu.addSeparator()
         review_action = QAction("Tinjau & Ekspor Feedback", menu)
         review_action.triggered.connect(feedback_controller.open_review_dialog)
         menu.addAction(review_action)
+        personal_actions.append(review_action)
 
     if open_memory_cb is not None:
         memory_action = QAction("Memori Pribadi Lokal", menu)
         memory_action.triggered.connect(open_memory_cb)
         menu.addAction(memory_action)
+        personal_actions.append(memory_action)
 
     if open_monitoring_cb is not None:
         monitoring_action = QAction("Model Monitoring", menu)
         monitoring_action.triggered.connect(open_monitoring_cb)
         menu.addAction(monitoring_action)
+        owner_actions.append(monitoring_action)
+
+    if sessions is not None:
+        def _apply_permissions() -> None:
+            for action in personal_actions:
+                action.setEnabled(sessions.can_open_personal_data)
+            for action in owner_actions:
+                action.setEnabled(sessions.can_administer)
+
+        menu.aboutToShow.connect(_apply_permissions)
 
     menu.addSeparator()
 
@@ -1253,8 +1434,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default="",
         help=(
-            "Optional synthetic prompt for end-to-end live GUI smoke testing: "
-            "sends one message, waits for local response, and closes cleanly."
+            "Optional synthetic prompt for end-to-end live GUI smoke testing: sends one "
+            "message as an unknown speaker, so no memory is read or stored, waits for the "
+            "local response, and closes cleanly."
         ),
     )
     parser.add_argument(
@@ -1315,7 +1497,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         else (data_dir / "cassandra.db")
     )
 
-    experience_store = ExperienceStore(db_path=db_path)
+    # Empty until the first session starts. Personal queries fail while it is empty.
+    profile_context = ProfileContext()
+    experience_store = ExperienceStore(db_path=db_path, profile_context=profile_context)
     model_registry = ModelRegistry(db_path=db_path, project_root=PROJECT_ROOT)
     model_registry.sync_from_config(config, prune_unlisted=True)
     model_monitor = ModelMonitor(
@@ -1338,6 +1522,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         auto_memory_enabled_default=bool(mem_cfg.get("auto_memory_enabled", True)),
         adaptive_greeting_enabled_default=bool(greet_cfg.get("enabled", True)),
         greeting_cooldown_minutes_default=int(greet_cfg.get("cooldown_minutes", 180)),
+        profile_context=profile_context,
     )
     memory_extractor = MemoryExtractor(
         manager=memory_manager,
@@ -1356,7 +1541,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             config.get("welcome_message", DEFAULT_CONFIG["welcome_message"])
         ),
     )
-    session_id = str(uuid.uuid4())
     startup_cfg = (
         config.get("startup", {})
         if isinstance(config.get("startup"), dict)
@@ -1365,10 +1549,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     preload_on_launch = bool(startup_cfg.get("preload_on_launch", True)) and (
         not bool(args.skip_preload)
     )
-    if not preload_on_launch:
-        opening_greeting = greeting_engine.generate_greeting(session_id=session_id)
-        if opening_greeting.should_display and opening_greeting.message:
-            widget.chat_panel.set_adaptive_greeting(opening_greeting.message)
 
     # Lazy local inference controller bound to active registered model (no eager GPU load)
     model_loader = get_shared_model_loader(config)
@@ -1438,6 +1618,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         registry=model_registry,
         config=config,
         memory_extractor=memory_extractor,
+        profile_context=profile_context,
         parent=widget,
     )
 
@@ -1452,10 +1633,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         builder=dataset_builder,
         parent=widget,
     )
+    sessions = SpeakerSessionManager(
+        widget=widget,
+        memory_manager=memory_manager,
+        controller=controller,
+        feedback_collector=feedback_collector,
+        parent=widget,
+    )
 
     active_monitor_dlg: list[Optional[ModelMonitoringDialog]] = [None]
 
     def _open_monitoring_dialog() -> None:
+        if not sessions.can_administer:
+            return
         if active_monitor_dlg[0] is not None and active_monitor_dlg[0].isVisible():
             active_monitor_dlg[0].refresh_dashboard()
             active_monitor_dlg[0].raise_()
@@ -1489,6 +1679,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     active_memory_dlg: list[Optional[MemoryManagementDialog]] = [None]
 
     def _open_memory_dialog() -> None:
+        if not sessions.can_open_personal_data:
+            return
         if active_memory_dlg[0] is not None and active_memory_dlg[0].isVisible():
             active_memory_dlg[0].refresh_memories()
             active_memory_dlg[0].raise_()
@@ -1499,6 +1691,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             export_dir=memory_export_dir,
             parent=widget,
         )
+        dlg.people_requested.connect(sessions.open_people)
+        dlg.people_requested.connect(dlg.refresh_memories)
+        dlg.own_data_erased.connect(sessions.restart)
         active_memory_dlg[0] = dlg
         try:
             dlg.exec()
@@ -1526,6 +1721,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             feedback_controller=feedback_controller,
             open_monitoring_cb=_open_monitoring_dialog,
             open_memory_cb=_open_memory_dialog,
+            sessions=sessions,
         )
 
     smoke_exit_code = [0]
@@ -1558,13 +1754,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         controller.turn_completed.connect(_on_smoke_done)
         controller.turn_failed.connect(_on_smoke_failed)
 
+    # CASSANDRA belongs to one person, so the app opens as its owner without asking
+    session = sessions.start(identified=not args.smoke_prompt.strip())
+
     if preload_on_launch:
         widget.show_startup_screen()
         startup_manager = StartupManager(
             engine=engine,
             memory_manager=memory_manager,
             greeting_engine=greeting_engine,
-            session_id=session_id,
+            session=session,
             config=config,
             project_root=PROJECT_ROOT,
             parent=widget,
@@ -1625,6 +1824,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             _on_startup_failed, Qt.ConnectionType.QueuedConnection
         )
         widget.startup_screen.retry_requested.connect(startup_manager.retry)
+    else:
+        greeting = greeting_engine.generate_greeting(session_id=session.session_id)
+        if greeting.should_display:
+            widget.chat_panel.set_adaptive_greeting(greeting.message)
+        _schedule_smoke_prompt()
 
     def _shutdown() -> None:
         if startup_manager is not None:
@@ -1635,6 +1839,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             or llama_backend.server_manager.is_process_alive
         )
         controller.shutdown(timeout_ms=8000, unload_model=should_unload)
+        sessions.shutdown()
         if should_unload:
             reset_shared_model_loader()
         if tray is not None:
@@ -1655,8 +1860,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     if startup_manager is not None:
         # Start preload immediately after the first GUI paint frame renders
         QTimer.singleShot(40, startup_manager.start)
-    else:
-        _schedule_smoke_prompt()
 
     if args.auto_close_ms and args.auto_close_ms > 0:
         logger.info("Scheduled auto-close smoke timer: %d ms.", args.auto_close_ms)

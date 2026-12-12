@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
+from core.attribution import asks_for_a_fact, note_for
+
 _WS_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
@@ -108,7 +110,7 @@ def extract_narrative_structure(
     seen: set[str] = set()
     for ns in norm_sentences[:6]:
         nk = ns.lower()
-        if nk not in seen:
+        if nk not in seen and not asks_for_a_fact(ns):
             seen.add(nk)
             key_facts.append(ns)
     if not key_facts and normalized_full:
@@ -225,7 +227,10 @@ def build_structured_narrative_context(
         occ = getattr(ep, "occurred_date", "")
         bg = getattr(ep, "background_context", None) or getattr(ep, "summary", "")
         if bg:
-            prev_items.append(f"[{occ}] {bg}" if occ else str(bg))
+            note = note_for(getattr(ep, "attribution", None))
+            prev_items.append(
+                (f"[{occ}] " if occ else "") + str(bg) + (f" [{note}]" if note else "")
+            )
     for th in threads[:2]:
         for ex in (getattr(th, "already_explained", ()) or ())[-2:]:
             if ex:

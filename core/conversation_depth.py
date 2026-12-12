@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
 
+from core.social_profile import BRIEF, CASUAL, DETAILED, resolve_turn_style
 
 class ConversationLevel(str, Enum):
     """Four adaptive conversation depth levels (M5.1)."""
@@ -108,6 +109,7 @@ class ConversationStrategy:
     memory_relevance_allowed: bool = True
     temperature_cap: float = 0.55
     instruction_block: str = ""
+    reply_language: Optional[str] = None  # only when it is not Indonesian
 
 
 # --- Conservative Indonesian + English signal regexes ---
@@ -190,6 +192,12 @@ _DIRECT_SOLUTION_RE = re.compile(
     r"|apa\s+yang\s+(?:sebaiknya|harus|bisa)\s+(?:aku|saya)\s+lakukan"
     r"|bantu\s+(?:aku|saya)\s+(?:atur|mengatur|bikin\s+rencana|susun|memprioritaskan)"
     r"|langkah\s+(?:praktis|konkret|kecil)|give\s+me\s+(?:steps|advice|a\s+solution))\b",
+    re.IGNORECASE,
+)
+
+_ASKS_EXPLANATION_RE = re.compile(
+    r"\b(?:jelas(?:in|kan)|kenapa|mengapa|bagaimana|gimana\s+(?:cara|caranya|sih)|apa\s+(?:itu|bedanya|perbedaan|maksud|fungsi)"
+    r"|cara\s+kerja|ajarin|ajari|terangkan|explain|how\s+(?:do|does|to)|why)\b",
     re.IGNORECASE,
 )
 
@@ -322,6 +330,7 @@ def _resolve_turn_pronoun_guidance(
     *,
     explicit_style: str = "auto_mirror",
     preferred_name: Optional[str] = None,
+    register: Optional[str] = None,
 ) -> str:
     """Resolve natural Indonesian pronoun/register guidance without locking from 1 turn."""
     style = (explicit_style or "auto_mirror").strip()
@@ -339,7 +348,7 @@ def _resolve_turn_pronoun_guidance(
         # auto_mirror: gently match user's current register without forcing permanent lock
         if _GUE_LO_CUE_RE.search(user_message or ""):
             base = "Pengguna memakai gaya santai 'gue/lo'; balas santai senada ('gue/lo' atau 'aku/kamu' yang rileks)."
-        elif _FORMAL_SAYA_ANDA_CUE_RE.search(user_message or ""):
+        elif register != CASUAL and _FORMAL_SAYA_ANDA_CUE_RE.search(user_message or ""):
             base = "Pengguna memakai gaya formal 'saya/Anda'; balas sopan dan hangat senada."
         else:
             base = "Gunakan sapaan hangat dan santai 'aku'/'kamu' (hindari nada kaku)."
@@ -365,6 +374,7 @@ def _build_turn_instruction_block(
     topic_shifted: bool,
     memory_contradiction_detected: bool,
     pronoun_guidance: str = "",
+    person_guidance: Sequence[str] = (),
 ) -> str:
     """Build a compact, concrete per-turn directive card for Qwen3.5."""
     level_labels = {
@@ -382,12 +392,12 @@ def _build_turn_instruction_block(
         ResponseLength.DIRECT: "Langsung menjawab inti pertanyaan dalam 2–3 kalimat jelas dan padat.",
         ResponseLength.SHORT: "Ringkas: 1–3 kalimat hangat dan fokus pada apa yang baru disampaikan pengguna.",
         ResponseLength.MEDIUM: "Sedang: 2–4 kalimat (atau poin langkah praktis ringkas jika diminta solusi). Hindari ceramah panjang.",
-        ResponseLength.DEEP: "Mendalam & terstruktur sesuai kompleksitas topik, tetap pakai 'aku/kamu', jangan menghakimi atau memberi kesimpulan mutlak soal kepribadian.",
+        ResponseLength.DEEP: "Mendalam & terstruktur sesuai kompleksitas topik, jangan menghakimi atau memberi kesimpulan mutlak soal kepribadian.",
     }
     style_rules = {
         InteractionStyle.CASUAL_WARM: (
             "Ramah, akrab, dan ringan. Balas santai sesuai isi pesan pengguna tanpa "
-            "analisis mendalam atau bahasa kaku. Gunakan sapaan 'aku/kamu'."
+            "analisis mendalam atau bahasa kaku."
         ),
         InteractionStyle.DIRECT_INFORMATIVE: (
             "Jawab pertanyaan secara langsung, akurat, dan ringkas tanpa basa-basi emosional."
@@ -447,6 +457,7 @@ def _build_turn_instruction_block(
     ]
     if pronoun_guidance:
         lines.append(f"- Gaya sapaan: {pronoun_guidance}")
+    lines += [f"- {line}" for line in person_guidance]
     if is_first_meeting:
         lines.append(
             "- Status perkenalan: Ini interaksi pertama. Sapa hangat untuk kenalan pertama, "
@@ -498,6 +509,7 @@ class ConversationDepthController:
         user_preferences: Optional[Mapping[str, Any]] = None,
         has_known_user_history: bool = False,
         retrieved_memories: Optional[Sequence[Any]] = None,
+        may_ask: bool = True,
     ) -> ConversationStrategy:
         """Compute the adaptive ConversationStrategy for the current user turn."""
         text = (user_message or "").strip()
@@ -512,14 +524,8 @@ class ConversationDepthController:
         has_history = bool(sanitized_history)
         is_first_meeting = (not has_history) and (not has_known_user_history)
 
-        prefs = {str(k).lower(): str(v).lower() for k, v in (user_preferences or {}).items()}
         raw_prefs = {str(k).lower(): str(v) for k, v in (user_preferences or {}).items()}
-        prefers_brief = any(
-            tok in prefs.get("preference.response_length", "")
-            for tok in ("singkat", "ringkas", "pendek", "padat", "to the point", "brief", "concise")
-        )
-        prefers_listening = bool(prefs.get("preference.listening_first"))
-        pronoun_style = raw_prefs.get("preference.pronoun_style", "auto_mirror").strip() or "auto_mirror"
+        style = resolve_turn_style(text, sanitized_history, raw_prefs)
         preferred_name = raw_prefs.get("_preferred_name", "").strip() or None
         known_names_raw = raw_prefs.get("_known_person_names", "").strip()
         known_person_names = [n.strip() for n in known_names_raw.split("|") if len(n.strip()) >= 2]
@@ -528,13 +534,19 @@ class ConversationDepthController:
             for nm in known_person_names
         )
         has_longitudinal_ref = mentions_known_person or bool(_LONGITUDINAL_REF_RE.search(text))
-        pronoun_guidance = _resolve_turn_pronoun_guidance(
+        # "aku/kamu" only exists in Indonesian
+        pronoun_guidance = "" if style.language else _resolve_turn_pronoun_guidance(
             text,
-            explicit_style=pronoun_style,
+            explicit_style=style.pronoun_style,
             preferred_name=preferred_name,
+            register=style.register,
         )
 
-        explicit_brief = bool(_BRIEF_OVERRIDE_RE.search(text))
+        asks_brief_now = style.asks_length_now and style.length == BRIEF
+        asks_detail_now = style.asks_length_now and style.length == DETAILED
+        explicit_brief = asks_brief_now or (
+            bool(_BRIEF_OVERRIDE_RE.search(text)) and not asks_detail_now
+        )
         memory_contradiction = bool(_MEMORY_CONTRADICTION_RE.search(text))
         topic_shifted = bool(
             has_history
@@ -548,7 +560,7 @@ class ConversationDepthController:
             *,
             level: ConversationLevel,
             length: ResponseLength,
-            style: InteractionStyle,
+            interaction: InteractionStyle,
             q_strategy: QuestionStrategy,
             need: UserNeed,
             reason: str,
@@ -557,18 +569,29 @@ class ConversationDepthController:
             temperature_cap: Optional[float] = None,
         ) -> ConversationStrategy:
             eff_length = length
+            if not may_ask:
+                q_strategy, max_questions = QuestionStrategy.NONE, 0
+            wants_explanation = need in (UserNeed.DIRECT_INFO, UserNeed.SEEK_SOLUTION) or bool(
+                _ASKS_EXPLANATION_RE.search(text)
+            )
             # Respect explicit user "singkat" request or stored brevity preference (unless deep talk explicitly requested)
-            if (explicit_brief or prefers_brief) and level != ConversationLevel.DEEP_TALK:
+            if (explicit_brief or style.length == BRIEF) and level != ConversationLevel.DEEP_TALK:
                 if eff_length in (ResponseLength.MEDIUM, ResponseLength.DEEP):
                     eff_length = ResponseLength.SHORT
                 elif explicit_brief and eff_length == ResponseLength.SHORT and need == UserNeed.DIRECT_INFO:
                     eff_length = ResponseLength.DIRECT
+            elif asks_detail_now and (has_history or not style.corrects_style):
+                # "Jawabanmu kurang detail" wants the last answer again, "jelasin detail" a full one
+                eff_length = ResponseLength.MEDIUM if style.corrects_style else ResponseLength.DEEP
+            # Liking detail concerns explanations; it does not make small talk longer
+            elif style.length == DETAILED and wants_explanation and eff_length != ResponseLength.DEEP:
+                eff_length = ResponseLength.MEDIUM
 
             tok_budget = self._token_budget_for_length(eff_length)
             block = _build_turn_instruction_block(
                 level=level,
                 response_length=eff_length,
-                interaction_style=style,
+                interaction_style=interaction,
                 question_strategy=q_strategy,
                 user_need=need,
                 max_questions=max_questions,
@@ -577,6 +600,7 @@ class ConversationDepthController:
                 topic_shifted=topic_shifted,
                 memory_contradiction_detected=memory_contradiction,
                 pronoun_guidance=pronoun_guidance,
+                person_guidance=style.guidance,
             )
             temp_cap = (
                 float(temperature_cap)
@@ -586,7 +610,7 @@ class ConversationDepthController:
             return ConversationStrategy(
                 conversation_level=level,
                 response_length=eff_length,
-                interaction_style=style,
+                interaction_style=interaction,
                 question_strategy=q_strategy,
                 reason=reason,
                 user_need=need,
@@ -598,6 +622,7 @@ class ConversationDepthController:
                 memory_relevance_allowed=memory_allowed,
                 temperature_cap=temp_cap,
                 instruction_block=block,
+                reply_language=style.language,
             )
 
         # 1. Explicit boundary: user declines answering a personal question
@@ -605,7 +630,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CASUAL,
                 length=ResponseLength.VERY_SHORT,
-                style=InteractionStyle.RESPECT_BOUNDARY,
+                interaction=InteractionStyle.RESPECT_BOUNDARY,
                 q_strategy=QuestionStrategy.NONE,
                 need=UserNeed.DECLINE_TOPIC,
                 reason="user_declined_personal_topic",
@@ -618,7 +643,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL,
                 length=ResponseLength.SHORT,
-                style=InteractionStyle.OPEN_CORRECTION,
+                interaction=InteractionStyle.OPEN_CORRECTION,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.CORRECT_ASSISTANT,
                 reason="user_corrected_assumption",
@@ -632,7 +657,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL,
                 length=ResponseLength.SHORT,
-                style=InteractionStyle.CURIOUS_CONVERSATIONAL,
+                interaction=InteractionStyle.CURIOUS_CONVERSATIONAL,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.MEMORY_UPDATE,
                 reason="user_updated_contradicting_memory",
@@ -645,7 +670,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CASUAL,
                 length=ResponseLength.VERY_SHORT if words <= 18 else ResponseLength.SHORT,
-                style=InteractionStyle.CASUAL_WARM,
+                interaction=InteractionStyle.CASUAL_WARM,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.CASUAL_CHAT,
                 reason="abrupt_topic_shift_to_casual",
@@ -658,7 +683,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CASUAL,
                 length=ResponseLength.VERY_SHORT,
-                style=InteractionStyle.CASUAL_WARM,
+                interaction=InteractionStyle.CASUAL_WARM,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.CASUAL_CHAT,
                 reason="casual_greeting",
@@ -671,7 +696,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL,
                 length=ResponseLength.VERY_SHORT,
-                style=InteractionStyle.CURIOUS_CONVERSATIONAL,
+                interaction=InteractionStyle.CURIOUS_CONVERSATIONAL,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.SHARE_STORY,
                 reason="user_self_introduction",
@@ -686,7 +711,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.DEEP_TALK,
                 length=ResponseLength.DEEP,
-                style=(
+                interaction=(
                     InteractionStyle.PRACTICAL_SOLUTION
                     if is_tech_q
                     else InteractionStyle.DEEP_COLLABORATIVE
@@ -711,7 +736,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.REFLECTIVE,
                 length=ResponseLength.SHORT,
-                style=InteractionStyle.LISTENING_ONLY,
+                interaction=InteractionStyle.LISTENING_ONLY,
                 q_strategy=QuestionStrategy.SINGLE_OPEN,
                 need=UserNeed.LISTEN_ONLY,
                 reason="user_requested_listening_only",
@@ -724,7 +749,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL if words < 20 else ConversationLevel.REFLECTIVE,
                 length=ResponseLength.DEEP if words >= 35 else ResponseLength.MEDIUM,
-                style=InteractionStyle.PRACTICAL_SOLUTION,
+                interaction=InteractionStyle.PRACTICAL_SOLUTION,
                 q_strategy=QuestionStrategy.NONE if explicit_brief else QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.SEEK_SOLUTION,
                 reason="user_requested_direct_solution",
@@ -737,7 +762,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CASUAL,
                 length=ResponseLength.DIRECT,
-                style=InteractionStyle.DIRECT_INFORMATIVE,
+                interaction=InteractionStyle.DIRECT_INFORMATIVE,
                 q_strategy=QuestionStrategy.NONE,
                 need=UserNeed.DIRECT_INFO,
                 reason="simple_direct_question",
@@ -750,7 +775,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CASUAL,
                 length=ResponseLength.VERY_SHORT,
-                style=InteractionStyle.CASUAL_WARM,
+                interaction=InteractionStyle.CASUAL_WARM,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.CASUAL_CHAT,
                 reason="casual_banter_or_media",
@@ -764,11 +789,11 @@ class ConversationDepthController:
             prior_need = _user_already_stated_listening_or_solution_in_history(sanitized_history)
             already_clarified = _assistant_already_asked_listen_vs_solve(sanitized_history)
 
-            if prior_need == UserNeed.LISTEN_ONLY or prefers_listening:
+            if prior_need == UserNeed.LISTEN_ONLY or (style.listening_first and prior_need is None):
                 return _finalize(
                     level=ConversationLevel.REFLECTIVE,
                     length=ResponseLength.SHORT,
-                    style=InteractionStyle.LISTENING_ONLY,
+                    interaction=InteractionStyle.LISTENING_ONLY,
                     q_strategy=QuestionStrategy.MEANINGFUL_REFLECTIVE,
                     need=UserNeed.LISTEN_ONLY,
                     reason="reflective_sharing_with_listening_preference",
@@ -785,7 +810,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.REFLECTIVE,
                 length=ResponseLength.SHORT if words <= 14 else ResponseLength.MEDIUM,
-                style=InteractionStyle.EMPATHETIC_REFLECTIVE,
+                interaction=InteractionStyle.EMPATHETIC_REFLECTIVE,
                 q_strategy=q_strat,
                 need=UserNeed.UNCLEAR_PROBLEM if q_strat == QuestionStrategy.CLARIFY_LISTEN_OR_SOLVE else UserNeed.SHARE_STORY,
                 reason="substantive_reflective_experience",
@@ -800,7 +825,7 @@ class ConversationDepthController:
                 return _finalize(
                     level=ConversationLevel.CONVERSATIONAL,
                     length=ResponseLength.SHORT,
-                    style=InteractionStyle.CURIOUS_CONVERSATIONAL,
+                    interaction=InteractionStyle.CURIOUS_CONVERSATIONAL,
                     q_strategy=QuestionStrategy.SINGLE_OPEN,
                     need=UserNeed.SHARE_STORY,
                     reason="brief_unexplained_fatigue_or_emotion_ask_dont_assume",
@@ -811,7 +836,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.REFLECTIVE,
                 length=ResponseLength.SHORT if words <= 20 else ResponseLength.MEDIUM,
-                style=InteractionStyle.EMPATHETIC_REFLECTIVE,
+                interaction=InteractionStyle.EMPATHETIC_REFLECTIVE,
                 q_strategy=QuestionStrategy.MEANINGFUL_REFLECTIVE,
                 need=UserNeed.SHARE_STORY,
                 reason="contextual_emotional_continuation",
@@ -824,7 +849,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL,
                 length=ResponseLength.SHORT,
-                style=InteractionStyle.CURIOUS_CONVERSATIONAL,
+                interaction=InteractionStyle.CURIOUS_CONVERSATIONAL,
                 q_strategy=QuestionStrategy.SINGLE_OPEN,
                 need=UserNeed.SHARE_STORY,
                 reason="daily_activity_update",
@@ -841,7 +866,7 @@ class ConversationDepthController:
             return _finalize(
                 level=ConversationLevel.CASUAL,
                 length=ResponseLength.VERY_SHORT,
-                style=InteractionStyle.CASUAL_WARM,
+                interaction=InteractionStyle.CASUAL_WARM,
                 q_strategy=QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.CASUAL_CHAT,
                 reason="short_casual_message",
@@ -853,7 +878,7 @@ class ConversationDepthController:
         return _finalize(
             level=ConversationLevel.CONVERSATIONAL,
             length=ResponseLength.SHORT,
-            style=InteractionStyle.CURIOUS_CONVERSATIONAL,
+            interaction=InteractionStyle.CURIOUS_CONVERSATIONAL,
             q_strategy=QuestionStrategy.SINGLE_OPEN,
             need=UserNeed.SHARE_STORY,
             reason="uncertain_default_simple_non_assuming",
