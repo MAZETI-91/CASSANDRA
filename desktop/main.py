@@ -1004,11 +1004,14 @@ class ChatSessionController(QObject):
             return
 
         if isinstance(result, InferenceResult):
+            pre_batch = getattr(result, "precommitted_memory_batch", None)
             # Enqueue post-turn local memory extraction BEFORE releasing _busy or
             # re-enabling chat input so the single FIFO worker thread ALWAYS executes
             # and commits Turn N extraction before Turn N+1 generation/recall starts.
+            # Skip redundant post-turn extraction when sync pre-commit already processed this turn.
             if (
-                self._memory_extractor is not None
+                pre_batch is None
+                and self._memory_extractor is not None
                 and result.used_model
                 and self.keeps_next_turn
                 and self._last_submitted_user_message
@@ -1022,7 +1025,16 @@ class ChatSessionController(QObject):
 
             self._busy = False
             res_source = getattr(result, "resolution_source", "model")
-            if res_source in ("interaction_rule_saved", "interaction_rule_deleted", "interaction_rule"):
+            if isinstance(pre_batch, ExtractionBatchResult):
+                failed_total = pre_batch.total_failed_or_rejected
+                if pre_batch.total_persisted > 0 or failed_total > 0:
+                    self._chat_panel.show_memory_saved_notice(
+                        pre_batch.total_persisted,
+                        pre_batch.persisted_categories,
+                        failed_count=failed_total,
+                    )
+                self.memory_updated.emit(pre_batch)
+            elif res_source in ("interaction_rule_saved", "interaction_rule_deleted", "interaction_rule"):
                 # Immediately notify any open MemoryManagementDialog to refresh Tab 7!
                 self.memory_updated.emit(
                     {"source": res_source, "request_id": result.request_id}
@@ -1072,10 +1084,12 @@ class ChatSessionController(QObject):
             same_person = session is None or self._session is None or (
                 session.profile_id == self._session.profile_id
             )
-            if batch.total_persisted > 0 and same_person:
+            failed_total = batch.total_failed_or_rejected
+            if (batch.total_persisted > 0 or failed_total > 0) and same_person:
                 self._chat_panel.show_memory_saved_notice(
                     batch.total_persisted,
                     batch.persisted_categories,
+                    failed_count=failed_total,
                 )
             self.memory_updated.emit(batch)
 

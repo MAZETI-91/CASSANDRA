@@ -36,11 +36,12 @@ from continual_learning.user_profiles import (
     add_social_schema,
     ensure_profile_schema,
     profile_transaction,
+    upgrade_memory_items_experience_schema,
 )
 
 logger = logging.getLogger(__name__)
 
-CURRENT_MEMORY_SCHEMA_VERSION = 10
+CURRENT_MEMORY_SCHEMA_VERSION = 11
 
 VALID_WRITE_EVENT_STATES: frozenset[str] = frozenset(
     {
@@ -107,6 +108,7 @@ class MemoryItem:
     extraction_method: str
     privacy_class: str
     attribution: Optional[str] = None  # StatementAttribution as JSON; None before M5.6
+    detail: Optional[str] = None  # Optional grounded detail/qualifier (schema v11+)
 
 
 @dataclass(frozen=True)
@@ -123,6 +125,7 @@ class MemoryCandidate:
     extraction_method: str = "rule_structured"
     source_utterance: Optional[str] = None
     attribution: Optional[str] = None
+    detail: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -145,11 +148,104 @@ class MemoryHistoryEntry:
 class MemorySaveOutcome:
     """Result of attempting to persist a single MemoryCandidate."""
 
-    action: str  # 'created', 'updated', 'duplicate', 'rejected_policy', 'rejected_low_confidence'
+    action: str  # 'created', 'updated', 'duplicate', 'rejected_policy', 'rejected_low_confidence', 'failed'
     memory: Optional[MemoryItem] = None
     superseded_memory_id: Optional[str] = None
     reason_code: str = ""
     reason_detail: str = ""
+
+
+@dataclass(frozen=True)
+class MemoryBatchItemResult:
+    """Actual per-item persistence outcome inside a batch save transaction."""
+
+    category: str
+    memory_key: str
+    memory_value: str
+    detail: Optional[str]
+    action: str  # 'created', 'updated', 'duplicate', 'rejected_policy', 'rejected_low_confidence', 'failed'
+    memory: Optional[MemoryItem] = None
+    superseded_memory_id: Optional[str] = None
+    reason_code: str = ""
+    reason_detail: str = ""
+
+    def to_save_outcome(self) -> MemorySaveOutcome:
+        return MemorySaveOutcome(
+            action=self.action,
+            memory=self.memory,
+            superseded_memory_id=self.superseded_memory_id,
+            reason_code=self.reason_code,
+            reason_detail=self.reason_detail,
+        )
+
+
+@dataclass(frozen=True)
+class MemoryBatchSaveResult:
+    """Verifiable aggregate outcome of a transactional batch memory save."""
+
+    status: str  # 'success', 'partial_success', 'duplicate_only', 'failed', 'empty'
+    created_count: int = 0
+    updated_count: int = 0
+    duplicate_count: int = 0
+    rejected_count: int = 0
+    failed_count: int = 0
+    items: tuple[MemoryBatchItemResult, ...] = ()
+
+    @property
+    def persisted_items(self) -> tuple[MemoryBatchItemResult, ...]:
+        return tuple(i for i in self.items if i.action in ("created", "updated"))
+
+    @property
+    def verified_stored_items(self) -> tuple[MemoryBatchItemResult, ...]:
+        return tuple(
+            i for i in self.items if i.action in ("created", "updated", "duplicate") and i.memory is not None
+        )
+
+    @property
+    def failed_or_rejected_items(self) -> tuple[MemoryBatchItemResult, ...]:
+        return tuple(
+            i
+            for i in self.items
+            if i.action in ("failed", "rejected_policy", "rejected_low_confidence")
+        )
+
+    @property
+    def total_failed_or_rejected(self) -> int:
+        return self.failed_count + self.rejected_count
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "created_count": self.created_count,
+            "updated_count": self.updated_count,
+            "duplicate_count": self.duplicate_count,
+            "rejected_count": self.rejected_count,
+            "failed_count": self.failed_count,
+            "items": [
+                {
+                    "category": i.category,
+                    "key": i.memory_key,
+                    "value": i.memory_value,
+                    "detail": i.detail,
+                    "action": i.action,
+                    "memory_id": i.memory.memory_id if i.memory else None,
+                    "reason_code": i.reason_code,
+                    "reason_detail": i.reason_detail,
+                }
+                for i in self.items
+            ],
+            "failures": [
+                {
+                    "category": i.category,
+                    "key": i.memory_key,
+                    "value": i.memory_value,
+                    "action": i.action,
+                    "reason_code": i.reason_code,
+                    "reason_detail": i.reason_detail,
+                }
+                for i in self.failed_or_rejected_items
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -307,7 +403,7 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
                 memory_id TEXT PRIMARY KEY,
                 category TEXT NOT NULL
                     CHECK(category IN (
-                        'profile', 'education', 'work', 'project',
+                        'profile', 'education', 'experience', 'work', 'project',
                         'goal', 'preference', 'routine', 'temporary_context'
                     )),
                 memory_key TEXT NOT NULL,
@@ -324,7 +420,8 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
                 extraction_method TEXT NOT NULL DEFAULT 'rule_structured',
                 privacy_class TEXT NOT NULL DEFAULT 'personal_local'
                     CHECK(privacy_class IN ('personal_local', 'ephemeral_local', 'user_edited_local')),
-                content_hash TEXT NOT NULL
+                content_hash TEXT NOT NULL,
+                detail TEXT
             )
             """
         )
@@ -882,6 +979,16 @@ def apply_memory_migrations(conn: sqlite3.Connection) -> bool:
         )
         logger.info("Applied additive M5.6.2 social memory SQLite migration v10.")
 
+    if mem_ver < 11:
+        upgrade_memory_items_experience_schema(conn)
+        conn.execute(
+            "INSERT INTO memory_schema_migrations (version, applied_at) VALUES (?, ?)",
+            (11, utc_now_iso()),
+        )
+        logger.info(
+            "Applied non-destructive v11 migration (experience category & detail column on memory_items)."
+        )
+
     return fts5_ready
 
 
@@ -1147,6 +1254,7 @@ class MemoryManager:
 
     @staticmethod
     def _row_to_item(row: sqlite3.Row) -> MemoryItem:
+        keys = row.keys()
         return MemoryItem(
             memory_id=str(row["memory_id"]),
             category=str(row["category"]),
@@ -1162,7 +1270,8 @@ class MemoryManager:
             status=str(row["status"]),
             extraction_method=str(row["extraction_method"]),
             privacy_class=str(row["privacy_class"]),
-            attribution=row["attribution_json"],
+            attribution=row["attribution_json"] if "attribution_json" in keys else None,
+            detail=row["detail"] if "detail" in keys else None,
         )
 
     def _fts_upsert(
@@ -1173,18 +1282,20 @@ class MemoryManager:
         memory_key: str,
         memory_value: str,
         status: str,
+        detail: Optional[str] = None,
     ) -> None:
         if not self._fts5_available:
             return
         try:
             conn.execute("DELETE FROM memory_items_fts WHERE memory_id = ?", (memory_id,))
             if status == MemoryStatus.ACTIVE.value:
+                indexed_val = f"{memory_value} {detail}".strip() if detail else memory_value
                 conn.execute(
                     """
                     INSERT INTO memory_items_fts (memory_id, category, memory_key, memory_value)
                     VALUES (?, ?, ?, ?)
                     """,
-                    (memory_id, category, memory_key, memory_value),
+                    (memory_id, category, memory_key, indexed_val),
                 )
         except sqlite3.Error as exc:
             logger.warning("FTS5 sync skipped (%s); falling back to structured query.", exc)
@@ -1242,6 +1353,298 @@ class MemoryManager:
             conn, self._profile_context.require(), value, only_if_unknown=only_if_unknown
         )
 
+    @staticmethod
+    def _clean_detail(raw: Optional[str]) -> Optional[str]:
+        if not raw:
+            return None
+        cleaned = _WS_RE.sub(" ", str(raw).strip())[:240]
+        return cleaned or None
+
+    def _evaluate_candidate(
+        self,
+        candidate: MemoryCandidate,
+        *,
+        allow_user_manual_edit: bool = False,
+    ) -> Any:
+        decision = self._policy.evaluate(
+            category=candidate.category,
+            memory_key=candidate.memory_key,
+            memory_value=candidate.memory_value,
+            confidence=candidate.confidence,
+            source_utterance=candidate.source_utterance,
+            allow_user_manual_edit=allow_user_manual_edit,
+        )
+        if not decision.allowed:
+            return decision
+        detail_clean = self._clean_detail(candidate.detail)
+        if detail_clean:
+            violation = self._policy.contains_sensitive_or_prohibited_content(detail_clean)
+            if violation is not None:
+                from continual_learning.memory.memory_policy import PolicyDecision
+
+                return PolicyDecision(
+                    allowed=False,
+                    reason_code=violation[0],
+                    reason_detail=violation[1],
+                )
+        return decision
+
+    def _save_validated_candidate_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        candidate: MemoryCandidate,
+        *,
+        privacy_class: str,
+        allow_user_manual_edit: bool,
+        now_dt: datetime,
+        now_iso: str,
+        default_temp_expiry_days: int,
+    ) -> MemorySaveOutcome:
+        category = candidate.category.strip().lower()
+        memory_key = _norm(candidate.memory_key)
+        memory_value = _WS_RE.sub(" ", candidate.memory_value.strip())
+        detail_clean = self._clean_detail(candidate.detail)
+        confidence = round(max(0.0, min(1.0, float(candidate.confidence))), 4)
+        importance = round(max(0.0, min(1.0, float(candidate.importance))), 4)
+
+        expires_at = candidate.expires_at
+        if category == MemoryCategory.TEMPORARY_CONTEXT.value and not expires_at:
+            expires_at = (now_dt + timedelta(days=default_temp_expiry_days)).isoformat(
+                timespec="microseconds"
+            )
+
+        content_hash = compute_memory_content_hash(category, memory_key, memory_value)
+
+        # 1. Exact duplicate check against active items
+        dup_row = conn.execute(
+            """
+            SELECT * FROM memory_items
+            WHERE profile_id = active_profile() AND status = 'active' AND content_hash = ?
+            LIMIT 1
+            """,
+            (content_hash,),
+        ).fetchone()
+        if dup_row is not None:
+            existing = self._row_to_item(dup_row)
+            detail_added = bool(detail_clean and not existing.detail)
+            if detail_added:
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET detail = ?, confidence = MAX(confidence, ?), updated_at = ?
+                    WHERE profile_id = active_profile() AND memory_id = ?
+                    """,
+                    (detail_clean, confidence, now_iso, existing.memory_id),
+                )
+                self._fts_upsert(
+                    conn,
+                    existing.memory_id,
+                    category,
+                    memory_key,
+                    memory_value,
+                    MemoryStatus.ACTIVE.value,
+                    detail=detail_clean,
+                )
+                self._insert_history(
+                    conn,
+                    memory_id=existing.memory_id,
+                    action="enriched",
+                    old_value=existing.memory_value,
+                    new_value=f"{memory_value} ({detail_clean})",
+                    old_status=existing.status,
+                    new_status=MemoryStatus.ACTIVE.value,
+                    source_request_id=candidate.source_request_id,
+                    reason="Detail memori diperkaya tanpa duplikasi.",
+                    timestamp=now_iso,
+                )
+                updated_row = conn.execute(_SELECT_OWN_MEMORY, (existing.memory_id,)).fetchone()
+                return MemorySaveOutcome(
+                    action="updated",
+                    memory=self._row_to_item(updated_row),
+                    superseded_memory_id=existing.memory_id,
+                    reason_code="detail_enriched",
+                    reason_detail="Detail memori diperkaya.",
+                )
+            if confidence > existing.confidence:
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET confidence = ?, updated_at = ?
+                    WHERE profile_id = active_profile() AND memory_id = ?
+                    """,
+                    (confidence, now_iso, existing.memory_id),
+                )
+                updated_row = conn.execute(
+                    _SELECT_OWN_MEMORY,
+                    (existing.memory_id,),
+                ).fetchone()
+                existing = self._row_to_item(updated_row)
+            return MemorySaveOutcome(
+                action="duplicate",
+                memory=existing,
+                reason_code="duplicate_skipped",
+                reason_detail="Memori identik sudah tersimpan.",
+            )
+
+        # 2. Conflict detection: active record with same (category, memory_key)
+        conflict_row = conn.execute(
+            """
+            SELECT * FROM memory_items
+            WHERE profile_id = active_profile() AND status = 'active' AND category = ? AND memory_key = ?
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (category, memory_key),
+        ).fetchone()
+
+        if conflict_row is not None:
+            old_item = self._row_to_item(conflict_row)
+            # Guard: never overwrite a verified/high-confidence memory with a
+            # materially lower-confidence automatic extraction candidate.
+            if not allow_user_manual_edit and (
+                (old_item.privacy_class == PrivacyClass.USER_EDITED_LOCAL.value and confidence < 0.90)
+                or (old_item.confidence >= 0.85 and confidence < old_item.confidence - 0.12)
+            ):
+                return MemorySaveOutcome(
+                    action="rejected_low_confidence",
+                    memory=old_item,
+                    reason_code="conflict_lower_confidence_protected",
+                    reason_detail=(
+                        "Memori terverifikasi dengan keyakinan tinggi tidak ditimpa "
+                        "oleh kandidat berkeyakinan lebih rendah."
+                    ),
+                )
+            effective_detail = detail_clean if detail_clean is not None else old_item.detail
+            conn.execute(
+                """
+                UPDATE memory_items
+                SET memory_value = ?,
+                    detail = ?,
+                    source_request_id = COALESCE(?, source_request_id),
+                    confidence = ?,
+                    importance = ?,
+                    updated_at = ?,
+                    expires_at = ?,
+                    extraction_method = ?,
+                    privacy_class = ?,
+                    content_hash = ?,
+                    attribution_json = ?
+                WHERE profile_id = active_profile() AND memory_id = ?
+                """,
+                (
+                    memory_value,
+                    effective_detail,
+                    candidate.source_request_id,
+                    confidence,
+                    max(importance, old_item.importance),
+                    now_iso,
+                    expires_at,
+                    candidate.extraction_method,
+                    privacy_class,
+                    content_hash,
+                    candidate.attribution,
+                    old_item.memory_id,
+                ),
+            )
+            self._fts_upsert(
+                conn,
+                old_item.memory_id,
+                category,
+                memory_key,
+                memory_value,
+                MemoryStatus.ACTIVE.value,
+                detail=effective_detail,
+            )
+            self._insert_history(
+                conn,
+                memory_id=old_item.memory_id,
+                action="conflict_updated",
+                old_value=old_item.memory_value,
+                new_value=memory_value,
+                old_status=old_item.status,
+                new_status=MemoryStatus.ACTIVE.value,
+                source_request_id=candidate.source_request_id,
+                reason="Pernyataan terbaru pengguna memperbarui fakta sebelumnya (riwayat tetap tersimpan).",
+                timestamp=now_iso,
+            )
+            if expires_at is None:
+                self._sync_profile_name(conn, memory_key, memory_value)
+            refreshed = conn.execute(
+                _SELECT_OWN_MEMORY,
+                (old_item.memory_id,),
+            ).fetchone()
+            return MemorySaveOutcome(
+                action="updated",
+                memory=self._row_to_item(refreshed),
+                superseded_memory_id=old_item.memory_id,
+                reason_code="conflict_resolved_newer",
+                reason_detail="Memori diperbarui dengan pernyataan terbaru.",
+            )
+
+        # 3. Insert new memory record
+        memory_id = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO memory_items (
+                profile_id, memory_id, category, memory_key, memory_value, detail,
+                source_request_id, confidence, importance,
+                created_at, updated_at, last_accessed_at, expires_at,
+                status, extraction_method, privacy_class, content_hash, attribution_json
+            )
+            VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'active', ?, ?, ?, ?)
+            """,
+            (
+                memory_id,
+                category,
+                memory_key,
+                memory_value,
+                detail_clean,
+                candidate.source_request_id,
+                confidence,
+                importance,
+                now_iso,
+                now_iso,
+                expires_at,
+                candidate.extraction_method,
+                privacy_class,
+                content_hash,
+                candidate.attribution,
+            ),
+        )
+        self._fts_upsert(
+            conn,
+            memory_id,
+            category,
+            memory_key,
+            memory_value,
+            MemoryStatus.ACTIVE.value,
+            detail=detail_clean,
+        )
+        self._insert_history(
+            conn,
+            memory_id=memory_id,
+            action="created",
+            old_value=None,
+            new_value=memory_value,
+            old_status=None,
+            new_status=MemoryStatus.ACTIVE.value,
+            source_request_id=candidate.source_request_id,
+            reason=f"Disimpan ({candidate.extraction_method}).",
+            timestamp=now_iso,
+        )
+        if expires_at is None:
+            self._sync_profile_name(conn, memory_key, memory_value)
+        inserted = conn.execute(
+            _SELECT_OWN_MEMORY,
+            (memory_id,),
+        ).fetchone()
+        return MemorySaveOutcome(
+            action="created",
+            memory=self._row_to_item(inserted),
+            reason_code="created",
+            reason_detail="Memori baru disimpan secara lokal.",
+        )
+
     def save_candidate(
         self,
         candidate: MemoryCandidate,
@@ -1264,13 +1667,8 @@ class MemoryManager:
                 reason_code=REASON_MEMORY_DISABLED,
                 reason_detail="Memori tidak disimpan untuk profil ini.",
             )
-        decision = self._policy.evaluate(
-            category=candidate.category,
-            memory_key=candidate.memory_key,
-            memory_value=candidate.memory_value,
-            confidence=candidate.confidence,
-            source_utterance=candidate.source_utterance,
-            allow_user_manual_edit=allow_user_manual_edit,
+        decision = self._evaluate_candidate(
+            candidate, allow_user_manual_edit=allow_user_manual_edit
         )
         if not decision.allowed:
             action = (
@@ -1284,214 +1682,210 @@ class MemoryManager:
                 reason_detail=decision.reason_detail,
             )
 
-        category = candidate.category.strip().lower()
-        memory_key = _norm(candidate.memory_key)
-        memory_value = _WS_RE.sub(" ", candidate.memory_value.strip())
-        confidence = round(max(0.0, min(1.0, float(candidate.confidence))), 4)
-        importance = round(max(0.0, min(1.0, float(candidate.importance))), 4)
         now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
         now_iso = now_dt.isoformat(timespec="microseconds")
-
-        expires_at = candidate.expires_at
-        if category == MemoryCategory.TEMPORARY_CONTEXT.value and not expires_at:
-            expiry_days = self.get_temp_expiry_days()
-            expires_at = (now_dt + timedelta(days=expiry_days)).isoformat(
-                timespec="microseconds"
-            )
-
-        content_hash = compute_memory_content_hash(category, memory_key, memory_value)
+        default_temp_days = self.get_temp_expiry_days()
 
         with self._transaction() as conn:
-            # 1. Sweep expired memories first so expired keys don't falsely conflict
+            self._expire_stale_in_tx(conn, now_dt=now_dt, now_iso=now_iso)
+            return self._save_validated_candidate_in_tx(
+                conn,
+                candidate,
+                privacy_class=decision.privacy_class,
+                allow_user_manual_edit=allow_user_manual_edit,
+                now_dt=now_dt,
+                now_iso=now_iso,
+                default_temp_expiry_days=default_temp_days,
+            )
+
+    def save_candidates_batch(
+        self,
+        candidates: Sequence[MemoryCandidate],
+        *,
+        allow_user_manual_edit: bool = False,
+        now_utc: Optional[datetime] = None,
+    ) -> MemoryBatchSaveResult:
+        """Persist a batch of memory candidates in a single safe transaction.
+
+        Every candidate is processed (never stops at the first item). Each valid item
+        is isolated by a SQLite ``SAVEPOINT`` inside the outer transaction so a per-item
+        failure rolls back ONLY that item while committing valid items cleanly and
+        reporting an honest ``partial_success`` or ``failed`` status with exact reasons.
+        """
+        if not candidates:
+            return MemoryBatchSaveResult(status="empty")
+
+        if not self.persistence_allowed():
+            rejected_items = tuple(
+                MemoryBatchItemResult(
+                    category=(c.category or "").strip().lower(),
+                    memory_key=_norm(c.memory_key),
+                    memory_value=_WS_RE.sub(" ", (c.memory_value or "").strip()),
+                    detail=self._clean_detail(c.detail),
+                    action="rejected_policy",
+                    reason_code=REASON_MEMORY_DISABLED,
+                    reason_detail="Memori tidak disimpan untuk profil ini.",
+                )
+                for c in candidates
+            )
+            return MemoryBatchSaveResult(
+                status="failed",
+                rejected_count=len(rejected_items),
+                items=rejected_items,
+            )
+
+        # Deduplicate identical (category, memory_key) within the incoming batch while
+        # preserving order and preferring higher-confidence / richer-detail entries.
+        deduped: list[MemoryCandidate] = []
+        sig_index: dict[tuple[str, str], int] = {}
+        for cand in candidates:
+            sig = ((cand.category or "").strip().lower(), _norm(cand.memory_key))
+            if sig in sig_index:
+                prev_idx = sig_index[sig]
+                prev = deduped[prev_idx]
+                merged_detail = self._clean_detail(cand.detail) or self._clean_detail(prev.detail)
+                if cand.confidence > prev.confidence or (
+                    cand.confidence == prev.confidence and len(cand.memory_value) > len(prev.memory_value)
+                ):
+                    deduped[prev_idx] = replace(cand, detail=merged_detail)
+                elif merged_detail != prev.detail:
+                    deduped[prev_idx] = replace(prev, detail=merged_detail)
+            else:
+                sig_index[sig] = len(deduped)
+                deduped.append(cand)
+
+        now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="microseconds")
+        default_temp_days = self.get_temp_expiry_days()
+
+        results: list[MemoryBatchItemResult] = []
+        created_count = 0
+        updated_count = 0
+        duplicate_count = 0
+        rejected_count = 0
+        failed_count = 0
+
+        with self._transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             self._expire_stale_in_tx(conn, now_dt=now_dt, now_iso=now_iso)
 
-            # 2. Exact duplicate check against active items
-            dup_row = conn.execute(
-                """
-                SELECT * FROM memory_items
-                WHERE profile_id = active_profile() AND status = 'active' AND content_hash = ?
-                LIMIT 1
-                """,
-                (content_hash,),
-            ).fetchone()
-            if dup_row is not None:
-                # Refresh updated_at / confidence if higher without creating a duplicate row
-                existing = self._row_to_item(dup_row)
-                if confidence > existing.confidence:
-                    conn.execute(
-                        """
-                        UPDATE memory_items
-                        SET confidence = ?, updated_at = ?
-                        WHERE profile_id = active_profile() AND memory_id = ?
-                        """,
-                        (confidence, now_iso, existing.memory_id),
+            for idx, cand in enumerate(deduped):
+                cat = (cand.category or "").strip().lower()
+                key = _norm(cand.memory_key)
+                val = _WS_RE.sub(" ", (cand.memory_value or "").strip())
+                det = self._clean_detail(cand.detail)
+
+                decision = self._evaluate_candidate(
+                    cand, allow_user_manual_edit=allow_user_manual_edit
+                )
+                if not decision.allowed:
+                    action = (
+                        "rejected_low_confidence"
+                        if decision.reason_code == "low_confidence"
+                        else "rejected_policy"
                     )
-                    updated_row = conn.execute(
-                        _SELECT_OWN_MEMORY,
-                        (existing.memory_id,),
-                    ).fetchone()
-                    existing = self._row_to_item(updated_row)
-                return MemorySaveOutcome(
-                    action="duplicate",
-                    memory=existing,
-                    reason_code="duplicate_skipped",
-                    reason_detail="Memori identik sudah tersimpan.",
-                )
-
-            # 3. Conflict detection: active record with same (category, memory_key)
-            conflict_row = conn.execute(
-                """
-                SELECT * FROM memory_items
-                WHERE profile_id = active_profile() AND status = 'active' AND category = ? AND memory_key = ?
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """,
-                (category, memory_key),
-            ).fetchone()
-
-            if conflict_row is not None:
-                old_item = self._row_to_item(conflict_row)
-                # Guard: never overwrite a verified/high-confidence memory with a
-                # materially lower-confidence automatic extraction candidate.
-                if not allow_user_manual_edit and (
-                    (old_item.privacy_class == PrivacyClass.USER_EDITED_LOCAL.value and confidence < 0.90)
-                    or (old_item.confidence >= 0.85 and confidence < old_item.confidence - 0.12)
-                ):
-                    return MemorySaveOutcome(
-                        action="rejected_low_confidence",
-                        memory=old_item,
-                        reason_code="conflict_lower_confidence_protected",
-                        reason_detail=(
-                            "Memori terverifikasi dengan keyakinan tinggi tidak ditimpa "
-                            "oleh kandidat berkeyakinan lebih rendah."
-                        ),
+                    rejected_count += 1
+                    results.append(
+                        MemoryBatchItemResult(
+                            category=cat,
+                            memory_key=key,
+                            memory_value=val,
+                            detail=det,
+                            action=action,
+                            reason_code=decision.reason_code,
+                            reason_detail=decision.reason_detail,
+                        )
                     )
-                # Prefer explicit newer statement: update in place & record audit trail
-                # while keeping conflict traceability in memory_history.
-                conn.execute(
-                    """
-                    UPDATE memory_items
-                    SET memory_value = ?,
-                        source_request_id = COALESCE(?, source_request_id),
-                        confidence = ?,
-                        importance = ?,
-                        updated_at = ?,
-                        expires_at = ?,
-                        extraction_method = ?,
-                        privacy_class = ?,
-                        content_hash = ?,
-                        attribution_json = ?
-                    WHERE profile_id = active_profile() AND memory_id = ?
-                    """,
-                    (
-                        memory_value,
-                        candidate.source_request_id,
-                        confidence,
-                        max(importance, old_item.importance),
-                        now_iso,
-                        expires_at,
-                        candidate.extraction_method,
-                        decision.privacy_class,
-                        content_hash,
-                        candidate.attribution,
-                        old_item.memory_id,
-                    ),
-                )
-                self._fts_upsert(
-                    conn,
-                    old_item.memory_id,
-                    category,
-                    memory_key,
-                    memory_value,
-                    MemoryStatus.ACTIVE.value,
-                )
-                self._insert_history(
-                    conn,
-                    memory_id=old_item.memory_id,
-                    action="conflict_updated",
-                    old_value=old_item.memory_value,
-                    new_value=memory_value,
-                    old_status=old_item.status,
-                    new_status=MemoryStatus.ACTIVE.value,
-                    source_request_id=candidate.source_request_id,
-                    reason="Pernyataan terbaru pengguna menggantikan fakta sebelumnya.",
-                    timestamp=now_iso,
-                )
-                if expires_at is None:
-                    self._sync_profile_name(conn, memory_key, memory_value)
-                refreshed = conn.execute(
-                    _SELECT_OWN_MEMORY,
-                    (old_item.memory_id,),
-                ).fetchone()
-                return MemorySaveOutcome(
-                    action="updated",
-                    memory=self._row_to_item(refreshed),
-                    superseded_memory_id=old_item.memory_id,
-                    reason_code="conflict_resolved_newer",
-                    reason_detail="Memori diperbarui dengan pernyataan terbaru.",
+                    continue
+
+                sp = f"sp_mem_batch_{idx}"
+                conn.execute(f"SAVEPOINT {sp}")
+                try:
+                    outcome = self._save_validated_candidate_in_tx(
+                        conn,
+                        cand,
+                        privacy_class=decision.privacy_class,
+                        allow_user_manual_edit=allow_user_manual_edit,
+                        now_dt=now_dt,
+                        now_iso=now_iso,
+                        default_temp_expiry_days=default_temp_days,
+                    )
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except Exception as exc:
+                    try:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                        conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    except sqlite3.Error:
+                        pass
+                    failed_count += 1
+                    logger.warning(
+                        "Batch memory item failed safely (key=%s, err=%s): %s",
+                        key,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    results.append(
+                        MemoryBatchItemResult(
+                            category=cat,
+                            memory_key=key,
+                            memory_value=val,
+                            detail=det,
+                            action="failed",
+                            reason_code=type(exc).__name__,
+                            reason_detail=str(exc) or "Gagal menulis ke database SQLite.",
+                        )
+                    )
+                    continue
+
+                if outcome.action == "created":
+                    created_count += 1
+                elif outcome.action == "updated":
+                    updated_count += 1
+                elif outcome.action == "duplicate":
+                    duplicate_count += 1
+                elif outcome.action in ("rejected_policy", "rejected_low_confidence"):
+                    rejected_count += 1
+                else:
+                    failed_count += 1
+
+                results.append(
+                    MemoryBatchItemResult(
+                        category=outcome.memory.category if outcome.memory else cat,
+                        memory_key=outcome.memory.memory_key if outcome.memory else key,
+                        memory_value=outcome.memory.memory_value if outcome.memory else val,
+                        detail=outcome.memory.detail if outcome.memory else det,
+                        action=outcome.action,
+                        memory=outcome.memory,
+                        superseded_memory_id=outcome.superseded_memory_id,
+                        reason_code=outcome.reason_code,
+                        reason_detail=outcome.reason_detail,
+                    )
                 )
 
-            # 4. Insert new memory record
-            memory_id = str(uuid.uuid4())
-            conn.execute(
-                """
-                INSERT INTO memory_items (
-                    profile_id, memory_id, category, memory_key, memory_value,
-                    source_request_id, confidence, importance,
-                    created_at, updated_at, last_accessed_at, expires_at,
-                    status, extraction_method, privacy_class, content_hash, attribution_json
-                )
-                VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'active', ?, ?, ?, ?)
-                """,
-                (
-                    memory_id,
-                    category,
-                    memory_key,
-                    memory_value,
-                    candidate.source_request_id,
-                    confidence,
-                    importance,
-                    now_iso,
-                    now_iso,
-                    expires_at,
-                    candidate.extraction_method,
-                    decision.privacy_class,
-                    content_hash,
-                    candidate.attribution,
-                ),
-            )
-            self._fts_upsert(
-                conn,
-                memory_id,
-                category,
-                memory_key,
-                memory_value,
-                MemoryStatus.ACTIVE.value,
-            )
-            self._insert_history(
-                conn,
-                memory_id=memory_id,
-                action="created",
-                old_value=None,
-                new_value=memory_value,
-                old_status=None,
-                new_status=MemoryStatus.ACTIVE.value,
-                source_request_id=candidate.source_request_id,
-                reason=f"Disimpan ({candidate.extraction_method}).",
-                timestamp=now_iso,
-            )
-            if expires_at is None:
-                self._sync_profile_name(conn, memory_key, memory_value)
-            inserted = conn.execute(
-                _SELECT_OWN_MEMORY,
-                (memory_id,),
-            ).fetchone()
-            return MemorySaveOutcome(
-                action="created",
-                memory=self._row_to_item(inserted),
-                reason_code="created",
-                reason_detail="Memori baru disimpan secara lokal.",
-            )
+        bad_total = failed_count + rejected_count
+        good_total = created_count + updated_count + duplicate_count
+        if bad_total == 0:
+            if (created_count + updated_count) > 0:
+                status = "success"
+            elif duplicate_count > 0:
+                status = "duplicate_only"
+            else:
+                status = "empty"
+        elif good_total > 0:
+            status = "partial_success"
+        else:
+            status = "failed"
+
+        return MemoryBatchSaveResult(
+            status=status,
+            created_count=created_count,
+            updated_count=updated_count,
+            duplicate_count=duplicate_count,
+            rejected_count=rejected_count,
+            failed_count=failed_count,
+            items=tuple(results),
+        )
 
     def _expire_stale_in_tx(
         self,
@@ -1592,9 +1986,9 @@ class MemoryManager:
         if search_query and search_query.strip():
             like_pat = f"%{search_query.strip().lower()}%"
             clauses.append(
-                "(LOWER(memory_key) LIKE ? OR LOWER(memory_value) LIKE ? OR LOWER(category) LIKE ?)"
+                "(LOWER(memory_key) LIKE ? OR LOWER(memory_value) LIKE ? OR LOWER(category) LIKE ? OR LOWER(COALESCE(detail, '')) LIKE ?)"
             )
-            params.extend([like_pat, like_pat, like_pat])
+            params.extend([like_pat, like_pat, like_pat, like_pat])
 
         params.append(max(1, int(limit)))
 
@@ -1619,6 +2013,7 @@ class MemoryManager:
         importance: Optional[float] = None,
         expires_at: Optional[str] = None,
         clear_expiration: bool = False,
+        detail: Optional[str] = None,
         reason: str = "Diubah oleh pengguna.",
     ) -> MemoryItem:
         """Edit an existing personal memory with policy validation and audit trail."""
@@ -1628,6 +2023,7 @@ class MemoryManager:
 
         new_cat = (category or existing.category).strip().lower()
         new_val = _WS_RE.sub(" ", (memory_value if memory_value is not None else existing.memory_value).strip())
+        new_detail = self._clean_detail(detail) if detail is not None else existing.detail
         new_imp = (
             round(max(0.0, min(1.0, float(importance))), 4)
             if importance is not None
@@ -1644,6 +2040,10 @@ class MemoryManager:
         )
         if not decision.allowed:
             raise MemoryPolicyRejectedError(decision.reason_code, decision.reason_detail)
+        if new_detail:
+            det_violation = self._policy.contains_sensitive_or_prohibited_content(new_detail)
+            if det_violation is not None:
+                raise MemoryPolicyRejectedError(det_violation[0], det_violation[1])
 
         now_iso = utc_now_iso()
         new_hash = compute_memory_content_hash(new_cat, existing.memory_key, new_val)
@@ -1654,6 +2054,7 @@ class MemoryManager:
                 UPDATE memory_items
                 SET category = ?,
                     memory_value = ?,
+                    detail = ?,
                     importance = ?,
                     expires_at = ?,
                     updated_at = ?,
@@ -1664,6 +2065,7 @@ class MemoryManager:
                 (
                     new_cat,
                     new_val,
+                    new_detail,
                     new_imp,
                     new_exp,
                     now_iso,
@@ -1679,6 +2081,7 @@ class MemoryManager:
                 existing.memory_key,
                 new_val,
                 existing.status,
+                detail=new_detail,
             )
             self._insert_history(
                 conn,
@@ -1759,6 +2162,7 @@ class MemoryManager:
                 existing.memory_key,
                 existing.memory_value,
                 MemoryStatus.ACTIVE.value,
+                detail=existing.detail,
             )
             self._insert_history(
                 conn,
@@ -1891,7 +2295,13 @@ class MemoryManager:
                     ),
                 )
                 self._fts_upsert(
-                    conn, row["memory_id"], row["category"], row["memory_key"], value, status
+                    conn,
+                    row["memory_id"],
+                    row["category"],
+                    row["memory_key"],
+                    value,
+                    status,
+                    detail=row["detail"] if "detail" in row.keys() else None,
                 )
                 self._insert_history(
                     conn, memory_id=row["memory_id"], action="speaker_corrected",

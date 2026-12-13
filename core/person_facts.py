@@ -33,7 +33,9 @@ class FactStatement:
     """``text`` leaves the person out: "suka kopi susu".
 
     A later fact with the same ``topic`` takes the place of this one. ``about`` and
-    ``about_relation`` are empty when the sentence says "dia".
+    ``about_relation`` are empty when the sentence says "dia". ``fact_key`` and
+    ``fact_value`` hold the canonical structured attribute (e.g. ``education.major`` /
+    ``Kesehatan Masyarakat``) when applicable.
     """
 
     text: str
@@ -43,6 +45,8 @@ class FactStatement:
     about: Optional[str] = None
     about_relation: Optional[str] = None
     kind: Optional[NameKind] = None  # always None, a fact is no kind of name
+    fact_key: str = ""
+    fact_value: str = ""
 
 
 _NOT = r"(?:nggak|ngga|enggak|engga|gak|ga|tidak|tdk|kurang)"
@@ -56,7 +60,27 @@ _DATE = rf"\d{{1,2}}\s*(?:{_MONTH}\b|[/\-]\s*(?:\d{{1,2}}\b|{_MONTH}\b)).*"
 _PLACE = r"(?-i:[A-Z][\w'\-]+(?:\s+[A-Z][\w'\-]+){0,2})"
 _LIKING = r"(?:suka|doyan|demen|gemar|hobi|benci|fans|penggemar)"
 _STUDYING = r"(?:kuliah|sekolah)"
+_STUDY_MAJOR_NOUN = r"(?:jurusan|prodi|program\s+studi)"
 _WORKING = r"(?:kerja|bekerja|magang|ngajar|mengajar|jualan)"
+_SEMESTER_NUM = (
+    r"(?:\d{1,2}|dua\s+belas|tiga\s+belas|empat\s+belas|satu|dua|tiga|empat|lima|enam|tujuh|delapan|"
+    r"sembilan|sepuluh|sebelas|pertama|kesatu|kedua|ketiga|keempat|kelima|keenam|ketujuh|kedelapan|"
+    r"kesembilan|kesepuluh|kesebelas)"
+)
+_SEMESTER_WORDS: dict[str, int] = {
+    "satu": 1, "pertama": 1, "kesatu": 1,
+    "dua": 2, "kedua": 2,
+    "tiga": 3, "ketiga": 3,
+    "empat": 4, "keempat": 4,
+    "lima": 5, "kelima": 5,
+    "enam": 6, "keenam": 6,
+    "tujuh": 7, "ketujuh": 7,
+    "delapan": 8, "kedelapan": 8,
+    "sembilan": 9, "kesembilan": 9,
+    "sepuluh": 10, "kesepuluh": 10,
+    "sebelas": 11, "kesebelas": 11,
+    "dua belas": 12, "tiga belas": 13, "empat belas": 14,
+}
 _TRAITS = (
     r"(?:pemalu|pendiam|cerewet|bawel|penyabar|sabar|ramah|rajin|humoris|introvert|ekstrovert|ekstrover|"
     r"perfeksionis|periang|ceria|pemberani|penakut|mandiri|manja|pelupa|romantis|kalem|jutek|galak|pinter|pintar|"
@@ -64,14 +88,24 @@ _TRAITS = (
 )
 _COUNT = r"(?:(?:seekor|seorang|satu|dua|tiga|empat|lima|\d+|banyak|beberapa)\s+)?"
 
+_COMBINED_STUDY_RE = re.compile(
+    rf"^(?P<place>(?:masih\s+)?{_STUDYING}(?:nya)?\s+(?:S[123]\s+)?di\s+\S.+?)\s+"
+    rf"(?P<major>(?:(?:ambil|ngambil|mengambil|masuk|pilih|memilih)\s+)?{_STUDY_MAJOR_NOUN}(?:nya)?\s+"
+    r"(?:(?:adalah|yaitu)\s+)?(?!(?:apa|mana)\b).+)$",
+    re.IGNORECASE,
+)
+
 # ``key`` tells apart what is said about the same topic
 _PREDICATES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (topic, re.compile(pattern, re.IGNORECASE))
     for topic, pattern in (
         ("likes", rf"(?:{_NOT}\s+)?(?:{_DEGREE}\s+)*(?:{_NOT}\s+)?{_LIKING}(?:nya)?\s+(?P<sama>(?:{_VERY}\s+)?"
                   rf"(?:sama|dengan|dgn|ama)\s+)?(?:(?:{_VERY}|makan|minum)\s+)*(?P<key>.+)"),
-        ("study_place", rf"(?:masih\s+)?{_STUDYING}(?:nya)?\s+(?:S[123]\s+)?di\s+.+"),
-        ("study_major", rf"(?:masih\s+)?(?:{_STUDYING}\s+)?(?:(?:ambil|ngambil|mengambil|masuk)\s+)?jurusan(?:nya)?\s+.+"),
+        ("study_place", rf"(?:masih\s+)?{_STUDYING}(?:nya)?\s+(?:S[123]\s+)?di\s+(?!(?:mana|sini|sana|situ)\b).+"),
+        ("study_place", r"(?:(?:udah|sudah|baru)\s+)?(?:pindah|ganti)\s+(?:kuliah|kampus|universitas|univ|sekolah)\s+(?:ke|di)\s+(?!(?:mana|sini|sana|situ)\b).+"),
+        ("study_major", rf"(?:masih\s+)?(?:{_STUDYING}\s+)?(?:(?:ambil|ngambil|mengambil|masuk|pilih|memilih)\s+)?{_STUDY_MAJOR_NOUN}(?:nya)?\s+(?:(?:adalah|yaitu)\s+)?(?!(?:apa|mana)\b).+"),
+        ("study_major", rf"(?:(?:udah|sudah|baru)\s+)?(?:pindah|ganti)\s+{_STUDY_MAJOR_NOUN}\s+(?:ke|jadi|menjadi)\s+(?!(?:apa|mana)\b).+"),
+        ("study_semester", rf"(?:(?:udah|sudah|masih|baru|naik\s+ke|masuk(?:\s+ke)?)\s+)?semester(?:nya)?\s+(?:ke[\s-]?)?{_SEMESTER_NUM}"),
         ("study_place", r"(?:masih\s+)?(?:mahasiswa|mahasiswi|anak)\s+(?:jurusan|fakultas|SMA|SMK|SMP|kuliahan)\b.*"),
         ("work", rf"(?:masih\s+)?{_WORKING}\s+(?:di|sebagai|jadi)\s+.+|(?:kerjaan|pekerjaan|profesi|kerja)nya\s+.+"),
         ("origin", rf"(?:asli|asal|berasal)(?:nya)?\s+(?:dari\s+)?{_PLACE}$|(?:orang|anak)\s+{_PLACE}$|lahir\s+di\s+{_PLACE}$"),
@@ -94,9 +128,9 @@ _DESCRIPTION_RE = re.compile(
 )
 _DESCRIBED_RE = re.compile(r"\b(?:orang|anak|sifat)nya(?:\s+(?:itu|tuh|emang|memang|sih|tipe))*\s*$", re.IGNORECASE)
 
-# "Hobi Cinta melukis", "makanan favoritnya seblak"
+# "Hobi Cinta melukis", "makanan favoritnya seblak", "Prodi Cici Kesehatan Masyarakat"
 _OWN = (
-    r"(?:hobi|ulang\s*tahun|ultah|umur|usia|asal|jurusan|zodiak|"
+    r"(?:hobi|ulang\s*tahun|ultah|umur|usia|asal|jurusan|prodi|program\s+studi|kampus|universitas|univ|semester|zodiak|"
     r"(?:makanan|minuman|warna|lagu|film|buku|band|penyanyi|artis|aktor|hewan|musik|genre|jajanan|camilan|cemilan)"
     r"\s+(?:favorit|kesukaan|kesayangan))"
 )
@@ -107,7 +141,13 @@ _OWN_VALUES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("umur", "age", re.compile(r"(?:(?:udah|sudah|baru|masih)\s+)*\d{1,2}(?:\s*(?:tahun|thn|th))?$", re.IGNORECASE)),
     ("usia", "age", re.compile(r"(?:(?:udah|sudah|baru|masih)\s+)*\d{1,2}(?:\s*(?:tahun|thn|th))?$", re.IGNORECASE)),
     ("asal", "origin", re.compile(rf"(?:dari\s+)?{_PLACE}$", re.IGNORECASE)),
-    ("jurusan", "study_major", re.compile(r"(?!apa\b).+", re.IGNORECASE)),
+    ("jurusan", "study_major", re.compile(r"(?!(?:apa|mana)\b).+", re.IGNORECASE)),
+    ("prodi", "study_major", re.compile(r"(?!(?:apa|mana)\b).+", re.IGNORECASE)),
+    ("program studi", "study_major", re.compile(r"(?!(?:apa|mana)\b).+", re.IGNORECASE)),
+    ("kampus", "study_place", re.compile(r"(?!(?:apa|mana)\b).+", re.IGNORECASE)),
+    ("universitas", "study_place", re.compile(r"(?!(?:apa|mana)\b).+", re.IGNORECASE)),
+    ("univ", "study_place", re.compile(r"(?!(?:apa|mana)\b).+", re.IGNORECASE)),
+    ("semester", "study_semester", re.compile(rf"(?:(?:udah|sudah|masih|baru|ke[\s-]?)\s+)*{_SEMESTER_NUM}$", re.IGNORECASE)),
     ("zodiak", "zodiac", re.compile(r"[A-Za-z]+$")),
 )
 
@@ -119,11 +159,12 @@ _FILLER = (
     r"(?:\s+(?:itu|tuh|ini|kan|juga|jg|emang|memang|sih|tipe(?:nya)?|termasuk|sebenarnya|sebenernya|sekarang|ternyata|"
     r"dari\s+(?:dulu|kecil)|(?:tipe\s+)?orang\s+yang|orangnya|anaknya|sifatnya))*\s+"
 )
-_LINK = r"(?:(?:itu|tuh|adalah|ya|yaitu|sih)\s+|[:=]\s*)*"
+_LINK = r"(?:(?:itu|tuh|adalah|ya|yaitu|sih|sekarang)\s+|[:=]\s*)*"
 _CLAUSE_RE = re.compile(
     r"[,;()]|\s-\s|\b(?:tapi|tetapi|namun|sedangkan|sementara|terus|trus|karena|soalnya|padahal|makanya)\b|"
-    rf"\b(?:dan|serta)\b(?=\s+(?:juga\s+)?(?:{THEM}|(?:{_NOT}\s+)?(?:{_LIKING}|{_STUDYING}|{_WORKING}|punya|tinggal|jago|orangnya|anaknya|"
-    r"umurnya|hobinya))\b)",
+    rf"\b(?:dan|serta)\b(?=\s+(?:(?:juga|sekarang|udah|sudah|masih)\s+)*(?:{THEM}|(?:{_NOT}\s+)?(?:{_LIKING}|{_STUDYING}|{_WORKING}|"
+    r"ambil|ngambil|mengambil|masuk|pindah|ganti|jurusan|prodi|program\s+studi|semester|punya|tinggal|jago|"
+    r"orangnya|anaknya|umurnya|hobinya|jurusannya|prodinya|kampusnya))\b)",
     re.IGNORECASE,
 )
 
@@ -205,6 +246,134 @@ def _is_wanted(text: str) -> bool:
     )
 
 
+PERSON_FACT_LABELS_ID: dict[str, str] = {
+    "education.institution": "Institusi",
+    "education.major": "Program Studi",
+    "education.current_semester": "Semester",
+    "work.role": "Pekerjaan",
+    "profile.origin": "Asal",
+    "profile.location": "Domisili",
+    "profile.birthday": "Tanggal Lahir / Ultah",
+    "profile.age": "Usia",
+    "profile.zodiac": "Zodiak",
+    "profile.hobbies": "Hobi",
+}
+
+SINGLETON_PERSON_FACT_KEYS: frozenset[str] = frozenset(
+    {
+        "education.institution",
+        "education.major",
+        "education.current_semester",
+        "work.role",
+        "profile.origin",
+        "profile.location",
+        "profile.birthday",
+        "profile.age",
+        "profile.zodiac",
+    }
+)
+
+_INST_VALUE_RE = re.compile(
+    r"^(?:(?:masih|udah|sudah|baru)\s+)?"
+    r"(?:(?:kuliah|sekolah)(?:nya)?\s+(?:S[123]\s+)?di|"
+    r"(?:pindah|ganti)\s+(?:kuliah|kampus|universitas|univ|sekolah)\s+(?:ke|di)|"
+    r"(?:kampus|universitas|univ)nya|"
+    r"(?:mahasiswa|mahasiswi|anak))\s+(?P<val>.+)$",
+    re.IGNORECASE,
+)
+_MAJOR_VALUE_RE = re.compile(
+    r"^(?:(?:masih|udah|sudah|baru)\s+)?"
+    r"(?:(?:kuliah|sekolah)\s+)?"
+    r"(?:(?:ambil|ngambil|mengambil|masuk|pilih|memilih|pindah|ganti)\s+)?"
+    r"(?:jurusan|prodi|program\s+studi)(?:nya)?\s+"
+    r"(?:(?:ke|jadi|menjadi|di|adalah|yaitu)\s+)?(?P<val>.+)$",
+    re.IGNORECASE,
+)
+_SEM_VALUE_RE = re.compile(
+    rf"semester(?:nya)?\s+(?:(?:ke[\s-]?|udah|sudah|masih|baru)\s+)*(?P<sem>{_SEMESTER_NUM})",
+    re.IGNORECASE,
+)
+_ORIGIN_VALUE_RE = re.compile(
+    r"^(?:(?:asli|asal|berasal)(?:nya)?\s+(?:dari\s+)?|(?:orang|anak)\s+|lahir\s+di\s+)(?P<val>.+)$",
+    re.IGNORECASE,
+)
+_RESIDENCE_VALUE_RE = re.compile(
+    r"^(?:(?:tinggal|ngekos|domisili)(?:nya)?\s+di\s+|(?:rumah|kos|kost)nya\s+di\s+)(?P<val>.+)$",
+    re.IGNORECASE,
+)
+_BIRTHDAY_VALUE_RE = re.compile(
+    r"^(?:ulang\s*tahun|ultah|lahir)(?:nya)?\s+(?:(?:itu|pada|di|setiap|tiap|tanggal|tgl\.?)\s+)*(?P<val>.+)$",
+    re.IGNORECASE,
+)
+_AGE_VALUE_RE = re.compile(
+    r"^(?:umur|usia)(?:nya)?\s+(?:(?:udah|sudah|baru|masih|sekarang)\s+)*(?P<val>\d{1,2}(?:\s*(?:tahun|thn|th))?)$",
+    re.IGNORECASE,
+)
+_WORK_OWN_VALUE_RE = re.compile(r"^(?:kerjaan|pekerjaan|profesi|kerja)nya\s+(?P<val>.+)$", re.IGNORECASE)
+_HOBBY_VALUE_RE = re.compile(r"^hobi(?:nya)?\s+(?P<val>.+)$", re.IGNORECASE)
+_ZODIAC_VALUE_RE = re.compile(r"^zodiak(?:nya)?\s+(?P<val>.+)$", re.IGNORECASE)
+_FAV_VALUE_RE = re.compile(
+    r"^(?:\w+\s+(?:favorit|kesukaan|kesayangan))(?:nya)?\s+(?P<val>.+)$",
+    re.IGNORECASE,
+)
+
+
+def canonical_person_fact(topic: str, text: str) -> tuple[str, str]:
+    """Map ``(topic, text)`` to a canonical ``(fact_key, fact_value)`` consistent with CASSANDRA keys."""
+    clean_text = _tidy(text)
+    if not clean_text:
+        return "", ""
+    t = (topic or "").strip().lower()
+    if t == "study_place":
+        m = _INST_VALUE_RE.match(clean_text)
+        return "education.institution", (m.group("val").strip() if m else clean_text)
+    if t == "study_major":
+        m = _MAJOR_VALUE_RE.match(clean_text)
+        return "education.major", (m.group("val").strip() if m else clean_text)
+    if t == "study_semester":
+        m = _SEM_VALUE_RE.search(clean_text)
+        if m:
+            raw = re.sub(r"\s+", " ", m.group("sem").strip().lower())
+            num = int(raw) if raw.isdigit() else _SEMESTER_WORDS.get(raw)
+            if num is not None and 1 <= num <= 14:
+                return "education.current_semester", f"Semester {num}"
+        return "education.current_semester", clean_text
+    if t == "work":
+        m = _WORK_OWN_VALUE_RE.match(clean_text)
+        return "work.role", (m.group("val").strip() if m else clean_text)
+    if t == "origin":
+        m = _ORIGIN_VALUE_RE.match(clean_text)
+        return "profile.origin", (m.group("val").strip() if m else clean_text)
+    if t == "residence":
+        m = _RESIDENCE_VALUE_RE.match(clean_text)
+        return "profile.location", (m.group("val").strip() if m else clean_text)
+    if t == "birthday":
+        m = _BIRTHDAY_VALUE_RE.match(clean_text)
+        return "profile.birthday", (m.group("val").strip() if m else clean_text)
+    if t == "age":
+        m = _AGE_VALUE_RE.match(clean_text)
+        return "profile.age", (m.group("val").strip() if m else clean_text)
+    if t == "zodiac":
+        m = _ZODIAC_VALUE_RE.match(clean_text)
+        return "profile.zodiac", (m.group("val").strip() if m else clean_text)
+    if t.startswith("favourite:"):
+        kind = t.split(":", 1)[1].strip()
+        m = _FAV_VALUE_RE.match(clean_text)
+        return f"preference.favorite_{kind}", (m.group("val").strip() if m else clean_text)
+    if t.startswith("likes:"):
+        m = _HOBBY_VALUE_RE.match(clean_text)
+        if m:
+            return "profile.hobbies", m.group("val").strip()
+        return "preference.likes", clean_text
+    if t.startswith("trait:"):
+        return "profile.trait", clean_text
+    if t.startswith("skill:"):
+        return "profile.skill", clean_text
+    if t.startswith("has:"):
+        return "profile.has", clean_text
+    return "", clean_text
+
+
 def _read_predicate(words: str, *, is_description: bool) -> Optional[tuple[str, str]]:
     """``(text, topic)`` of what is said about the subject."""
     said = _tidy(words)
@@ -225,6 +394,24 @@ def _read_predicate(words: str, *, is_description: bool) -> Optional[tuple[str, 
     if is_description and (match := _DESCRIPTION_RE.fullmatch(said)):
         return said, f"trait:{_key(match.group('key'))}"
     return None
+
+
+def _read_predicates(words: str, *, is_description: bool) -> list[tuple[str, str]]:
+    """Return one or more ``(text, topic)`` facts from a single clause.
+
+    Combined education phrases like ``"kuliah di UNNES prodi Kesehatan Masyarakat"``
+    are separated into distinct ``study_place`` and ``study_major`` facts so each
+    attribute persists and updates independently.
+    """
+    said = _tidy(words)
+    combined = _COMBINED_STUDY_RE.fullmatch(said)
+    if combined is not None:
+        place = _read_predicate(combined.group("place"), is_description=False)
+        major = _read_predicate(combined.group("major"), is_description=False)
+        if place is not None and major is not None:
+            return [place, major]
+    single = _read_predicate(words, is_description=is_description)
+    return [single] if single is not None else []
 
 
 def topic_of(text: str) -> str:
@@ -279,38 +466,52 @@ def read_facts(text: str, *, known_names: Sequence[str] = ()) -> list[FactStatem
             if not clause.strip():
                 continue
             own, subject = grammar.own.match(clause), grammar.subject.match(clause)
+            reads: list[tuple[str, str]] = []
             if own is not None:
                 groups = own.groupdict()
                 about = person_in(groups.get("name") or groups.get("name2"), groups.get("role") or groups.get("role2"))
-                read = _read_own(own.group("noun"), own.group("value"))
+                one = _read_own(own.group("noun"), own.group("value"))
+                reads = [one] if one is not None else []
             elif subject is not None:
                 about = person_in(subject.group("name"), subject.group("role"))
                 if about[0] and not any(s <= subject.start("name") + 3 for s, _ in mention_spans(clause, about[0])):
                     about = None  # "cinta itu rumit" is about love
                     continue
                 filler = re.compile(_FILLER, re.IGNORECASE).match(clause, subject.end())
-                rest = filler.end() if filler else subject.end()
-                is_description = _DESCRIBED_RE.search(clause[:rest]) is not None
-                read = _read_predicate(clause[rest:], is_description=is_description)
+                rest_idx = filler.end() if filler else subject.end()
+                is_description = _DESCRIBED_RE.search(clause[:rest_idx]) is not None
+                reads = _read_predicates(clause[rest_idx:], is_description=is_description)
             elif about is not None:
                 # "Cinta suka kopi, nggak suka teh": the subject carries over
-                bare = re.sub(r"^\s*(?:(?:dan|juga|jg|emang|memang)\s+)+", "", clause)
-                read = _read_predicate(bare, is_description=False)
-                if read is None:
+                bare = re.sub(r"^\s*(?:(?:dan|juga|jg|emang|memang|sekarang)\s+)+", "", clause, flags=re.IGNORECASE)
+                reads = _read_predicates(bare, is_description=False)
+                if not reads:
                     about = None
-            else:
-                read = None
-            if read is None or about is None:
+            if not reads or about is None:
                 continue
-            if read[1].startswith("likes:") and any(mention_spans(read[0], name) for name in known_names):
-                continue  # whom somebody likes is no taste
-            if read[1].startswith("likes:") and (last := _end_of_list(sentence.text, clauses[index + 1 :])):
-                more = _tidy(sentence.text[end:last])
-                read, end = (f"{read[0]}, {more}", read[1]), last
-            begins, ends = sentence.start + start, sentence.start + end
-            if not is_told_as_fact(sentence.text, start, end) or (
-                about == (None, None) and is_about_something_else(text[:begins], known_names=known_names)
-            ):
-                continue
-            found.append(FactStatement(read[0], read[1], begins, ends, about[0], about[1]))
+            for read in reads:
+                cur_end = end
+                if read[1].startswith("likes:") and any(mention_spans(read[0], name) for name in known_names):
+                    continue  # whom somebody likes is no taste
+                if read[1].startswith("likes:") and (last := _end_of_list(sentence.text, clauses[index + 1 :])):
+                    more = _tidy(sentence.text[end:last])
+                    read, cur_end = (f"{read[0]}, {more}", read[1]), last
+                begins, ends = sentence.start + start, sentence.start + cur_end
+                if not is_told_as_fact(sentence.text, start, cur_end) or (
+                    about == (None, None) and is_about_something_else(text[:begins], known_names=known_names)
+                ):
+                    continue
+                fact_key, fact_value = canonical_person_fact(read[1], read[0])
+                found.append(
+                    FactStatement(
+                        read[0],
+                        read[1],
+                        begins,
+                        ends,
+                        about[0],
+                        about[1],
+                        fact_key=fact_key,
+                        fact_value=fact_value,
+                    )
+                )
     return found

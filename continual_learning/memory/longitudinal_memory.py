@@ -378,6 +378,36 @@ class PersonRecord:
     updated_at: str
     preferred_reference: Optional[str] = None
     alias_provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
+    owner_id: str = ""
+
+    def get_fact(self, fact_key: str) -> Optional[PersonFact]:
+        """Return the active structured ``PersonFact`` matching ``fact_key``, if any."""
+        wanted = (fact_key or "").strip().lower()
+        for fact in self.facts:
+            if fact.status == "active" and fact.fact_key.lower() == wanted:
+                return fact
+        return None
+
+    @property
+    def structured_facts(self) -> tuple[dict[str, Any], ...]:
+        """Active facts with full entity ownership and provenance metadata."""
+        return tuple(
+            {
+                "person_id": self.person_id,
+                "owner_id": self.owner_id,
+                "fact_key": fact.fact_key,
+                "fact_value": fact.fact_value or fact.text,
+                "text": fact.text,
+                "topic": fact.topic,
+                "source": fact.source.value,
+                "source_request_id": fact.source_request_id,
+                "told_at": fact.told_at,
+                "confidence": fact.confidence,
+                "status": fact.status,
+                "history": [dict(h) for h in fact.history],
+            }
+            for fact in self.facts
+        )
 
     @property
     def names(self) -> PersonNames:
@@ -822,6 +852,7 @@ class LongitudinalMemoryStore:
             updated_at=str(row["updated_at"]),
             preferred_reference=pref_ref,
             alias_provenance=alias_prov,
+            owner_id=str(row["profile_id"]) if "profile_id" in keys and row["profile_id"] else "",
         )
 
     def may_keep_fact(self, text: str) -> bool:
@@ -1225,6 +1256,7 @@ class LongitudinalMemoryStore:
         """Keep what was said about somebody. Saying it again changes nothing."""
         self._mm.require_persistence()
         now_iso = _utc_now_iso(now_utc)
+        src = self._source_of(source)
         with self._mm._transaction() as conn:
             row = conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
             if row is None:
@@ -1232,14 +1264,22 @@ class LongitudinalMemoryStore:
             facts = PersonFacts(self._row_to_person(row).facts)
             changed = [
                 facts.tell(
-                    fact.text, fact.topic, self._source_of(source),
-                    source_request_id=source_request_id, at=now_iso,
+                    fact.text,
+                    fact.topic,
+                    src,
+                    source_request_id=source_request_id,
+                    at=now_iso,
+                    fact_key=fact.fact_key,
+                    fact_value=fact.fact_value,
+                    confidence=0.90 if src.is_owner else 0.85,
                 )
                 for fact in told
                 if self._clean_fact(fact.text) == fact.text
             ]
             if any(changed):
                 self._write_facts(conn, person_id, facts, now_iso)
+                updated = self._row_to_person(conn.execute(_SELECT_PERSON, (person_id,)).fetchone())
+                self._index_person_row(conn, updated)
                 return True
             return False
 

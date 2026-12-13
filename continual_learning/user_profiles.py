@@ -366,6 +366,7 @@ def profile_transaction(
     conn = sqlite3.connect(str(db_path), timeout=10.0)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA busy_timeout = 10000;")
         conn.execute("PRAGMA foreign_keys = ON;")
         if profile_id is not None:
             conn.create_function("active_profile", 0, lambda: profile_id, deterministic=True)
@@ -977,6 +978,114 @@ def add_social_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _create_ownership_guards(conn)
+
+
+def upgrade_memory_items_experience_schema(conn: sqlite3.Connection) -> None:
+    """Schema v11: non-destructively expand memory_items category CHECK to include 'experience'
+    and add optional nullable 'detail' column while preserving 100% of existing rows, profile
+    ownership, indexes, and triggers across all profiles.
+    """
+    if not _table_exists(conn, "memory_items"):
+        return
+    ddl_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_items'"
+    ).fetchone()
+    ddl_sql = str(ddl_row[0]) if ddl_row and ddl_row[0] else ""
+    existing_cols = _columns(conn, "memory_items")
+    if "'experience'" in ddl_sql and "detail" in existing_cols:
+        return
+
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    before_count = int(conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0])
+    conn.execute(
+        """
+        CREATE TABLE memory_items_v11 (
+            memory_id TEXT PRIMARY KEY,
+            category TEXT NOT NULL
+                CHECK(category IN (
+                    'profile', 'education', 'experience', 'work', 'project',
+                    'goal', 'preference', 'routine', 'temporary_context'
+                )),
+            memory_key TEXT NOT NULL,
+            memory_value TEXT NOT NULL,
+            source_request_id TEXT,
+            confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
+            importance REAL NOT NULL DEFAULT 0.5 CHECK(importance >= 0.0 AND importance <= 1.0),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_accessed_at TEXT,
+            expires_at TEXT,
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK(status IN ('active', 'archived', 'expired', 'deleted', 'superseded')),
+            extraction_method TEXT NOT NULL DEFAULT 'rule_structured',
+            privacy_class TEXT NOT NULL DEFAULT 'personal_local'
+                CHECK(privacy_class IN ('personal_local', 'ephemeral_local', 'user_edited_local')),
+            content_hash TEXT NOT NULL,
+            profile_id TEXT REFERENCES user_profiles(profile_id),
+            attribution_json TEXT,
+            detail TEXT
+        )
+        """
+    )
+    base_cols = [
+        "memory_id",
+        "category",
+        "memory_key",
+        "memory_value",
+        "source_request_id",
+        "confidence",
+        "importance",
+        "created_at",
+        "updated_at",
+        "last_accessed_at",
+        "expires_at",
+        "status",
+        "extraction_method",
+        "privacy_class",
+        "content_hash",
+    ]
+    for opt_col in ("profile_id", "attribution_json", "detail"):
+        if opt_col in existing_cols:
+            base_cols.append(opt_col)
+    col_csv = ", ".join(base_cols)
+    conn.execute(
+        f"INSERT INTO memory_items_v11 ({col_csv}) SELECT {col_csv} FROM memory_items"
+    )
+    after_count = int(conn.execute("SELECT COUNT(*) FROM memory_items_v11").fetchone()[0])
+    if after_count != before_count:
+        raise ProfileError(
+            f"Migrasi memory_items v11 gagal verifikasi jumlah baris ({before_count} != {after_count})."
+        )
+    conn.execute("DROP TABLE memory_items")
+    conn.execute("ALTER TABLE memory_items_v11 RENAME TO memory_items")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_category ON memory_items (category)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items (status)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_updated_at ON memory_items (updated_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_expires_at ON memory_items (expires_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_memory_items_memory_key ON memory_items (memory_key)"
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_memory_items_cat_key_status
+        ON memory_items (category, memory_key, status)
+        """
+    )
+    _create_ownership_guards(conn)
+    broken = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if broken:
+        raise ProfileError(
+            f"Migrasi memory_items v11 dibatalkan: {len(broken)} relasi foreign key tidak valid."
+        )
 
 
 def _add_columns(conn: sqlite3.Connection, wanted: _ColumnsByTable) -> None:

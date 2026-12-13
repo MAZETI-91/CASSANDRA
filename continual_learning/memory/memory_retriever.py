@@ -48,8 +48,13 @@ _CATEGORY_HINTS: dict[str, tuple[str, ...]] = {
         "siapa aku", "my name", "call me", "who am i",
     ),
     MemoryCategory.EDUCATION.value: (
-        "kuliah", "kampus", "skripsi", "tesis", "jurusan", "studi", "dosen",
+        "kuliah", "kampus", "skripsi", "tesis", "jurusan", "prodi", "program studi", "studi", "dosen",
         "ujian", "semester", "belajar", "study", "university", "thesis",
+    ),
+    MemoryCategory.EXPERIENCE.value: (
+        "pengalaman", "magang", "intern", "internship", "program", "bengkel",
+        "asisten", "mengajar", "dosen", "hibah", "organisasi", "komunitas",
+        "kegiatan", "aktivitas", "peran", "tanggung jawab", "experience", "role",
     ),
     MemoryCategory.WORK.value: (
         "kerja", "pekerjaan", "kantor", "profesi", "klien", "tim", "atasan",
@@ -81,6 +86,7 @@ _CATEGORY_HINTS: dict[str, tuple[str, ...]] = {
 _CATEGORY_LABELS_ID: dict[str, str] = {
     MemoryCategory.PROFILE.value: "Profil pengguna",
     MemoryCategory.EDUCATION.value: "Pendidikan pengguna",
+    MemoryCategory.EXPERIENCE.value: "Pengalaman pengguna",
     MemoryCategory.WORK.value: "Pekerjaan pengguna",
     MemoryCategory.PROJECT.value: "Proyek pengguna",
     MemoryCategory.GOAL.value: "Target pengguna",
@@ -97,7 +103,14 @@ _KEY_LABELS_ID: dict[str, str] = {
     "profile.hobbies": "Hobi pengguna",
     "education.major": "Jurusan kuliah pengguna",
     "education.institution": "Kampus/institusi pengguna",
+    "education.current_semester": "Semester kuliah pengguna saat ini",
     "education.current": "Pendidikan pengguna",
+    "experience.internship.program": "Program magang pengguna",
+    "experience.internship.role": "Peran magang pengguna",
+    "experience.internship.responsibilities": "Tanggung jawab magang pengguna",
+    "experience.organization.program": "Organisasi / komunitas pengguna",
+    "experience.role": "Peran kegiatan pengguna",
+    "experience.responsibilities": "Tanggung jawab kegiatan pengguna",
     "work.role": "Pekerjaan pengguna",
     "preference.pronoun_style": "Preferensi sapaan/kata ganti pengguna",
     "preference.response_length": "Preferensi panjang jawaban pengguna",
@@ -110,6 +123,11 @@ _KEY_LABELS_ID: dict[str, str] = {
 
 _FULL_NAME_QUERY_RE = re.compile(
     r"\b(?:nama\s+lengkap|full\s+name|nama\s+resmi)\b",
+    re.IGNORECASE,
+)
+
+_FIRST_PERSON_QUERY_RE = re.compile(
+    r"\b(?:aku|akunya|saya|gue|gua|gw|kita|kami|my|i|i'm|i've|me|diriku|[a-z]{3,}ku)\b",
     re.IGNORECASE,
 )
 
@@ -138,8 +156,9 @@ def format_memory_fact_line(item: MemoryItem) -> str:
         item.memory_key,
         _CATEGORY_LABELS_ID.get(item.category, item.category),
     )
+    detail_part = f" ({item.detail})" if item.detail and item.detail.lower() not in item.memory_value.lower() else ""
     note = note_for(item.attribution)
-    return f"- {label} ({item.memory_key}): {item.memory_value}" + (f" [{note}]" if note else "")
+    return f"- {label} ({item.memory_key}): {item.memory_value}{detail_part}" + (f" [{note}]" if note else "")
 
 
 class MemoryRetrievalBackend(Protocol):
@@ -224,11 +243,22 @@ def _lexical_overlap_score(
 
 
 def _facts_about(person: Any, *, limit: int) -> str:
-    """The latest facts with a known source. Older notes may have been overtaken since."""
+    """The latest active Person Facts with a known source, formatted cleanly with canonical keys."""
     from continual_learning.memory.name_provenance import InfoSource
+    from core.person_facts import PERSON_FACT_LABELS_ID
 
-    told = [fact.text for fact in person.facts if fact.source is not InfoSource.UNKNOWN]
-    return "; ".join(told[-limit:])[:280]
+    formatted: list[str] = []
+    for fact in person.facts:
+        if fact.source is InfoSource.UNKNOWN or getattr(fact, "status", "active") != "active":
+            continue
+        fk = getattr(fact, "fact_key", "") or ""
+        fv = getattr(fact, "fact_value", "") or ""
+        label = PERSON_FACT_LABELS_ID.get(fk)
+        if label and fv:
+            formatted.append(f"{label} ({fk}): {fv}")
+        else:
+            formatted.append(fact.text)
+    return "; ".join(formatted[-limit:])[:380]
 
 
 class SQLiteFTS5RetrievalBackend:
@@ -515,17 +545,19 @@ class MemoryRetriever:
                 )
                 if names := who_calls_them_what(brief_of(person)):
                     lines.append(f"- Names in use: {names}")
-                if facts := _facts_about(person, limit=6):
-                    lines.append(f"- What the user told about them: {facts}")
+                person_facts_str = _facts_about(person, limit=8)
+                if person_facts_str:
+                    lines.append(f"- Person Facts ({pref_ref}): {person_facts_str}")
                 lines.append("REFERENCE GUIDANCE:")
                 same_note = (
                     f" {' dan '.join(repr(nm) for nm in all_names[:4])} refer to the SAME single person."
                     if len(all_names) >= 2
                     else ""
                 )
+                sep_note = f" Keep {pref_ref}'s facts separate from user's." if person_facts_str else ""
                 lines.append(
                     f'- Prefer "{pref_ref}" naturally.{same_note} Use singular "dia" when appropriate; '
-                    'Never refer to this single person as "mereka". Do not invent relationship details or boast about remembering.'
+                    f'Never refer to this single person as "mereka".{sep_note} Do not invent relationship details or boast about remembering.'
                 )
             else:
                 lines.append(f"CONFIRMED PEOPLE ({len(matched_people[:3])} distinct individuals):")
@@ -758,6 +790,28 @@ class MemoryRetriever:
         except Exception as exc:
             logger.debug("Longitudinal memory retrieval skipped safely: %s", exc)
 
+        # When the query asks solely about resolved third-party people without referencing
+        # the speaker, avoid injecting the speaker's own education/work/profile facts so
+        # answers stay focused on the person asked about.
+        if resolved_people and ranked and not _FIRST_PERSON_QUERY_RE.search(cleaned):
+            own_names = getattr(self._manager.active_profile, "known_names", ())
+            mentions_speaker = any(
+                nm and re.search(rf"\b{re.escape(nm)}\b", cleaned, re.IGNORECASE)
+                for nm in own_names
+            )
+            if not mentions_speaker:
+                third_party_only_skip = frozenset(
+                    {
+                        MemoryCategory.EDUCATION.value,
+                        MemoryCategory.EXPERIENCE.value,
+                        MemoryCategory.WORK.value,
+                        MemoryCategory.PROFILE.value,
+                        MemoryCategory.PROJECT.value,
+                        MemoryCategory.GOAL.value,
+                    }
+                )
+                ranked = [r for r in ranked if r.item.category not in third_party_only_skip]
+
         base_budget = max(
             48, int(max_context_tokens if max_context_tokens is not None else self._max_context_tokens)
         )
@@ -769,9 +823,14 @@ class MemoryRetriever:
         else:
             effective_budget = base_budget
 
+        # Reserve token headroom for resolved Person Facts so the user's own memories
+        # cannot crowd out facts about the person being asked about.
+        personal_budget = (
+            max(96, effective_budget - 190) if resolved_people and long_lines else effective_budget
+        )
         context_block, est_tokens, included = self.build_context_block(
             ranked,
-            max_tokens=effective_budget,
+            max_tokens=personal_budget,
             tokenizer=tokenizer,
         )
 

@@ -17,6 +17,7 @@ import pytest
 from continual_learning.experience_store import ExperienceStore, ValidationError
 from continual_learning.memory.memory_extractor import MemoryExtractor
 from continual_learning.memory.memory_manager import (
+    CURRENT_MEMORY_SCHEMA_VERSION,
     MemoryCandidate,
     MemoryManager,
     MemoryPolicyRejectedError,
@@ -544,7 +545,7 @@ def _dump(path: Path) -> dict[str, list[tuple[Any, ...]]]:
             cols = sorted(
                 r[1]
                 for r in conn.execute(f"PRAGMA table_info({table})")
-                if r[1] not in ("profile_id", "attribution_json")
+                if r[1] not in ("profile_id", "attribution_json", "detail")
             )
             rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
             result[table] = sorted(rows, key=repr)
@@ -621,7 +622,7 @@ def test_migration_runs_once_whichever_store_opens_first(tmp_path: Path, stores:
     assert len(list((tmp_path / "backups").glob("*.db"))) == 1
     manager = MemoryManager(db)
     assert len(manager.profiles.list_profiles()) == 1
-    assert manager.get_memory_schema_version() == 10
+    assert manager.get_memory_schema_version() == CURRENT_MEMORY_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("version", [8, 9])
@@ -653,7 +654,11 @@ def test_a_database_from_an_earlier_version_only_gains_columns(tmp_path: Path, v
 
     upgraded = MemoryManager(db)
     backup = upgraded.last_migration_backup_path
-    assert backup is not None and "pre_v10" in backup.name and _dump(backup) == before
+    assert (
+        backup is not None
+        and f"pre_v{CURRENT_MEMORY_SCHEMA_VERSION}" in backup.name
+        and _dump(backup) == before
+    )
     added = {name for by_table in added_since for cols in by_table.values() for name, _ in cols}
     conn = sqlite3.connect(db)
     try:
@@ -662,7 +667,9 @@ def test_a_database_from_an_earlier_version_only_gains_columns(tmp_path: Path, v
             if table == "memory_schema_migrations":
                 continue
             columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
-            kept = ", ".join(sorted(c for c in columns if c not in added | {"profile_id", "attribution_json"}))
+            kept = ", ".join(
+                sorted(c for c in columns if c not in added | {"profile_id", "attribution_json", "detail"})
+            )
             assert sorted(conn.execute(f"SELECT {kept} FROM {table}").fetchall(), key=repr) == rows
     finally:
         conn.close()

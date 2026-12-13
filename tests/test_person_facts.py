@@ -50,7 +50,7 @@ FACTS = [
     ("Orangnya lagi di rumah", []),
     ("Cinta nggak sabaran", []),
     ("Cinta galak banget hari ini", []),
-    ("Cinta kuliah di UGM jurusan Psikologi.", [("Cinta", "kuliah di UGM jurusan Psikologi", "study_place")]),
+    ("Cinta kuliah di UGM jurusan Psikologi.", [("Cinta", "kuliah di UGM", "study_place"), ("Cinta", "jurusan Psikologi", "study_major")]),
     ("Dia ambil jurusan Psikologi", [(None, "ambil jurusan Psikologi", "study_major")]),
     ("Cinta masih kuliah di UGM", [("Cinta", "masih kuliah di UGM", "study_place")]),
     ("Cinta anak SMA", [("Cinta", "anak SMA", "study_place")]),

@@ -26,6 +26,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, Sequence
 
 from continual_learning.memory.memory_manager import (
+    MemoryBatchItemResult,
+    MemoryBatchSaveResult,
     MemoryCandidate,
     MemoryManager,
     MemorySaveOutcome,
@@ -61,6 +63,7 @@ class ExtractionBatchResult:
     duplicate_count: int = 0
     rejected_policy_count: int = 0
     rejected_low_confidence_count: int = 0
+    failed_count: int = 0
     candidates_found: int = 0
     latency_ms: float = 0.0
     error_type: Optional[str] = None
@@ -76,6 +79,10 @@ class ExtractionBatchResult:
     explicit_save_episode_id: Optional[str] = None
     explicit_save_thread_id: Optional[str] = None
     explicit_save_reason: Optional[str] = None
+    batch_status: str = "empty"  # 'success', 'partial_success', 'duplicate_only', 'failed', 'empty'
+    batch_result: Optional[MemoryBatchSaveResult] = None
+    failed_items: tuple[MemoryBatchItemResult, ...] = ()
+    verified_stored_items: tuple[MemoryBatchItemResult, ...] = ()
 
     @property
     def total_persisted(self) -> int:
@@ -87,6 +94,10 @@ class ExtractionBatchResult:
             + self.threads_updated
             + self.sensitive_saved
         )
+
+    @property
+    def total_failed_or_rejected(self) -> int:
+        return self.failed_count + self.rejected_policy_count + self.rejected_low_confidence_count
 
     @property
     def persisted_categories(self) -> tuple[str, ...]:
@@ -103,6 +114,20 @@ class ExtractionBatchResult:
         if self.sensitive_saved and "sensitive" not in cats:
             cats.append("sensitive")
         return tuple(cats)
+
+    def batch_summary_dict(self) -> dict[str, Any]:
+        if self.batch_result is not None:
+            return self.batch_result.to_summary_dict()
+        return {
+            "status": self.batch_status,
+            "created_count": len(self.saved_items),
+            "updated_count": len(self.updated_items),
+            "duplicate_count": self.duplicate_count,
+            "rejected_count": self.rejected_policy_count + self.rejected_low_confidence_count,
+            "failed_count": self.failed_count,
+            "items": [],
+            "failures": [],
+        }
 
 
 def _clean_phrase(raw: str, max_len: int = 160) -> str:
@@ -345,6 +370,205 @@ _EDUCATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_SEMESTER_WORD_MAP: dict[str, int] = {
+    "satu": 1, "pertama": 1, "kesatu": 1, "first": 1,
+    "dua": 2, "kedua": 2, "second": 2,
+    "tiga": 3, "ketiga": 3, "third": 3,
+    "empat": 4, "keempat": 4, "fourth": 4,
+    "lima": 5, "kelima": 5, "fifth": 5,
+    "enam": 6, "keenam": 6, "sixth": 6,
+    "tujuh": 7, "ketujuh": 7, "seventh": 7,
+    "delapan": 8, "kedelapan": 8, "eighth": 8,
+    "sembilan": 9, "kesembilan": 9, "ninth": 9,
+    "sepuluh": 10, "kesepuluh": 10, "tenth": 10,
+    "sebelas": 11, "kesebelas": 11,
+    "dua belas": 12, "keduabelas": 12,
+    "tiga belas": 13,
+    "empat belas": 14,
+}
+
+
+def _parse_semester_label(raw: str) -> Optional[str]:
+    token = _WS_RE.sub(" ", (raw or "").strip().lower())
+    if not token:
+        return None
+    if token.isdigit():
+        num = int(token)
+        return f"Semester {num}" if 1 <= num <= 14 else None
+    num = _SEMESTER_WORD_MAP.get(token)
+    return f"Semester {num}" if num is not None else None
+
+
+def _capitalize_first(text: str) -> str:
+    cleaned = _clean_phrase(text, max_len=200)
+    if not cleaned:
+        return ""
+    return cleaned[0].upper() + cleaned[1:]
+
+
+def _normalize_projek_spelling(text: str) -> str:
+    return re.sub(r"\bprojek\b", "proyek", text, flags=re.IGNORECASE)
+
+
+_EDUCATION_SEMESTER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:aku|saya|gue|gw)\s+(?:(?:sekarang|saat\s+ini|kini)\s+)?"
+        r"(?:(?:sudah|udah|lagi|sedang|baru|masih|naik(?:\s+ke)?|masuk(?:\s+ke)?|di|kuliah|mahasiswa|mahasiswi)\s+){0,3}"
+        r"|semester(?:ku|\s+(?:saya|aku))\s+(?:sekarang\s+|saat\s+ini\s+)?(?:adalah\s+|udah\s+|sudah\s+)?)"
+        r"semester\s+(?:ke[\s-]?)?"
+        r"(?P<sem>\d{1,2}|dua\s+belas|tiga\s+belas|empat\s+belas"
+        r"|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas"
+        r"|pertama|kesatu|kedua|ketiga|keempat|kelima|keenam|ketujuh|kedelapan|kesembilan|kesepuluh|kesebelas)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bsemester(?:ku|\s+(?:saya|aku))\s+(?:sekarang\s+|saat\s+ini\s+)?(?:adalah\s+|udah\s+|sudah\s+|di\s+)?"
+        r"(?P<sem>\d{1,2}|dua\s+belas|tiga\s+belas|empat\s+belas"
+        r"|satu|dua|tiga|empat|lima|enam|tujuh|delapan|sembilan|sepuluh|sebelas)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i'?m|i\s+am)\s+(?:currently\s+)?(?:in\s+)?(?:my\s+)?"
+        r"(?:(?P<sem1>\d{1,2})(?:st|nd|rd|th)?\s+semester|semester\s+(?P<sem2>\d{1,2}))\b",
+        re.IGNORECASE,
+    ),
+)
+
+_INTERNSHIP_CONTEXT_RE = re.compile(
+    r"\b(?:magang|internship|intern|studi\s+independen|msib|kampus\s+merdeka|program\s+magang)\b",
+    re.IGNORECASE,
+)
+
+_EXPERIENCE_INTERNSHIP_NAMED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "aku lagi ikut program magang internal kampus yang bernama Bengkel Koding"
+    re.compile(
+        r"\b(?:aku|saya|gue|gw)\s+(?:juga\s+)?(?:(?:sekarang|saat\s+ini)\s+)?"
+        r"(?:(?:sedang|lagi|baru|sudah|udah)\s+)?"
+        r"(?:mengikuti|ikut(?:an)?|menjalani|jalani|masuk|bergabung\s+(?:di|dengan|ke)?|terdaftar\s+di)\s+"
+        r"(?P<kind>(?:program\s+)?(?:magang|internship|intern|studi\s+independen|msib|kampus\s+merdeka)"
+        r"(?:\s+(?:internal\s+kampus|eksternal|kampus|industri|riset|mandiri|msib|bersertifikat|[a-z]{2,18})){0,3}?)"
+        r"\s+(?:(?:yang\s+)?(?:bernama|namanya|disebut|berjudul)|di)\s+"
+        r"(?P<name>[A-Za-z0-9][A-Za-z0-9\s.&'\-/]{1,70}?)"
+        r"(?=$|[,.;!?]|\s+(?:di\s*mana|dimana|yang|dan|serta|untuk|sebagai|sekaligus|dengan)\b)",
+        re.IGNORECASE,
+    ),
+    # "aku lagi magang di Tokopedia" / "aku magang internal kampus di Bengkel Koding"
+    re.compile(
+        r"\b(?:aku|saya|gue|gw)\s+(?:juga\s+)?(?:(?:sekarang|saat\s+ini)\s+)?"
+        r"(?:(?:sedang|lagi|baru|mulai|pernah)\s+)?"
+        r"(?P<kind>(?:magang|internship|intern)(?:\s+(?:internal\s+kampus|eksternal|kampus|industri|riset|mandiri)){0,2})"
+        r"\s+(?:di|pada)\s+"
+        r"(?P<name>[A-Za-z0-9][A-Za-z0-9\s.&'\-/]{1,70}?)"
+        r"(?=$|[,.;!?]|\s+(?:sebagai|jadi|di\s*mana|dimana|dan|serta|untuk|karena|sekaligus)\b)",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPERIENCE_INTERNSHIP_UNNAMED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "Aku ikut program magang internal kampus."
+    re.compile(
+        r"\b(?:aku|saya|gue|gw)\s+(?:juga\s+)?(?:(?:sekarang|saat\s+ini)\s+)?"
+        r"(?:(?:sedang|lagi|baru|sudah|udah)\s+)?"
+        r"(?:mengikuti|ikut(?:an)?|menjalani|jalani)\s+"
+        r"(?:program\s+)?"
+        r"(?P<kind>(?:magang|internship|intern|studi\s+independen|msib|kampus\s+merdeka)"
+        r"(?:\s+(?:internal\s+kampus|eksternal|kampus|industri|riset|mandiri|msib|bersertifikat)){0,3})"
+        r"(?=$|[,.;!?]|\s+(?:dan|tapi|untuk|di\s+semester|karena)\b)",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPERIENCE_PROGRAM_FOLLOWUP_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "Programnya namanya Bengkel Koding." / "Nama programnya Bengkel Koding." / "Nama magangnya Bengkel Koding."
+    re.compile(
+        r"\b(?:nama\s+)?(?:program|magang|internship)(?:nya|ku|\s+(?:saya|aku)|\s+itu)\s+"
+        r"(?:adalah\s+|itu\s+|yaitu\s+)?(?:(?:yang\s+)?(?:ber)?nama(?:nya)?\s+)?"
+        r"(?P<name>[A-Za-z0-9][A-Za-z0-9\s.&'\-/]{1,70}?)"
+        r"(?=$|[,.;!?]|\s+(?:di\s*mana|dimana|yang|dan|untuk)\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:program|magang|internship)\s+(?:itu\s+)?(?:ber)?nama(?:nya)?\s+"
+        r"(?P<name>[A-Za-z0-9][A-Za-z0-9\s.&'\-/]{1,70}?)"
+        r"(?=$|[,.;!?]|\s+(?:di\s*mana|dimana|yang|dan|untuk)\b)",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPERIENCE_ORG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:aku|saya|gue|gw)\s+(?:juga\s+)?(?:(?:sedang|lagi)\s+)?"
+        r"(?:mengikuti|ikut|bergabung\s+(?:di|dengan)|aktif\s+di)\s+"
+        r"(?P<kind>organisasi|komunitas|ukm|kepanitiaan|volunteer|relawan)\s+"
+        r"(?:(?:yang\s+)?(?:bernama|namanya)\s+)?"
+        r"(?P<name>[A-Za-z0-9][A-Za-z0-9\s.&'\-/]{1,70}?)"
+        r"(?=$|[,.;!?]|\s+(?:sebagai|jadi|dan|untuk|di\s*mana|dimana)\b)",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPERIENCE_ROLE_NOUN_RE = re.compile(
+    r"\b(?:asisten|assistant|mentor|tutor|pengajar|instruktur|ketua|wakil|sekretaris|bendahara"
+    r"|koordinator|coordinator|anggota|member|staff|staf|panitia|engineer|developer|programmer"
+    r"|designer|desainer|analis|analyst|peneliti|researcher|intern|trainee|moderator|leader|lead"
+    r"|manager|manajer|admin|administrator|operator|kontributor|contributor|volunteer|relawan"
+    r"|pembicara|speaker|tester|qa|frontend|backend|fullstack|devops|data\s+scientist|ml|ai"
+    r"|tentor|fasilitator|pembimbing|pengurus|divisi)\b",
+    re.IGNORECASE,
+)
+
+_EXPERIENCE_ROLE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:di\s*mana|dimana|di\s+situ|di\s+sana)\s+)?"
+        r"(?:aku|saya|gue|gw)\s+(?:juga\s+)?(?:(?:sekarang|saat\s+ini|sedang|lagi)\s+)?"
+        r"(?:menjadi|jadi|berperan\s+sebagai|bertugas\s+sebagai|menjabat\s+sebagai)\s+"
+        r"(?P<role>[^,.!?]{3,90}?)"
+        r"(?=$|[,.;!?]|\s+(?:sekaligus|serta|sambil|dan\s+(?:juga\s+)?(?:mengerjakan|ngerjain|membantu|mengurus|mengelola|membuat|membangun|mengembangkan|menyiapkan|membimbing|mendampingi))\b)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:peran|posisi|jabatan|role)(?:ku|\s+(?:saya|aku))(?:\s+di\s+[A-Za-z0-9\s]{2,30})?\s+"
+        r"(?:adalah|sebagai|jadi|yaitu)\s+"
+        r"(?P<role>[^,.!?]{3,90}?)"
+        r"(?=$|[,.;!?]|\s+(?:sekaligus|serta|sambil)\b)",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPERIENCE_ASISTEN_VERB_RE = re.compile(
+    r"^asisten\s+(?P<verb>mengajar|membimbing|mendampingi|melatih|praktikum|penelitian|riset)\s+(?P<target>.+)$",
+    re.IGNORECASE,
+)
+
+_EXPERIENCE_COMBINED_RESP_RE = re.compile(
+    r"\b(?:sekaligus|sambil|serta|dan\s+juga)\s+"
+    r"(?P<act>(?:mengerjakan|ngerjain|kerjakan|membantu|bantu|mengajar|ngajar|mengelola"
+    r"|mengurus|mengembangkan|membangun|membuat|bikin|merancang|membimbing|mendampingi"
+    r"|menyiapkan|mengkoordinir|mengawasi|meneliti|riset)[^,.!?]{3,140})",
+    re.IGNORECASE,
+)
+
+_EXPERIENCE_EXPLICIT_RESP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:tanggung\s+jawab(?:ku|\s+(?:saya|aku))|tugas(?:ku|\s+(?:saya|aku))(?:\s+di\s+(?:sana|situ|magang|program\s+itu))?)\s+"
+        r"(?:adalah|meliputi|yaitu|untuk)?\s*(?P<act>[^,.!?]{5,150})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:aku|saya|gue|gw)\s+(?:juga\s+)?bertugas\s+(?:untuk\s+)?"
+        r"(?P<act>(?:mengerjakan|membantu|mengajar|mengelola|mengurus|mengembangkan|membangun|membuat|merancang|membimbing|mendampingi|menyiapkan)[^,.!?]{3,140})",
+        re.IGNORECASE,
+    ),
+)
+
+_EXPERIENCE_INCREMENTAL_RESP_RE = re.compile(
+    r"\b(?:aku|saya|gue|gw)\s+(?:juga|selain\s+itu\s+(?:aku|saya)?\s*juga?|turut|ikut)\s+"
+    r"(?:(?:sedang|lagi)\s+)?"
+    r"(?P<act>(?:mengerjakan|ngerjain|membantu|mengajar|mengelola|mengurus|mengembangkan"
+    r"|membangun|membuat|merancang|membimbing|mendampingi|menyiapkan)[^,.!?]{4,140})",
+    re.IGNORECASE,
+)
+
 _WORK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:aku|saya)\s+(?:bekerja|kerja)\s+(?:sebagai|di|menjadi)\s+([^,.!?]{3,90})",
@@ -434,14 +658,16 @@ _ISSUE_RESOLVED_RE = re.compile(
 _EXPLICIT_STORY_SAVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:tolong\s+|bisa\s+)?(?:ingat(?:kan|in|-ingat)?|diingat|simpan(?:kan)?|disimpan|catat(?:kan)?|dicatat|save)\s+"
-        r"(?:dulu\s+|aja\s+|dong\s+|deh\s+|ya\s+)?"
+        r"(?:dulu\s+|aja\s+|dong\s+|deh\s+|ya\s+|semua\s+)?"
         r"(?:cerita(?:\s+penting|\s+aku|\s+saya|\s+ku|\s+ini|\s+tadi)?|curhat(?:an)?(?:ku)?|obrolan(?:\s+ini|\s+kita)?|"
-        r"percakapan(?:\s+ini|\s+kita)?|hal(?:\s+ini)?|kisah(?:\s+ini)?|masalah(?:\s+ini)?|pembahasan(?:\s+ini)?|"
-        r"pengalaman(?:\s+ini)?|apa\s+yang\s+(?:baru\s+)?(?:aku|saya|gue)\s+cerita(?:in|kan)?|ini|tadi|ya|dulu|dong|aja|ke\s+memori|di\s+memori)\b",
+        r"percakapan(?:\s+ini|\s+kita)?|hal(?:\s+ini|\s+itu|\s+tadi)?|kisah(?:\s+ini)?|masalah(?:\s+ini)?|pembahasan(?:\s+ini)?|"
+        r"info(?:rmasi)?(?:\s+penting|\s+ini|\s+itu|\s+tadi)?|fakta(?:\s+ini|\s+itu|\s+tadi)?|data(?:\s+ini|\s+itu|\s+tadi)?|"
+        r"pengalaman(?:\s+ini|\s+itu|\s+tadi)?|apa\s+yang\s+(?:baru\s+)?(?:aku|saya|gue)\s+(?:cerita(?:in|kan)?|sampaikan|bilang)|"
+        r"ini|itu|tadi|ya|dulu|dong|aja|ke\s+memori|di\s+memori|ke\s+memory|di\s+memory)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:masukin|masukkan|taruh|simpan)\s+(?:ini\s+|cerita\s+ini\s+|tadi\s+)?(?:ke|di)\s+(?:dalam\s+)?memori\b",
+        r"\b(?:masukin|masukkan|taruh|simpan)\s+(?:(?:semua\s+)?(?:ini|itu|tadi|cerita\s+(?:ini|itu|tadi)|info(?:rmasi)?\s+(?:ini|itu|tadi))\s+)?(?:ke|di)\s+(?:dalam\s+)?(?:memori|memory)\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -465,19 +691,25 @@ _EXPLICIT_STORY_SAVE_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku|buat\s+aku)|jangan\s+sampai\s+lupa|jangan\s+dilupa(?:in|kan)|"
-        r"jangan\s+lupa\s+(?:ya|cerita|hal|pembahasan|obrolan|ini|tadi))\b",
+        r"jangan\s+lupa\s+(?:ya|cerita|hal|info(?:rmasi)?|pembahasan|obrolan|ini|itu|tadi))\b",
         re.IGNORECASE,
     ),
     re.compile(
         r"\b(?:ingat\s+ya\b|diingat\s+ya\b|simpan\s+ya\b|disimpan\s+ya\b|tolong\s+diingat\b|tolong\s+disimpan\b|"
-        r"please\s+(?:remember|save)\s+(?:this\s+)?(?:story|topic|conversation)|save\s+this\s+for\s+(?:later|next\s+session))\b",
+        r"please\s+(?:remember|save)\s+(?:this\s+|that\s+)?(?:story|topic|conversation|info(?:rmation)?|facts?)|save\s+this\s+for\s+(?:later|next\s+session))\b",
         re.IGNORECASE,
     ),
 )
 
 _STORY_BACKREF_RE = re.compile(
-    r"\b(?:tadi|itu|cerita\s+ini|hal\s+ini|pembahasan\s+ini|masalah\s+ini|obrolan\s+ini|"
-    r"percakapan\s+ini|yang\s+baru|sebelumnya|di\s+atas)\b",
+    r"\b(?:tadi|itu|cerita\s+ini|hal\s+ini|info(?:rmasi)?\s+(?:ini|itu|tadi)|fakta\s+(?:ini|itu|tadi)|"
+    r"pembahasan\s+ini|masalah\s+ini|obrolan\s+ini|percakapan\s+ini|yang\s+baru|sebelumnya|di\s+atas)\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_NARRATIVE_STORY_CUE_RE = re.compile(
+    r"\b(?:cerita(?:ku|\s+penting|\s+ini|\s+tadi)?|curhat(?:an)?|kisah|masalah|pembahasan|"
+    r"lanjut(?:kan|in)?\s+(?:nanti|besok|lain\s+kali|di\s+sesi)|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b",
     re.IGNORECASE,
 )
 
@@ -530,11 +762,12 @@ _EXPLICIT_STORY_FORGET_RE = re.compile(
 )
 
 _META_SAVE_STRIP_RE = re.compile(
-    r"(?:\b(?:tolong|bisa|ya|dong|deh)\b|\b(?:ingat(?:kan|in)?|simpan(?:kan)?|catat(?:kan)?)\s+(?:cerita(?:\s+penting)?|hal|ini|tadi|ya)\b"
-    r"|\b(?:aku|saya|gue)\s+(?:ingin|mau|pengen)\s+kamu\s+(?:mengingat|ingat|menyimpan|simpan)\s+(?:hal\s+ini|cerita\s+ini|ini)\b"
+    r"(?:\b(?:tolong|bisa|ya|dong|deh)\b|\b(?:ingat(?:kan|in)?|simpan(?:kan)?|catat(?:kan)?)\s+(?:cerita(?:\s+penting)?|info(?:rmasi)?(?:\s+itu|\s+ini|\s+tadi)?|fakta(?:\s+itu|\s+ini|\s+tadi)?|hal|ini|itu|tadi|ya)\b"
+    r"|\b(?:aku|saya|gue)\s+(?:ingin|mau|pengen)\s+kamu\s+(?:mengingat|ingat|menyimpan|simpan|mencatat|catat)\s+(?:hal\s+(?:ini|itu)|cerita\s+(?:ini|itu)|info(?:rmasi)?\s+(?:ini|itu|tadi)|ini|itu)(?:\s+(?:di|ke)\s+(?:dalam\s+)?(?:memori|memory)(?:\s+kamu)?)?\b"
+    r"|\b(?:di|ke)\s+(?:dalam\s+)?(?:memori|memory)(?:\s+kamu)?\b"
     r"|\b(?:agar|supaya|biar)\s+(?:bisa\s+)?(?:kita\s+)?lanjut(?:kan|in)?\s+(?:nanti|besok|di\s+sesi\s+(?:berikutnya|selanjutnya))\b"
     r"|\b(?:kita\s+)?lanjut(?:kan|in)?\s+(?:pembahasan|cerita|obrolan|topik|ini)\s+(?:nanti|besok|lain\s+kali|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b"
-    r"|\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku)|jangan\s+sampai\s+lupa|jangan\s+lupa\s+(?:cerita|hal|pembahasan|ini|tadi))\b)",
+    r"|\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku)|jangan\s+sampai\s+lupa|jangan\s+lupa\s+(?:cerita|hal|info(?:rmasi)?|pembahasan|ini|itu|tadi))\b)",
     re.IGNORECASE,
 )
 
@@ -556,18 +789,23 @@ def detect_story_development_intent(text: str) -> bool:
 
 
 def detect_explicit_story_save_intent(text: str) -> bool:
-    """Return True when the user explicitly asks CASSANDRA to remember/save a story or topic."""
+    """Return True when the user explicitly asks CASSANDRA to remember/save a story, topic, or info."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
     # Pure address-only save requests are handled by the sensitive address vault
     if any(p.search(cleaned) for p in _SENSITIVE_ADDRESS_EXTRACT_PATTERNS) and not re.search(
-        r"\b(?:cerita|kisah|masalah|pembahasan|pengalaman|lanjut(?:kan|in)?)\b",
+        r"\b(?:cerita|kisah|masalah|pembahasan|pengalaman|info(?:rmasi)?|lanjut(?:kan|in)?)\b",
         cleaned,
         re.IGNORECASE,
     ):
         return False
     return any(pat.search(cleaned) for pat in _EXPLICIT_STORY_SAVE_PATTERNS)
+
+
+def detect_explicit_memory_save_intent(text: str) -> bool:
+    """Return True when the user explicitly requests saving facts, info, or stories to memory."""
+    return detect_explicit_story_save_intent(text)
 
 
 def detect_explicit_story_forget_intent(text: str) -> Optional[str]:
@@ -788,14 +1026,75 @@ class MemoryExtractor:
         self._llm_extract_fn = llm_extract_fn
         self.people = PersonExtractor(manager)
 
+    def _active_experience_map(self) -> dict[str, Any]:
+        """Return active experience MemoryItem records keyed by memory_key."""
+        try:
+            items = self._manager.list_memories(
+                category=MemoryCategory.EXPERIENCE.value,
+                include_expired_sweep=False,
+                limit=50,
+            )
+            return {it.memory_key: it for it in items}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _has_internship_context(
+        text: str,
+        recent_user_messages: Sequence[str],
+        active_exp: dict[str, Any],
+    ) -> bool:
+        if _INTERNSHIP_CONTEXT_RE.search(text or ""):
+            return True
+        if any(k.startswith("experience.internship.") for k in active_exp):
+            return True
+        for prev in recent_user_messages or ():
+            if _INTERNSHIP_CONTEXT_RE.search(prev or ""):
+                return True
+        return False
+
+    @staticmethod
+    def _recover_prior_user_messages(
+        user_message: str,
+        recent_user_messages: Sequence[str],
+    ) -> list[str]:
+        """Recover preceding substantive user message(s) when current turn is a back-ref save command."""
+        text = (user_message or "").strip()
+        if not recent_user_messages:
+            return []
+        own_story = _STORY_AFTER_COLON_RE.match(text)
+        if own_story is not None:
+            return []
+        meta_stripped = _WS_RE.sub(" ", _META_SAVE_STRIP_RE.sub(" ", text)).strip(_PUNCT_STRIP)
+        needs_prior = len(meta_stripped.split()) < 12 or bool(_STORY_BACKREF_RE.search(text))
+        if not needs_prior:
+            return []
+        prior_chunks: list[str] = []
+        for prev_msg in reversed(list(recent_user_messages)[-5:]):
+            prev_clean = (prev_msg or "").strip()
+            if not prev_clean or prev_clean == text:
+                continue
+            if detect_explicit_story_save_intent(prev_clean):
+                continue
+            prev_clean = " ".join(
+                s for s in re.split(r"(?<=[.!?])\s+|\n+", prev_clean) if not asks_for_a_fact(s)
+            ).strip()
+            if len(prev_clean.split()) >= 4:
+                prior_chunks.append(prev_clean)
+            if len(prior_chunks) >= 3:
+                break
+        prior_chunks.reverse()
+        return prior_chunks
+
     def extract_candidates(
         self,
         user_message: str,
         *,
         source_request_id: Optional[str] = None,
         now_utc: Optional[datetime] = None,
+        recent_user_messages: Sequence[str] = (),
     ) -> list[MemoryCandidate]:
-        """Extract structured memory candidates from a single user message."""
+        """Extract all structured memory candidates from a single user message (multi-fact)."""
         text = (user_message or "").strip()
         if len(text) < 4:
             return []
@@ -805,10 +1104,12 @@ class MemoryExtractor:
         seen_keys: set[tuple[str, str]] = set()
         own_names = self._manager.active_profile.known_names
         known_names = self._known_people_names()
+        active_exp = self._active_experience_map()
+        has_internship_ctx = self._has_internship_context(text, recent_user_messages, active_exp)
         previous_subject: Optional[ClauseSubject] = None
         attribution: Optional[str] = None
 
-        def _add(cand: MemoryCandidate) -> None:
+        def _add(cand: MemoryCandidate, *, replace_if_richer: bool = False) -> None:
             # "Cici mengambil jurusan Psikologi" is not a fact about the person speaking
             about_other = previous_subject is not None and not previous_subject.is_speaker
             if about_other and cand.category != MemoryCategory.TEMPORARY_CONTEXT.value:
@@ -818,6 +1119,14 @@ class MemoryExtractor:
             if sig not in seen_keys:
                 seen_keys.add(sig)
                 candidates.append(cand)
+            elif replace_if_richer:
+                for idx, prev in enumerate(candidates):
+                    if (prev.category, prev.memory_key) == sig:
+                        merged_detail = cand.detail or prev.detail or (
+                            prev.memory_value if prev.memory_value.lower() != cand.memory_value.lower() else None
+                        )
+                        candidates[idx] = replace(cand, detail=merged_detail)
+                        break
 
         utterance_has_first_person = bool(_FIRST_PERSON_UTTERANCE_RE.search(text))
 
@@ -977,11 +1286,31 @@ class MemoryExtractor:
             # 3. Education — structured major + institution extraction
             has_major_in_clause = False
             has_inst_in_clause = False
-            clause_third_person = bool(_THIRD_PERSON_SUBJECT_RE.search(clause))
+            clause_third_person = bool(_THIRD_PERSON_SUBJECT_RE.search(clause)) or (
+                previous_subject is not None and not previous_subject.is_speaker
+            )
+            speaker_subject_active = utterance_has_first_person or bool(
+                previous_subject is not None and previous_subject.is_speaker
+            )
+            edu_clause = clause
+            if previous_subject is not None and previous_subject.is_speaker and own_names:
+                for own_name in sorted(own_names, key=len, reverse=True):
+                    clean_own = (own_name or "").strip()
+                    if not clean_own:
+                        continue
+                    self_match = re.match(
+                        rf"^(?P<lead>(?:(?:eh|oh|ya|iya|jadi|terus|trus|nah|btw|dan|tapi|tetapi|namun|sedangkan|sementara|soalnya|karena|kalau|kalo|sebenarnya|sekarang)[\s,]+)*)"
+                        rf"{re.escape(clean_own)}(?=\s)",
+                        clause,
+                        re.IGNORECASE,
+                    )
+                    if self_match:
+                        edu_clause = f"{self_match.group('lead')}aku{clause[self_match.end():]}"
+                        break
 
             if not clause_third_person:
                 for pat in _EDUCATION_MAJOR_INSTITUTION_PATTERNS:
-                    m = pat.search(clause)
+                    m = pat.search(edu_clause)
                     if m:
                         major_val = _format_major_label(m.group(1))
                         inst_val = _clean_phrase(m.group(2), max_len=80)
@@ -1021,7 +1350,7 @@ class MemoryExtractor:
                 # capture BOTH education.institution AND education.major cleanly!
                 if not has_inst_in_clause:
                     for pat in _EDUCATION_INSTITUTION_ONLY_PATTERNS:
-                        m = pat.search(clause)
+                        m = pat.search(edu_clause)
                         if m:
                             inst_val = _clean_phrase(m.group(1), max_len=80)
                             if len(inst_val) >= 2 and _is_valid_declarative_value(inst_val):
@@ -1040,9 +1369,9 @@ class MemoryExtractor:
                                 has_inst_in_clause = True
                                 break
 
-                if not has_major_in_clause and utterance_has_first_person:
+                if not has_major_in_clause and speaker_subject_active:
                     for pat in _EDUCATION_MAJOR_ONLY_PATTERNS:
-                        m = pat.search(clause)
+                        m = pat.search(edu_clause)
                         if m:
                             major_val = _format_major_label(m.group(1))
                             if len(major_val) >= 3 and _is_valid_declarative_value(major_val):
@@ -1063,7 +1392,7 @@ class MemoryExtractor:
 
                 if not has_major_in_clause and not has_inst_in_clause:
                     for pat in _EDUCATION_PATTERNS:
-                        m = pat.search(clause)
+                        m = pat.search(edu_clause)
                         if m:
                             edu = _clean_phrase(m.group(1), max_len=120)
                             if len(edu) >= 3 and _is_valid_declarative_value(edu):
@@ -1080,6 +1409,246 @@ class MemoryExtractor:
                                     )
                                 )
                                 break
+
+                # 3B. Education — Current Semester ("aku udah semester 5", "sekarang sudah semester 6")
+                for pat in _EDUCATION_SEMESTER_PATTERNS:
+                    m = pat.search(edu_clause)
+                    if m:
+                        raw_sem = (
+                            m.group("sem")
+                            if "sem" in m.groupdict() and m.group("sem")
+                            else (m.group("sem1") or m.group("sem2") or "")
+                        )
+                        sem_label = _parse_semester_label(raw_sem)
+                        if sem_label:
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EDUCATION.value,
+                                    memory_key="education.current_semester",
+                                    memory_value=sem_label,
+                                    confidence=0.90,
+                                    importance=0.80,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            break
+
+            # 3C. Experience — Internship / Campus Programs, Roles, and Responsibilities
+            clause_captured_exp_resp = False
+            if not clause_third_person:
+                named_internship_matched = False
+                for pat in _EXPERIENCE_INTERNSHIP_NAMED_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        prog_name = _clean_phrase(m.group("name"), max_len=80)
+                        raw_kind = _clean_phrase(m.group("kind"), max_len=80)
+                        kind_clean = re.sub(r"^program\s+", "", raw_kind, flags=re.IGNORECASE).strip()
+                        detail_lbl = _capitalize_first(kind_clean or "Program magang")
+                        if len(prog_name) >= 2 and _is_valid_declarative_value(prog_name):
+                            has_internship_ctx = True
+                            named_internship_matched = True
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EXPERIENCE.value,
+                                    memory_key="experience.internship.program",
+                                    memory_value=prog_name,
+                                    detail=detail_lbl,
+                                    confidence=0.91,
+                                    importance=0.85,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                ),
+                                replace_if_richer=True,
+                            )
+                            break
+
+                if not named_internship_matched:
+                    for pat in _EXPERIENCE_INTERNSHIP_UNNAMED_PATTERNS:
+                        m = pat.search(clause)
+                        if m:
+                            kind_lbl = _capitalize_first(_clean_phrase(m.group("kind"), max_len=80))
+                            if len(kind_lbl) >= 4 and _is_valid_declarative_value(kind_lbl):
+                                has_internship_ctx = True
+                                _add(
+                                    MemoryCandidate(
+                                        category=MemoryCategory.EXPERIENCE.value,
+                                        memory_key="experience.internship.program",
+                                        memory_value=kind_lbl,
+                                        detail=kind_lbl,
+                                        confidence=0.86,
+                                        importance=0.80,
+                                        source_request_id=source_request_id,
+                                        extraction_method="rule_structured",
+                                        source_utterance=text,
+                                    )
+                                )
+                                break
+
+                if not named_internship_matched and has_internship_ctx:
+                    for pat in _EXPERIENCE_PROGRAM_FOLLOWUP_NAME_PATTERNS:
+                        m = pat.search(clause)
+                        if m:
+                            prog_name = _clean_phrase(m.group("name"), max_len=80)
+                            if len(prog_name) >= 2 and _is_valid_declarative_value(prog_name):
+                                prev_prog = active_exp.get("experience.internship.program")
+                                inherited_detail: Optional[str] = None
+                                if prev_prog is not None:
+                                    inherited_detail = prev_prog.detail or (
+                                        prev_prog.memory_value
+                                        if prev_prog.memory_value.strip().lower() != prog_name.lower()
+                                        else None
+                                    )
+                                _add(
+                                    MemoryCandidate(
+                                        category=MemoryCategory.EXPERIENCE.value,
+                                        memory_key="experience.internship.program",
+                                        memory_value=prog_name,
+                                        detail=inherited_detail,
+                                        confidence=0.90,
+                                        importance=0.85,
+                                        source_request_id=source_request_id,
+                                        extraction_method="rule_structured",
+                                        source_utterance=text,
+                                    ),
+                                    replace_if_richer=True,
+                                )
+                                break
+
+                for pat in _EXPERIENCE_ORG_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        org_name = _clean_phrase(m.group("name"), max_len=80)
+                        org_kind = _capitalize_first(_clean_phrase(m.group("kind"), max_len=40))
+                        if len(org_name) >= 2 and _is_valid_declarative_value(org_name):
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EXPERIENCE.value,
+                                    memory_key="experience.organization.program",
+                                    memory_value=org_name,
+                                    detail=org_kind,
+                                    confidence=0.86,
+                                    importance=0.78,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            break
+
+                role_extracted: Optional[str] = None
+                for pat in _EXPERIENCE_ROLE_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        role_raw = _clean_phrase(m.group("role"), max_len=90)
+                        if (
+                            len(role_raw) >= 3
+                            and _is_valid_declarative_value(role_raw)
+                            and _EXPERIENCE_ROLE_NOUN_RE.search(role_raw)
+                        ):
+                            role_extracted = _capitalize_first(role_raw)
+                            role_key = (
+                                "experience.internship.role"
+                                if has_internship_ctx
+                                else "experience.role"
+                            )
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EXPERIENCE.value,
+                                    memory_key=role_key,
+                                    memory_value=role_extracted,
+                                    confidence=0.90,
+                                    importance=0.82,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            break
+
+                resp_key = (
+                    "experience.internship.responsibilities"
+                    if has_internship_ctx
+                    else "experience.responsibilities"
+                )
+                comb_m = _EXPERIENCE_COMBINED_RESP_RE.search(clause)
+                if comb_m and (role_extracted is not None or has_internship_ctx):
+                    act_raw = _normalize_projek_spelling(_clean_phrase(comb_m.group("act"), max_len=160))
+                    if len(act_raw) >= 5 and _is_valid_declarative_value(act_raw):
+                        resp_val = _capitalize_first(act_raw)
+                        if role_extracted:
+                            asst_m = _EXPERIENCE_ASISTEN_VERB_RE.match(role_extracted)
+                            if asst_m:
+                                verb = asst_m.group("verb").strip().lower()
+                                target = asst_m.group("target").strip()
+                                act_lower = act_raw[0].lower() + act_raw[1:]
+                                resp_val = f"Membantu {target} {verb} dan {act_lower}"
+                        _add(
+                            MemoryCandidate(
+                                category=MemoryCategory.EXPERIENCE.value,
+                                memory_key=resp_key,
+                                memory_value=resp_val[:220],
+                                confidence=0.89,
+                                importance=0.82,
+                                source_request_id=source_request_id,
+                                extraction_method="rule_structured",
+                                source_utterance=text,
+                            )
+                        )
+                        clause_captured_exp_resp = True
+
+                if not clause_captured_exp_resp:
+                    for pat in _EXPERIENCE_EXPLICIT_RESP_PATTERNS:
+                        m = pat.search(clause)
+                        if m:
+                            act_raw = _normalize_projek_spelling(_clean_phrase(m.group("act"), max_len=160))
+                            if len(act_raw) >= 5 and _is_valid_declarative_value(act_raw):
+                                _add(
+                                    MemoryCandidate(
+                                        category=MemoryCategory.EXPERIENCE.value,
+                                        memory_key=resp_key,
+                                        memory_value=_capitalize_first(act_raw)[:220],
+                                        confidence=0.88,
+                                        importance=0.80,
+                                        source_request_id=source_request_id,
+                                        extraction_method="rule_structured",
+                                        source_utterance=text,
+                                    )
+                                )
+                                clause_captured_exp_resp = True
+                                break
+
+                if not clause_captured_exp_resp and has_internship_ctx:
+                    inc_m = _EXPERIENCE_INCREMENTAL_RESP_RE.search(clause)
+                    if inc_m:
+                        act_raw = _normalize_projek_spelling(_clean_phrase(inc_m.group("act"), max_len=160))
+                        if len(act_raw) >= 5 and _is_valid_declarative_value(act_raw):
+                            existing_resp = active_exp.get(resp_key)
+                            new_piece = _capitalize_first(act_raw)
+                            if existing_resp is not None and existing_resp.memory_value.strip():
+                                old_val = existing_resp.memory_value.strip()
+                                if act_raw.lower() in old_val.lower():
+                                    merged_resp = old_val
+                                else:
+                                    piece_lower = act_raw[0].lower() + act_raw[1:]
+                                    merged_resp = f"{old_val}; {piece_lower}"[:220]
+                            else:
+                                merged_resp = new_piece[:220]
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.EXPERIENCE.value,
+                                    memory_key=resp_key,
+                                    memory_value=merged_resp,
+                                    confidence=0.88,
+                                    importance=0.81,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            clause_captured_exp_resp = True
 
             # 4. Work
             for pat in _WORK_PATTERNS:
@@ -1101,25 +1670,26 @@ class MemoryExtractor:
                         )
                         break
 
-            # 5. Ongoing Projects
-            for pat in _PROJECT_PATTERNS:
-                m = pat.search(clause)
-                if m:
-                    proj = _clean_phrase(m.group(1), max_len=140)
-                    if len(proj) >= 4:
-                        _add(
-                            MemoryCandidate(
-                                category=MemoryCategory.PROJECT.value,
-                                memory_key=_slug_key("project", proj),
-                                memory_value=proj,
-                                confidence=0.86,
-                                importance=0.82,
-                                source_request_id=source_request_id,
-                                extraction_method="rule_structured",
-                                source_utterance=text,
+            # 5. Ongoing Projects (skip if this clause was already captured as internship responsibility)
+            if not clause_captured_exp_resp:
+                for pat in _PROJECT_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        proj = _clean_phrase(m.group(1), max_len=140)
+                        if len(proj) >= 4:
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.PROJECT.value,
+                                    memory_key=_slug_key("project", proj),
+                                    memory_value=proj,
+                                    confidence=0.86,
+                                    importance=0.82,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
                             )
-                        )
-                        break
+                            break
 
             # 6. Goals
             for pat in _GOAL_PATTERNS:
@@ -1199,8 +1769,9 @@ class MemoryExtractor:
 
         candidates += self._preference_candidates(text, source_request_id, now_dt, known_names)
 
-        # Optional local LLM-assisted structured extraction (same sequential model only)
-        if self._llm_extract_fn is not None and not candidates:
+        # Optional local LLM-assisted structured extraction (same sequential model only).
+        # Runs as an additive multi-fact complement rather than stopping if regex found 1 item.
+        if self._llm_extract_fn is not None:
             llm_cands = self._extract_via_optional_llm(
                 text, source_request_id=source_request_id, now_dt=now_dt
             )
@@ -1313,15 +1884,19 @@ class MemoryExtractor:
 
         results: list[MemoryCandidate] = []
         msg_lower = user_message.lower()
-        for item in entries[:4]:
+        for item in entries[:16]:
             if not isinstance(item, dict):
                 continue
             cat = str(item.get("category", "")).strip().lower()
-            key = str(item.get("memory_key", "")).strip().lower()
-            val = _clean_phrase(str(item.get("memory_value", "")), max_len=160)
+            key = str(item.get("memory_key") or item.get("key") or "").strip().lower()
+            val = _clean_phrase(
+                str(item.get("memory_value") or item.get("value") or ""), max_len=200
+            )
+            det_raw = item.get("detail")
+            detail = _clean_phrase(str(det_raw), max_len=160) if det_raw else None
             try:
-                conf = float(item.get("confidence", 0.0))
-                imp = float(item.get("importance", 0.5))
+                conf = float(item.get("confidence", 0.85))
+                imp = float(item.get("importance", 0.70))
             except (TypeError, ValueError):
                 continue
             if not val or not key:
@@ -1345,6 +1920,7 @@ class MemoryExtractor:
                     category=cat,
                     memory_key=key,
                     memory_value=val,
+                    detail=detail,
                     confidence=conf,
                     importance=imp,
                     source_request_id=source_request_id,
@@ -1364,6 +1940,7 @@ class MemoryExtractor:
         recent_user_messages: Sequence[str] = (),
         explicit_story_save: bool = False,
         write_meta: Optional[dict[str, Any]] = None,
+        structured_candidates_count: int = 0,
     ) -> tuple[int, int, int, int]:
         """Extract & persist M5.2/M5.3.2 people, episodes, threads, and explicit sensitive records.
 
@@ -1629,12 +2206,15 @@ class MemoryExtractor:
                         story_source_text = f"{story_source_text}. {meta_stripped}"
             meta["preceding_user_messages_recovered"] = recovered_count
             continuation_note = "Pengguna meminta menyimpan cerita ini untuk dilanjutkan pada sesi berikutnya."
-            # Also extract & link any people introduced in recovered prior story turns
+            # Also extract & link any people introduced or described in recovered prior story turns
             if story_source_text != text:
                 touched_people = self.people.learn(
-                    story_source_text, source_request_id=source_request_id, now_utc=now_utc
+                    story_source_text,
+                    recent_user_messages=recent_user_messages,
+                    source_request_id=source_request_id,
+                    now_utc=now_utc,
                 )
-                people_count += len(touched_people)
+                people_count += max(len(touched_people), len(self.people.last_written_ids))
                 if touched_people and not linked_people:
                     linked_people = list(touched_people)
                     linked_pids = [p.person_id for p in linked_people]
@@ -1710,8 +2290,15 @@ class MemoryExtractor:
                     detected_topic = matching_ongoing_episode.topic
 
         # High-priority fallback: NEVER silently drop an explicit user save request!
+        # However, if structured personal facts WERE extracted cleanly and the request
+        # contains no narrative story / continuation cues, avoid creating a redundant
+        # generic `personal_story` episode alongside the structured memories.
         if detected_topic is None and explicit_story_save:
-            detected_topic = "personal_story"
+            has_narrative_cue = bool(_EXPLICIT_NARRATIVE_STORY_CUE_RE.search(text))
+            if has_narrative_cue or (
+                structured_candidates_count == 0 and people_count == 0 and sensitive_count == 0
+            ):
+                detected_topic = "personal_story"
 
         if detected_topic is not None:
             intent_type = "explicit_story_save" if explicit_story_save else "automatic_extraction"
@@ -2159,7 +2746,77 @@ class MemoryExtractor:
                     explicit_save_reason=pre_violation[1],
                 )
 
-            # 4. Longitudinal M5.2/M5.3.2 Extraction (People, Episodes, Threads, Explicit Sensitive Address)
+            # 4. Structured multi-fact extraction (current turn + recovered prior turn on explicit save)
+            candidates: list[MemoryCandidate] = []
+            if self._manager.is_auto_memory_enabled() or explicit_story_save:
+                candidates = self.extract_candidates(
+                    user_message,
+                    source_request_id=source_request_id,
+                    now_utc=now_utc,
+                    recent_user_messages=recent_user_messages,
+                )
+                if explicit_story_save and recent_user_messages:
+                    prior_msgs = self._recover_prior_user_messages(
+                        user_message, recent_user_messages
+                    )
+                    if prior_msgs:
+                        seen_sigs = {(c.category, c.memory_key) for c in candidates}
+                        prior_context: list[str] = []
+                        for prev_msg in prior_msgs:
+                            prev_violation = self._policy.contains_sensitive_or_prohibited_content(
+                                prev_msg
+                            )
+                            if prev_violation is not None:
+                                prior_context.append(prev_msg)
+                                continue
+                            prev_cands = self.extract_candidates(
+                                prev_msg,
+                                source_request_id=source_request_id,
+                                now_utc=now_utc,
+                                recent_user_messages=prior_context,
+                            )
+                            for cand in prev_cands:
+                                sig = (cand.category, cand.memory_key)
+                                if sig not in seen_sigs:
+                                    seen_sigs.add(sig)
+                                    candidates.append(cand)
+                            prior_context.append(prev_msg)
+
+            # 5. Transactional Batch Persistence for all structured candidates
+            batch_res: Optional[MemoryBatchSaveResult] = None
+            saved: list[MemorySaveOutcome] = []
+            updated: list[MemorySaveOutcome] = []
+            failed_items: list[MemoryBatchItemResult] = []
+            verified_stored_items: list[MemoryBatchItemResult] = []
+            duplicates = 0
+            rejected_policy = 0
+            rejected_low_conf = 0
+            failed_count = 0
+
+            if candidates:
+                batch_res = self._manager.save_candidates_batch(candidates, now_utc=now_utc)
+                for item_res in batch_res.items:
+                    outcome = item_res.to_save_outcome()
+                    if item_res.action == "created":
+                        saved.append(outcome)
+                        verified_stored_items.append(item_res)
+                    elif item_res.action == "updated":
+                        updated.append(outcome)
+                        verified_stored_items.append(item_res)
+                    elif item_res.action == "duplicate":
+                        duplicates += 1
+                        verified_stored_items.append(item_res)
+                    elif item_res.action == "rejected_low_confidence":
+                        rejected_low_conf += 1
+                        failed_items.append(item_res)
+                    elif item_res.action == "rejected_policy":
+                        rejected_policy += 1
+                        failed_items.append(item_res)
+                    else:
+                        failed_count += 1
+                        failed_items.append(item_res)
+
+            # 6. Longitudinal M5.2/M5.3.2 Extraction (People, Episodes, Threads, Explicit Sensitive Address)
             people_saved, episodes_saved, threads_updated, sensitive_saved = (
                 self._extract_and_persist_longitudinal(
                     user_message=user_message,
@@ -2168,18 +2825,69 @@ class MemoryExtractor:
                     recent_user_messages=recent_user_messages,
                     explicit_story_save=explicit_story_save,
                     write_meta=write_meta,
+                    structured_candidates_count=len(candidates),
                 )
             )
 
-            candidates = (
-                self.extract_candidates(
-                    user_message,
-                    source_request_id=source_request_id,
-                    now_utc=now_utc,
+            # Record verifiable write-state event for structured batch saves on explicit save or failure
+            if batch_res is not None and (
+                (explicit_story_save and "write_event_id" not in write_meta)
+                or batch_res.total_failed_or_rejected > 0
+            ):
+                cats_written = sorted(
+                    {
+                        i.category
+                        for i in batch_res.items
+                        if i.action in ("created", "updated", "duplicate")
+                    }
                 )
-                if self._manager.is_auto_memory_enabled()
-                else []
-            )
+                cats_label = ", ".join(cats_written) if cats_written else "memory_batch"
+                if batch_res.status == "success":
+                    ev_state = "committed"
+                    ev_code = "batch_committed"
+                    ev_detail = (
+                        f"{batch_res.created_count} dibuat, {batch_res.updated_count} diperbarui ({cats_label})."
+                    )
+                elif batch_res.status == "duplicate_only":
+                    ev_state = "committed"
+                    ev_code = "verified_already_stored"
+                    ev_detail = (
+                        f"{batch_res.duplicate_count} fakta sudah terverifikasi tersimpan di SQLite ({cats_label})."
+                    )
+                elif batch_res.status == "partial_success":
+                    ev_state = "persistence_failed" if batch_res.failed_count > 0 else "policy_rejected"
+                    ev_code = "partial_success"
+                    ev_detail = (
+                        f"Penyimpanan parsial: {len(verified_stored_items)} tersimpan/terverifikasi, "
+                        f"{batch_res.total_failed_or_rejected} gagal/ditolak."
+                    )
+                else:
+                    ev_state = "persistence_failed" if batch_res.failed_count > 0 else "policy_rejected"
+                    ev_code = "batch_failed"
+                    ev_detail = (
+                        f"Gagal menyimpan {batch_res.total_failed_or_rejected} item memori."
+                    )
+                we_id = self._manager.record_write_event(
+                    state=ev_state,
+                    intent_type="explicit_memory_save" if explicit_story_save else "automatic_batch_save",
+                    target_type="memory_batch",
+                    source_request_id=source_request_id,
+                    topic=cats_label[:60],
+                    state_history=["received", "extracting", "policy_checked", "saving", ev_state],
+                    reason_code=ev_code,
+                    reason_detail=ev_detail,
+                )
+                if "write_event_id" not in write_meta:
+                    write_meta["write_event_id"] = we_id
+                if batch_res.total_failed_or_rejected > 0:
+                    write_meta["write_state"] = ev_state
+                    write_meta["explicit_save_committed"] = False
+                    write_meta["explicit_save_reason"] = ev_detail
+                elif "write_state" not in write_meta:
+                    write_meta["write_state"] = ev_state
+                    write_meta["explicit_save_committed"] = True
+                    write_meta["explicit_save_topic"] = cats_label[:60]
+                    write_meta["explicit_save_reason"] = ev_detail
 
             if not candidates and (people_saved + episodes_saved + threads_updated + sensitive_saved) == 0:
                 elapsed = (time.perf_counter() - start_ts) * 1000.0
@@ -2208,29 +2916,11 @@ class MemoryExtractor:
                     explicit_save_reason=write_meta.get("explicit_save_reason"),
                 )
 
-            saved: list[MemorySaveOutcome] = []
-            updated: list[MemorySaveOutcome] = []
-            duplicates = 0
-            rejected_policy = 0
-            rejected_low_conf = 0
             method_used = (
                 "explicit_user_save"
                 if explicit_story_save
                 else (candidates[0].extraction_method if candidates else "rule_longitudinal")
             )
-
-            for cand in candidates:
-                outcome = self._manager.save_candidate(cand, now_utc=now_utc)
-                if outcome.action == "created":
-                    saved.append(outcome)
-                elif outcome.action == "updated":
-                    updated.append(outcome)
-                elif outcome.action == "duplicate":
-                    duplicates += 1
-                elif outcome.action == "rejected_low_confidence":
-                    rejected_low_conf += 1
-                else:
-                    rejected_policy += 1
 
             total_found = len(candidates) + people_saved + episodes_saved + threads_updated + sensitive_saved
             elapsed = (time.perf_counter() - start_ts) * 1000.0
@@ -2245,7 +2935,17 @@ class MemoryExtractor:
                 rejected_policy_count=rejected_policy,
                 rejected_low_confidence_count=rejected_low_conf,
                 latency_ms=elapsed,
+                error_type="PartialBatchFailure" if failed_count > 0 else None,
             )
+
+            final_batch_status = batch_res.status if batch_res is not None else "empty"
+            if batch_res is not None and batch_res.total_failed_or_rejected > 0:
+                final_explicit_committed = False
+            elif batch_res is not None and batch_res.status in ("success", "duplicate_only"):
+                final_explicit_committed = True
+            else:
+                final_explicit_committed = bool(write_meta.get("explicit_save_committed", False))
+
             return ExtractionBatchResult(
                 source_request_id=source_request_id,
                 status="completed",
@@ -2254,6 +2954,7 @@ class MemoryExtractor:
                 duplicate_count=duplicates,
                 rejected_policy_count=rejected_policy,
                 rejected_low_confidence_count=rejected_low_conf,
+                failed_count=failed_count,
                 candidates_found=total_found,
                 latency_ms=round(elapsed, 2),
                 people_saved=people_saved,
@@ -2263,11 +2964,15 @@ class MemoryExtractor:
                 write_state=str(write_meta.get("write_state") or "committed"),
                 write_event_id=write_meta.get("write_event_id"),
                 explicit_save_requested=explicit_story_save,
-                explicit_save_committed=bool(write_meta.get("explicit_save_committed", False)),
+                explicit_save_committed=final_explicit_committed,
                 explicit_save_topic=write_meta.get("explicit_save_topic"),
                 explicit_save_episode_id=write_meta.get("explicit_save_episode_id"),
                 explicit_save_thread_id=write_meta.get("explicit_save_thread_id"),
                 explicit_save_reason=write_meta.get("explicit_save_reason"),
+                batch_status=final_batch_status,
+                batch_result=batch_res,
+                failed_items=tuple(failed_items),
+                verified_stored_items=tuple(verified_stored_items),
             )
         except Exception as exc:
             elapsed = (time.perf_counter() - start_ts) * 1000.0

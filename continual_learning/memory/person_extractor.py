@@ -409,10 +409,24 @@ class PersonExtractor:
                 return here[0]
             if here:
                 # "pacarku namanya Cinta, temanku namanya Budi, biasa dipanggil Bud"
+                # or "Budi kuliah di ITB, sedangkan Cici kuliah di UNNES, dia ambil prodi Kesehatan Masyarakat"
                 nearest = max(here, key=lambda m: m.last_before(statement.start))
                 between = text[nearest.last_before(statement.start) : statement.start]
                 follows = sentence.start <= statement.start < sentence.start + len(sentence.text)
-                return nearest if follows and nearest.introduction and len(between.split()) <= 3 else None
+                if follows and nearest.introduction and len(between.split()) <= 3:
+                    return nearest
+                if follows and isinstance(statement, FactStatement):
+                    # Resolve "dia" in a follow-up clause only when the immediately preceding
+                    # clause in the same sentence unambiguously belongs to a single person.
+                    before_stmt = text[sentence.start : statement.start].rstrip(" ,;:-")
+                    breaks = [m.end() for m in _CLAUSE_BREAK_RE.finditer(before_stmt)]
+                    prev_clause_start = sentence.start + (breaks[-1] if breaks else 0)
+                    in_prev_clause = [
+                        m for m in here if prev_clause_start <= m.last_before(statement.start)
+                    ]
+                    if len(in_prev_clause) == 1:
+                        return in_prev_clause[0]
+                return None
         return None
 
     @staticmethod

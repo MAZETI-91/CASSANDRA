@@ -1216,16 +1216,28 @@ class ChatPanel(QWidget):
         return self._memory_notice_text
 
     def show_memory_saved_notice(
-        self, saved_count: int, categories: tuple[str, ...] = ()
+        self,
+        saved_count: int,
+        categories: tuple[str, ...] = (),
+        *,
+        failed_count: int = 0,
     ) -> None:
-        """Display a discreet, non-intrusive notice when personal memory is saved."""
-        if saved_count <= 0:
+        """Display a discreet, honest notice when personal memory is saved or partially fails."""
+        if saved_count <= 0 and failed_count <= 0:
             self._memory_notice_text = ""
             self._memory_notice_label.setText("")
             self._memory_notice_frame.setVisible(False)
             return
-        cat_str = f" ({', '.join(categories[:2])})" if categories else ""
-        text = f"Memori pribadi lokal disimpan ({saved_count} item{cat_str})."
+        cat_str = f" ({', '.join(categories[:4])})" if categories else ""
+        if failed_count > 0 and saved_count > 0:
+            text = (
+                f"Penyimpanan memori parsial: {saved_count} item disimpan{cat_str}, "
+                f"{failed_count} item gagal/ditolak."
+            )
+        elif failed_count > 0:
+            text = f"Penyimpanan memori belum berhasil ({failed_count} item gagal/ditolak)."
+        else:
+            text = f"Memori pribadi lokal disimpan ({saved_count} item{cat_str})."
         self._memory_notice_text = text
         self._memory_notice_label.setText(text)
         self._memory_notice_frame.setVisible(True)

@@ -202,6 +202,7 @@ _CATEGORY_DISPLAY: dict[str, str] = {
     "all": "Semua Kategori",
     MemoryCategory.PROFILE.value: "Profil",
     MemoryCategory.EDUCATION.value: "Pendidikan",
+    MemoryCategory.EXPERIENCE.value: "Pengalaman",
     MemoryCategory.WORK.value: "Pekerjaan",
     MemoryCategory.PROJECT.value: "Proyek",
     MemoryCategory.GOAL.value: "Target / Tujuan",
@@ -283,6 +284,11 @@ class MemoryEditDialog(QDialog):
         self._value_edit.setMaxLength(240)
         form.addRow("Isi Memori:", self._value_edit)
 
+        self._detail_edit = QLineEdit(item.detail or "", self)
+        self._detail_edit.setMaxLength(240)
+        self._detail_edit.setPlaceholderText("Detail tambahan (opsional, misal: Magang internal kampus)")
+        form.addRow("Detail:", self._detail_edit)
+
         self._importance_spin = QDoubleSpinBox(self)
         self._importance_spin.setRange(0.1, 1.0)
         self._importance_spin.setSingleStep(0.05)
@@ -310,6 +316,10 @@ class MemoryEditDialog(QDialog):
     @property
     def edited_value(self) -> str:
         return self._value_edit.text().strip()
+
+    @property
+    def edited_detail(self) -> str:
+        return self._detail_edit.text().strip()
 
     @property
     def edited_importance(self) -> float:
@@ -614,7 +624,7 @@ class MemoryManagementDialog(QDialog):
 
         self._inspector_text = QPlainTextEdit(inspector_card)
         self._inspector_text.setReadOnly(True)
-        self._inspector_text.setMaximumHeight(84)
+        self._inspector_text.setMaximumHeight(124)
         self._inspector_text.setPlaceholderText(
             "Pilih salah satu memori di tabel untuk melihat sumber request, "
             "waktu pembaruan terakhir, masa berlaku, dan riwayat perubahannya."
@@ -1313,15 +1323,25 @@ class MemoryManagementDialog(QDialog):
             return
 
         history = self._manager.get_memory_history(item.memory_id, limit=5)
+        cat_lbl = _CATEGORY_DISPLAY.get(item.category, item.category)
+        val_line = f"Nilai: {item.memory_value}"
+        if item.detail:
+            val_line += f" | Detail: {item.detail}"
         lines = [
+            f"Kategori: {cat_lbl} ({item.category}) | Kunci: {item.memory_key}",
+            val_line,
             f"ID: {item.memory_id} | Metode: {item.extraction_method} | Privasi: {item.privacy_class}",
             f"Sumber Request: {item.source_request_id or '-'} | Kepentingan: {item.importance:.2f} | Keyakinan: {item.confidence:.2f}",
             f"Dibuat: {item.created_at[:19]} | Diperbarui: {item.updated_at[:19]} | Diakses: {(item.last_accessed_at or '-')[:19]} | Kedaluwarsa: {(item.expires_at or 'Tidak ada')[:19]}",
         ]
         if history:
             lines.append("Riwayat terbaru:")
-            for h in history[:3]:
-                lines.append(f"  - [{h.timestamp[:19]}] {h.action}: {h.reason}")
+            for h in history[:4]:
+                if h.old_value is not None and h.new_value is not None and h.old_value != h.new_value:
+                    change_part = f" ({h.old_value} -> {h.new_value})"
+                else:
+                    change_part = ""
+                lines.append(f"  - [{h.timestamp[:19]}] {h.action}{change_part}: {h.reason}")
         self._inspector_text.setPlainText("\n".join(lines))
 
     def _edit_selected(self) -> None:
@@ -1337,6 +1357,7 @@ class MemoryManagementDialog(QDialog):
                 memory_value=dlg.edited_value,
                 category=dlg.edited_category,
                 importance=dlg.edited_importance,
+                detail=dlg.edited_detail,
             )
             self.refresh_memories()
             self._set_feedback("Memori berhasil diperbarui.")
@@ -1449,12 +1470,29 @@ class MemoryManagementDialog(QDialog):
         return [*lines, line]
 
     def _describe_facts(self, person: PersonRecord) -> list[str]:
+        from core.person_facts import PERSON_FACT_LABELS_ID
+
         if not person.facts:
-            return ["FAKTA (0)", f'Belum ada. Yang dicatat di sini misalnya "{person.effective_reference} suka kopi".']
-        return [
-            f"FAKTA ({len(person.facts)})",
-            *(f"- {fact.text} {self._source_note(fact.source, fact.told_at)}" for fact in person.facts),
-        ]
+            return [
+                "DETAIL FAKTA (0)",
+                f'Belum ada. Yang dicatat di sini misalnya "{person.effective_reference} suka kopi" atau info kuliah/prodi.',
+            ]
+        lines = [f"DETAIL FAKTA ({len(person.facts)})"]
+        for fact in person.facts:
+            label = PERSON_FACT_LABELS_ID.get(fact.fact_key)
+            if label and fact.fact_value:
+                lines.append(
+                    f"- {label}: {fact.fact_value} [{fact.fact_key}] {self._source_note(fact.source, fact.told_at)}"
+                )
+            else:
+                lines.append(f"- {fact.text} {self._source_note(fact.source, fact.told_at)}")
+            if fact.history:
+                prev_parts = [
+                    f"{h.get('fact_value') or h.get('text')} ({_local_time(h.get('told_at'))})"
+                    for h in fact.history[-3:]
+                ]
+                lines.append(f"  Riwayat sebelumnya: {', '.join(prev_parts)}")
+        return lines
 
     def _describe_stories(self, person: PersonRecord) -> list[str]:
         stories = self._manager.longitudinal.list_episodes(

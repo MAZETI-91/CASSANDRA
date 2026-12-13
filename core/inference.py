@@ -158,6 +158,192 @@ class InferenceResult:
     interaction_style: Optional[str] = None
     question_strategy: Optional[str] = None
     people_learned: int = 0  # only for replies without the model; the others are extracted later
+    precommitted_memory_batch: Optional[Any] = None
+
+
+_FALSE_FULL_SAVE_CLAIM_RE = re.compile(
+    r"\b(?:semua(?:nya)?\s+(?:info(?:rmasi)?|fakta|data|cerita)?\s*(?:sudah|udah|telah)\s+"
+    r"(?:ku|aku\s+)?(?:simpan|tersimpan|disimpan|catat|aman)"
+    r"|(?:sudah|udah)\s+(?:ku|aku\s+)?simpan\s+semua(?:nya)?)\b",
+    re.IGNORECASE,
+)
+_HONEST_PARTIAL_OR_FAIL_CUE_RE = re.compile(
+    r"\b(?:belum\s+lengkap|sebagian|parsial|gagal|belum\s+berhasil|tidak\s+(?:berhasil|bisa)\s+disimpan|ditolak)\b",
+    re.IGNORECASE,
+)
+_FALSE_SUCCESS_WHEN_FAILED_RE = re.compile(
+    r"(?<!belum\s)(?<!tidak\s)(?<!nggak\s)(?<!gak\s)(?<!gagal\s)"
+    r"\b(?:sudah|udah|telah)\s+(?:ku|aku\s+)?(?:simpan|tersimpan|disimpan|catat)\b",
+    re.IGNORECASE,
+)
+
+
+def _format_batch_item_for_prompt(item: Any) -> str:
+    detail = getattr(item, "detail", None)
+    val = str(getattr(item, "memory_value", "")).strip()
+    key = str(getattr(item, "memory_key", "")).strip()
+    det_suffix = f" ({detail})" if detail and detail.lower() not in val.lower() else ""
+    return f"{key} = {val}{det_suffix}"
+
+
+def _format_batch_item_human(item: Any) -> str:
+    detail = getattr(item, "detail", None)
+    val = str(getattr(item, "memory_value", "")).strip()
+    det_suffix = f" ({detail})" if detail and detail.lower() not in val.lower() else ""
+    return f"{val}{det_suffix}"
+
+
+def build_verified_save_guidance(
+    sync_batch: Any,
+    *,
+    is_explicit_save: bool,
+    forget_target: Optional[str],
+) -> str:
+    """Build strict LLM confirmation guidance grounded in actual SQLite persistence results."""
+    if is_explicit_save:
+        batch_res = getattr(sync_batch, "batch_result", None)
+        if batch_res is not None and getattr(batch_res, "items", ()):
+            status = batch_res.status
+            stored = batch_res.verified_stored_items
+            failed = batch_res.failed_or_rejected_items
+
+            if status == "success":
+                stored_lines = "\n".join(f"  * {_format_batch_item_for_prompt(it)}" for it in stored)
+                return (
+                    "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (BATCH COMMITTED):\n"
+                    f"  Hasil aktual SQLite: status=success, created_count={batch_res.created_count}, "
+                    f"updated_count={batch_res.updated_count}, failed_count=0.\n"
+                    f"  Fakta yang BENAR-BENAR tersimpan di database:\n{stored_lines}\n"
+                    "  ATURAN KONFIRMASI JUJUR: Konfirmasi dengan hangat dan ringkas HANYA fakta yang "
+                    "tercantum di daftar di atas. Jangan mengklaim fakta lain di luar daftar tersebut."
+                )
+
+            if status == "duplicate_only":
+                stored_lines = "\n".join(f"  * {_format_batch_item_for_prompt(it)}" for it in stored)
+                return (
+                    "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (SUDAH TERSIMPAN):\n"
+                    f"  Hasil aktual SQLite: status=duplicate_only, verified_count={len(stored)}, failed_count=0 (tanpa duplikasi).\n"
+                    f"  Fakta yang terkonfirmasi sudah aman tersimpan di database:\n{stored_lines}\n"
+                    "  ATURAN KONFIRMASI JUJUR: Konfirmasi dengan hangat dan ringkas bahwa fakta-fakta "
+                    "persis di daftar di atas sudah tersimpan aman di memori lokalmu."
+                )
+
+            if status == "partial_success":
+                stored_lines = "\n".join(f"  * {_format_batch_item_for_prompt(it)}" for it in stored)
+                failed_lines = "\n".join(
+                    f"  * {_format_batch_item_for_prompt(it)} — alasan: {it.reason_detail or it.reason_code}"
+                    for it in failed
+                )
+                return (
+                    "\n- STATUS PENYIMPANAN MEMORI PARSIAL (BELUM LENGKAP — WAJIB JUJUR):\n"
+                    f"  Hasil aktual SQLite: status=partial_success, created_count={batch_res.created_count}, "
+                    f"updated_count={batch_res.updated_count}, duplicate_count={batch_res.duplicate_count}, "
+                    f"failed_count={batch_res.failed_count}, rejected_count={batch_res.rejected_count}.\n"
+                    f"  BERHASIL DISIMPAN:\n{stored_lines}\n"
+                    f"  BELUM BERHASIL / GAGAL DISIMPAN:\n{failed_lines}\n"
+                    "  ATURAN WAJIB: DILARANG KERAS mengklaim semua informasi sudah tersimpan! "
+                    "Sampaikan secara jujur bahwa penyimpanan belum lengkap, sebutkan fakta yang berhasil "
+                    "disimpan DAN fakta yang belum berhasil disimpan beserta alasannya."
+                )
+
+            failed_lines = "\n".join(
+                f"  * {_format_batch_item_for_prompt(it)} — alasan: {it.reason_detail or it.reason_code}"
+                for it in failed
+            )
+            return (
+                "\n- STATUS PENYIMPANAN MEMORI GAGAL / DITOLAK:\n"
+                f"  Hasil aktual SQLite: status={status}, created_count=0, updated_count=0, "
+                f"failed_count={batch_res.failed_count}, rejected_count={batch_res.rejected_count}.\n"
+                f"  Item yang gagal/ditolak:\n{failed_lines}\n"
+                "  ATURAN WAJIB: DILARANG mengklaim informasi sudah disimpan. Sampaikan dengan jujur "
+                "bahwa penyimpanan belum berhasil dan sebutkan alasannya."
+            )
+
+        # Fallback: episodic story save status (M5.3.2)
+        if getattr(sync_batch, "explicit_save_committed", False):
+            return (
+                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (COMMITTED): "
+                f"Cerita pengguna SUDAH benar-benar tersimpan ke SQLite lokal "
+                f"(topik: {sync_batch.explicit_save_topic or 'personal_story'}). "
+                "Kamu boleh mengonfirmasi dengan hangat dan jujur bahwa cerita ini sudah tersimpan "
+                "dan siap dilanjutkan di sesi berikutnya."
+            )
+        if getattr(sync_batch, "write_state", "") == "policy_rejected":
+            return (
+                "\n- STATUS PENYIMPANAN MEMORI DITOLAK KEBIJAKAN PRIVASI (POLICY_REJECTED): "
+                f"Alasan: {sync_batch.explicit_save_reason or 'mengandung data terlarang'}. "
+                "JANGAN mengklaim cerita sudah disimpan. Jelaskan alasannya dengan sopan dan "
+                "tawarkan alternatif aman (misalnya menyimpan inti cerita tanpa data sensitif/kredensial)."
+            )
+        return (
+            "\n- STATUS PENYIMPANAN MEMORI BELUM BERHASIL: "
+            f"Status: {sync_batch.write_state} ({sync_batch.explicit_save_reason or 'konteks belum cukup'}). "
+            "JANGAN mengklaim cerita sudah tersimpan. Sampaikan dengan jujur dan minta pengguna "
+            "menuliskan inti cerita yang ingin disimpan."
+        )
+
+    if forget_target is not None:
+        if getattr(sync_batch, "write_state", "") == "committed":
+            return (
+                "\n- STATUS PENGHAPUSAN MEMORI TERVERIFIKASI: Cerita terkait sudah dihapus dari "
+                "memori lokal SQLite sesuai permintaan pengguna. Konfirmasi dengan singkat dan sopan."
+            )
+        return (
+            "\n- STATUS PENGHAPUSAN MEMORI: Tidak ditemukan cerita tersimpan yang cocok untuk "
+            "dihapus. Sampaikan dengan jujur."
+        )
+    return ""
+
+
+def enforce_honest_save_confirmation(
+    reply_text: str,
+    sync_batch: Optional[Any],
+    *,
+    is_explicit_save: bool,
+) -> str:
+    """Guarantee assistant never claims complete persistence on partial/failed SQLite commits."""
+    if not is_explicit_save or sync_batch is None:
+        return reply_text
+
+    batch_res = getattr(sync_batch, "batch_result", None)
+    if batch_res is not None and getattr(batch_res, "items", ()):
+        if batch_res.status == "partial_success":
+            stored_desc = ", ".join(_format_batch_item_human(it) for it in batch_res.verified_stored_items)
+            failed_desc = "; ".join(
+                f"{_format_batch_item_human(it)} ({it.reason_detail or it.reason_code})"
+                for it in batch_res.failed_or_rejected_items
+            )
+            claimed_all = bool(_FALSE_FULL_SAVE_CLAIM_RE.search(reply_text or ""))
+            mentions_incomplete = bool(_HONEST_PARTIAL_OR_FAIL_CUE_RE.search(reply_text or ""))
+            if claimed_all or not mentions_incomplete:
+                return (
+                    f"Penyimpanan memori belum lengkap ({len(batch_res.verified_stored_items)} dari "
+                    f"{len(batch_res.items)} fakta tersimpan). "
+                    f"Yang berhasil disimpan: {stored_desc}. "
+                    f"Yang belum berhasil disimpan: {failed_desc}."
+                )
+            return reply_text
+
+        if batch_res.status == "failed":
+            failed_desc = "; ".join(
+                f"{_format_batch_item_human(it)} ({it.reason_detail or it.reason_code})"
+                for it in batch_res.failed_or_rejected_items
+            )
+            if _FALSE_SUCCESS_WHEN_FAILED_RE.search(reply_text or "") or not _HONEST_PARTIAL_OR_FAIL_CUE_RE.search(reply_text or ""):
+                return (
+                    f"Maaf, informasi tersebut belum berhasil kusimpan ke memori lokal. "
+                    f"Rincian kendala: {failed_desc or 'penyimpanan gagal'}."
+                )
+            return reply_text
+
+    # Non-batch explicit save failure / policy rejection guard
+    if not getattr(sync_batch, "explicit_save_committed", False) and getattr(sync_batch, "total_persisted", 0) == 0:
+        if _FALSE_SUCCESS_WHEN_FAILED_RE.search(reply_text or ""):
+            reason = getattr(sync_batch, "explicit_save_reason", None) or "penyimpanan belum terkonfirmasi di database"
+            return (
+                f"Maaf, informasi tersebut belum berhasil kusimpan ke memori lokal ({reason})."
+            )
+    return reply_text
 
 
 class InferenceEngine:
@@ -1359,6 +1545,7 @@ class InferenceEngine:
                     may_ask=may_ask,
                     told=told,
                     talked_before=talked_before,
+                    keep_message=keep_message,
                 )
                 if llama_result is not None:
                     return llama_result
@@ -1436,6 +1623,17 @@ class InferenceEngine:
                     )
 
             # 4. Build bounded Qwen3.5 non-thinking Indonesian prompt with ACI strategy & working state card
+            tx_sync_batch: Optional[Any] = None
+            tx_is_explicit_save = False
+            tx_save_guidance = ""
+            if keep_message and self._memory_retriever is not None:
+                tx_sync_batch, tx_is_explicit_save, tx_save_guidance = (
+                    self._run_sync_explicit_memory_commit(
+                        cleaned_message=cleaned_message,
+                        history=history,
+                        request_id=request_id,
+                    )
+                )
             allow_state_card = bool(
                 strategy.memory_relevance_allowed
                 or strategy.user_need.value == "correct_assistant"
@@ -1461,7 +1659,7 @@ class InferenceEngine:
                 memory_context=memory_context_block,
                 max_memory_tokens=effective_mem_tokens,
                 conversation_guidance="\n".join(
-                    filter(None, (strategy.instruction_block, people_guidance(told)))
+                    filter(None, (strategy.instruction_block, people_guidance(told), tx_save_guidance))
                 ),
                 conversation_context=conv_context_card or None,
                 identity_block=identity.prompt_block if identity else None,
@@ -1667,7 +1865,10 @@ class InferenceEngine:
                         torch_module.cuda.max_memory_allocated() / (1024**2), 2
                     )
 
-                # 4. Post-generation safety verification
+                # 4. Post-generation safety verification & honest save-confirmation guard
+                cleaned_reply = enforce_honest_save_confirmation(
+                    cleaned_reply, tx_sync_batch, is_explicit_save=tx_is_explicit_save
+                )
                 if identity is not None:
                     cleaned_reply = identity.clean_reply(
                         cleaned_reply, user_message=cleaned_message, history=history
@@ -1724,6 +1925,7 @@ class InferenceEngine:
                     response_length_mode=strategy.response_length.value,
                     interaction_style=strategy.interaction_style.value,
                     question_strategy=strategy.question_strategy.value,
+                    precommitted_memory_batch=tx_sync_batch,
                 )
 
             except Exception as exc:
@@ -1771,6 +1973,74 @@ class InferenceEngine:
                 del input_ids
                 del encoded
 
+    def _run_sync_explicit_memory_commit(
+        self,
+        *,
+        cleaned_message: str,
+        history: Optional[Sequence[dict[str, str]]],
+        request_id: str,
+    ) -> tuple[Optional[Any], bool, str]:
+        """Synchronously commit explicit save/forget requests BEFORE generating the reply.
+
+        Returns ``(sync_batch, is_explicit_save, guidance_block)`` so the LLM reply
+        is strictly synchronized with actual SQLite batch persistence outcomes.
+        """
+        if self._memory_retriever is None:
+            return None, False, ""
+        try:
+            from continual_learning.memory.memory_extractor import (
+                MemoryExtractor,
+                detect_explicit_story_forget_intent,
+                detect_explicit_story_save_intent,
+                detect_story_development_intent,
+            )
+
+            is_explicit_save = detect_explicit_story_save_intent(cleaned_message)
+            is_story_dev = detect_story_development_intent(cleaned_message)
+            forget_target = detect_explicit_story_forget_intent(cleaned_message)
+            if not (is_explicit_save or is_story_dev or forget_target is not None):
+                return None, False, ""
+
+            recent_user_msgs = _recent_user_messages(history)
+            sync_extractor = MemoryExtractor(self._memory_retriever.manager)
+            sync_batch = sync_extractor.process_turn(
+                user_message=cleaned_message,
+                source_request_id=request_id,
+                recent_user_messages=recent_user_msgs,
+            )
+            try:
+                from core.memory_diagnostics import emit_memory_trace_event
+
+                emit_memory_trace_event(
+                    stage="save",
+                    request_id=request_id,
+                    db_path=self._memory_retriever.manager.db_path,
+                    extraction_trigger="sync_explicit_precommit",
+                    explicit_save_detected=is_explicit_save,
+                    preceding_user_messages_recovered=len(recent_user_msgs),
+                    episodic_candidates_created=sync_batch.episodes_saved,
+                    policy_result=(
+                        f"rejected:{sync_batch.explicit_save_reason or 'policy'}"
+                        if sync_batch.write_state == "policy_rejected"
+                        else "allowed"
+                    ),
+                    write_state=sync_batch.write_state,
+                    transaction_committed=sync_batch.explicit_save_committed,
+                    created_episode_id=sync_batch.explicit_save_episode_id,
+                    linked_thread_id=sync_batch.explicit_save_thread_id,
+                )
+            except Exception:
+                pass
+            guidance = build_verified_save_guidance(
+                sync_batch,
+                is_explicit_save=is_explicit_save,
+                forget_target=forget_target,
+            )
+            return sync_batch, is_explicit_save, guidance
+        except Exception as exc:
+            logger.warning("Explicit memory persistence pre-commit failed safely: %s", exc)
+            return None, False, ""
+
     def _run_llama_cpp_locked(
         self,
         *,
@@ -1788,6 +2058,7 @@ class InferenceEngine:
         may_ask: bool = True,
         told: PeopleTold = PeopleTold(),
         talked_before: Optional[bool] = None,
+        keep_message: bool = True,
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
@@ -2041,87 +2312,20 @@ class InferenceEngine:
         except Exception:
             pass
 
-        # M5.3.2: Synchronous verifiable commit for explicit story save / forget requests
-        # so CASSANDRA ONLY confirms persistence AFTER the SQLite transaction commits.
-        if self._memory_retriever is not None:
-            try:
-                from continual_learning.memory.memory_extractor import (
-                    MemoryExtractor,
-                    detect_explicit_story_forget_intent,
-                    detect_explicit_story_save_intent,
-                    detect_story_development_intent,
+        # Synchronous verifiable commit for explicit save / forget requests
+        # so CASSANDRA ONLY confirms persistence AFTER actual SQLite batch commit.
+        llama_sync_batch: Optional[Any] = None
+        llama_is_explicit_save = False
+        if keep_message and self._memory_retriever is not None:
+            llama_sync_batch, llama_is_explicit_save, save_guidance = (
+                self._run_sync_explicit_memory_commit(
+                    cleaned_message=cleaned_message,
+                    history=history,
+                    request_id=request_id,
                 )
-
-                is_explicit_save = detect_explicit_story_save_intent(cleaned_message)
-                is_story_dev = detect_story_development_intent(cleaned_message)
-                forget_target = detect_explicit_story_forget_intent(cleaned_message)
-                if is_explicit_save or is_story_dev or forget_target is not None:
-                    recent_user_msgs = _recent_user_messages(history)
-                    sync_extractor = MemoryExtractor(self._memory_retriever.manager)
-                    sync_batch = sync_extractor.process_turn(
-                        user_message=cleaned_message,
-                        source_request_id=request_id,
-                        recent_user_messages=recent_user_msgs,
-                    )
-                    try:
-                        from core.memory_diagnostics import emit_memory_trace_event
-
-                        emit_memory_trace_event(
-                            stage="save",
-                            request_id=request_id,
-                            db_path=self._memory_retriever.manager.db_path,
-                            extraction_trigger="sync_explicit_precommit",
-                            explicit_save_detected=is_explicit_save,
-                            preceding_user_messages_recovered=len(recent_user_msgs),
-                            episodic_candidates_created=sync_batch.episodes_saved,
-                            policy_result=(
-                                f"rejected:{sync_batch.explicit_save_reason or 'policy'}"
-                                if sync_batch.write_state == "policy_rejected"
-                                else "allowed"
-                            ),
-                            write_state=sync_batch.write_state,
-                            transaction_committed=sync_batch.explicit_save_committed,
-                            created_episode_id=sync_batch.explicit_save_episode_id,
-                            linked_thread_id=sync_batch.explicit_save_thread_id,
-                        )
-                    except Exception:
-                        pass
-                    if is_explicit_save:
-                        if sync_batch.explicit_save_committed:
-                            turn_guidance += (
-                                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (COMMITTED): "
-                                f"Cerita pengguna SUDAH benar-benar tersimpan ke SQLite lokal "
-                                f"(topik: {sync_batch.explicit_save_topic or 'personal_story'}). "
-                                "Kamu boleh mengonfirmasi dengan hangat dan jujur bahwa cerita ini sudah tersimpan "
-                                "dan siap dilanjutkan di sesi berikutnya."
-                            )
-                        elif sync_batch.write_state == "policy_rejected":
-                            turn_guidance += (
-                                "\n- STATUS PENYIMPANAN MEMORI DITOLAK KEBIJAKAN PRIVASI (POLICY_REJECTED): "
-                                f"Alasan: {sync_batch.explicit_save_reason or 'mengandung data terlarang'}. "
-                                "JANGAN mengklaim cerita sudah disimpan. Jelaskan alasannya dengan sopan dan "
-                                "tawarkan alternatif aman (misalnya menyimpan inti cerita tanpa data sensitif/kredensial)."
-                            )
-                        else:
-                            turn_guidance += (
-                                "\n- STATUS PENYIMPANAN MEMORI BELUM BERHASIL: "
-                                f"Status: {sync_batch.write_state} ({sync_batch.explicit_save_reason or 'konteks belum cukup'}). "
-                                "JANGAN mengklaim cerita sudah tersimpan. Sampaikan dengan jujur dan minta pengguna "
-                                "menuliskan inti cerita yang ingin disimpan."
-                            )
-                    elif forget_target is not None:
-                        if sync_batch.write_state == "committed":
-                            turn_guidance += (
-                                "\n- STATUS PENGHAPUSAN MEMORI TERVERIFIKASI: Cerita terkait sudah dihapus dari "
-                                "memori lokal SQLite sesuai permintaan pengguna. Konfirmasi dengan singkat dan sopan."
-                            )
-                        else:
-                            turn_guidance += (
-                                "\n- STATUS PENGHAPUSAN MEMORI: Tidak ditemukan cerita tersimpan yang cocok untuk "
-                                "dihapus. Sampaikan dengan jujur."
-                            )
-            except Exception as exc:
-                logger.warning("Explicit memory persistence pre-commit failed safely: %s", exc)
+            )
+            if save_guidance:
+                turn_guidance += save_guidance
 
         # Build bounded OpenAI-style messages reusing PromptManager, ACI strategy & fixed safety
         tools_active = bool(
@@ -2320,6 +2524,9 @@ class InferenceEngine:
                 elif only_asked_again:
                     cleaned_reply = acknowledge(people_in_talk[0])
 
+            cleaned_reply = enforce_honest_save_confirmation(
+                cleaned_reply, llama_sync_batch, is_explicit_save=llama_is_explicit_save
+            )
             if identity is not None:
                 cleaned_reply = identity.clean_reply(
                     cleaned_reply, user_message=cleaned_message, history=history
@@ -2385,6 +2592,7 @@ class InferenceEngine:
                 response_length_mode=strategy.response_length.value,
                 interaction_style=strategy.interaction_style.value,
                 question_strategy=strategy.question_strategy.value,
+                precommitted_memory_batch=llama_sync_batch,
             )
         except BackendCancelledError as exc:
             err_elapsed = (time.perf_counter() - start_ts) * 1000.0

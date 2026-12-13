@@ -105,7 +105,7 @@ _TIME = (
     r"\w+\s+hari\s+(?:lalu|yang\s+lalu))"
 )
 _LEAD_IN = (
-    r"(?:(?:eh|oh|ya|iya|jadi|terus|trus|nah|btw|dan|tapi|soalnya|karena|kalau|waktu|pas|si|"
+    r"(?:(?:eh|oh|ya|iya|jadi|terus|trus|nah|btw|dan|tapi|tetapi|namun|sedangkan|sementara|soalnya|karena|kalau|kalo|waktu|pas|si|"
     r"bukan|ternyata|sebenarnya|sekarang|katanya|kata\s+\w+|dengar-dengar|denger-denger|"
     r"menurutku|menurut\s+\w+|kayaknya|sepertinya|mungkin|kurasa|"
     r"aku\s+(?:rasa|kira|pikir|dengar|denger|cerita)(?:\s+(?:ya|kalau|kalo|bahwa))*|"
@@ -122,10 +122,10 @@ _PERSON_PREDICATE = (
     r"(?:sakit|demam|flu|dirawat|capek|cape|lelah|stres|stress|sedih|senang|marah|kesal|kesel|"
     r"ngambek|kecewa|cemas|takut|bingung|bahagia|nangis|menangis|kangen|suka|benci|bilang|"
     r"cerita|curhat|ngomong|tanya|nanya|ngajak|mengajak|minta|janji|nelpon|telepon|chat|"
-    r"datang|dateng|pulang|pergi|berangkat|pindah|tinggal|lahir|meninggal|menikah|nikah|putus|"
-    r"lulus|kuliah|kerja|bekerja|magang|sekolah|mengambil|ambil|belajar|sibuk|punya|beli|"
+    r"datang|dateng|pulang|pergi|berangkat|pindah|ganti|tinggal|lahir|meninggal|menikah|nikah|putus|"
+    r"lulus|kuliah|kerja|bekerja|magang|sekolah|mengambil|ngambil|ambil|belajar|sibuk|punya|beli|"
     r"ulang\s+tahun|anak|mahasiswa|mahasiswi|dokter|guru|orangnya|namanya|merasa|ngerasa|pengen|"
-    rf"ingin|bantu|bantuin|main|tidur|makan|umurnya|jurusan|jadi|{_RELATION})"
+    rf"ingin|bantu|bantuin|main|tidur|makan|umurnya|jurusan|jurusannya|prodi|prodinya|program\s+studi|semester|kampusnya|jadi|{_RELATION})"
 )
 _NOT_A_PERSON = frozenset(
     """aku akunya saya gue gua gw dia dianya ia beliau doi skripsi tugas kuliah kerja kerjaan magang kantor kampus sekolah hari badan kepala perut
@@ -158,7 +158,7 @@ _PLAIN_SUBJECT_RE = re.compile(
 _HAS_FIRST_PERSON_RE = re.compile(rf"\b(?:{_FIRST_PERSON}|my)\b", re.IGNORECASE)
 _ELLIPSIS_RE = re.compile(
     rf"^(?:dan\s+|terus\s+|lalu\s+)?{_ADVERB}"
-    r"(?:mengambil|ambil|kuliah|kerja|bekerja|magang|tinggal|punya|suka|lahir|umurnya|jurusan)\b",
+    r"(?:mengambil|ngambil|ambil|pindah|ganti|kuliah|kerja|bekerja|magang|tinggal|punya|suka|lahir|umurnya|jurusan|prodi|program\s+studi|semester)\b",
     re.IGNORECASE,
 )
 _NEW_SUBJECT_RE = re.compile(

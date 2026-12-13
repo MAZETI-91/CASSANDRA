@@ -420,7 +420,11 @@ class SpeakerSessionManager(QObject):
 
     def _ask_about_disputed_turn(self, decision: SpeakerDecision) -> Optional[str]:
         disputed, self._disputed = self._disputed, None
-        if disputed is None or disputed.session.profile_id == self.speaker.profile_id:
+        if (
+            disputed is None
+            or self.speaker.is_unknown
+            or disputed.session.profile_id == self.speaker.profile_id
+        ):
             return None
         self._asked_about = disputed
         is_bare = (

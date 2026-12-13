@@ -73,7 +73,11 @@ INTENT_TO_MEMORY_KEYS: dict[PersonalFactIntent, tuple[str, ...]] = {
         "profile.location",
         "education.major",
         "education.institution",
+        "education.current_semester",
         "education.current",
+        "experience.internship.program",
+        "experience.internship.role",
+        "experience.internship.responsibilities",
         "work.role",
     ),
     PersonalFactIntent.EDUCATION_INSTITUTION_LOOKUP: (
@@ -1043,6 +1047,36 @@ class PersonalFactResolver:
                 parts.append(f"program studi {major_val}")
             elif inst_val:
                 parts.append(f"kuliah di {inst_val}")
+
+            if "education.current_semester" in by_key:
+                item = by_key["education.current_semester"][0]
+                parts.append(f"saat ini di {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
+
+            if "experience.internship.program" in by_key:
+                item = by_key["experience.internship.program"][0]
+                prog_val = item.memory_value.strip()
+                prog_desc = (
+                    f"{prog_val} ({item.detail})"
+                    if item.detail and item.detail.lower() not in prog_val.lower()
+                    else prog_val
+                )
+                parts.append(f"mengikuti program magang {prog_desc}")
+                used_ids.append(item.memory_id)
+                used_vals.append(prog_val)
+
+            if "experience.internship.role" in by_key:
+                item = by_key["experience.internship.role"][0]
+                parts.append(f"berperan sebagai {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
+
+            if "experience.internship.responsibilities" in by_key:
+                item = by_key["experience.internship.responsibilities"][0]
+                parts.append(f"dengan tanggung jawab {item.memory_value.strip()}")
+                used_ids.append(item.memory_id)
+                used_vals.append(item.memory_value.strip())
 
             if "work.role" in by_key:
                 item = by_key["work.role"][0]
