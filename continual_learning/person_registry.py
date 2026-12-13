@@ -1,4 +1,4 @@
-"""People CASSANDRA knows about, whether or not they ever talked to it (M5.6).
+"""People CASSANDRA knows about, whether or not they ever talked to it (M5.6, M5.6.2).
 
 Four kinds of people share one list:
 
@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Optional, Sequence
 
+from continual_learning.memory.longitudinal_memory import PersonRecord
+from continual_learning.memory.name_provenance import InfoSource, NameLedger
+from continual_learning.social_memory import UNSPECIFIED_RELATIONSHIPS, RelationshipStatus, SocialMemory
 from continual_learning.user_profiles import (
     GUEST_PROFILE_ID,
     ActiveSpeaker,
@@ -29,6 +32,7 @@ from continual_learning.user_profiles import (
     name_tokens,
 )
 from core.identity_signals import EVIDENCE_CONFIDENCE, IdentityEvidence, IdentityState
+from core.person_names import NameKind
 
 
 class PersonKind(str, Enum):
@@ -76,6 +80,29 @@ class Person:
 
 
 @dataclass(frozen=True)
+class PersonAttributes:
+    """Who somebody is and what they are called, with whose word each part is.
+
+    ``owner_given_nickname`` is what the owner calls them. It does not say that they chose
+    the name or know about it; ``name_chosen_by_themself`` would, and only they can give that.
+    ``preferred_name_for_owner`` is the name to use when talking about them with the owner.
+    """
+
+    canonical_name: str
+    aliases: tuple[str, ...]  # what people in general call them
+    owner_given_nickname: Optional[str]
+    preferred_name_for_owner: Optional[str]
+    name_chosen_by_themself: Optional[str]
+    relationship_type: Optional[str]  # None while nothing was said about it
+    relationship_target: str
+    verification_status: RelationshipStatus
+    relationship_source: Optional[InfoSource]
+    nickname_source: Optional[InfoSource]
+    name_source: Optional[InfoSource]
+    alias_sources: tuple[InfoSource, ...]  # in the order of ``aliases``
+
+
+@dataclass(frozen=True)
 class Recognition:
     """Who a claimed name may be. A shared name alone never settles it for ``contacts``."""
 
@@ -90,6 +117,7 @@ class PersonRegistry:
     def __init__(self, memory_manager: Any) -> None:
         self._manager = memory_manager
         self._profiles = memory_manager.profiles
+        self._social = SocialMemory(memory_manager)
 
     @property
     def profiles(self) -> Any:
@@ -130,6 +158,41 @@ class PersonRegistry:
                 )
             )
         return listed
+
+    def attributes(self, contact: PersonRecord) -> PersonAttributes:
+        """Everything on record about who ``contact`` is, a person from the active user's list."""
+        names = contact.names
+        is_owner = self._manager.active_profile.is_owner
+        status, source = RelationshipStatus.UNKNOWN, None
+        relationship = contact.relationship_to_user
+        if relationship in UNSPECIFIED_RELATIONSHIPS:
+            relationship = None
+        elif is_owner:
+            status, record = self._social.about_contact(contact.person_id)
+            source = InfoSource.OWNER_STATEMENT
+            if record is not None and record.source == "person":
+                source = InfoSource.SELF_INTRODUCTION
+            elif status not in (RelationshipStatus.OWNER_CONFIRMED, RelationshipStatus.OWNER_CORRECTED):
+                source = InfoSource.SPEAKER_STATEMENT
+        else:
+            source = InfoSource.SPEAKER_STATEMENT
+        nickname = names.ledger.owner_nickname(names.nickname)
+        return PersonAttributes(
+            canonical_name=contact.canonical_name,
+            aliases=contact.common_aliases,
+            owner_given_nickname=names.nickname,
+            preferred_name_for_owner=contact.preferred_reference,
+            name_chosen_by_themself=names.chosen,
+            relationship_type=relationship.upper() if relationship else None,
+            relationship_target="DEVICE_OWNER" if is_owner else "SPEAKER",
+            verification_status=status,
+            relationship_source=source,
+            nickname_source=nickname.source if nickname else None,
+            name_source=_source_of_name(names.ledger, contact.canonical_name),
+            alias_sources=tuple(
+                _source_of_name(names.ledger, alias) or InfoSource.UNKNOWN for alias in contact.common_aliases
+            ),
+        )
 
     def find(self, name: str, people: Optional[Sequence[Person]] = None) -> list[Person]:
         """People answering to ``name``. More than one means the name is ambiguous.
@@ -224,6 +287,13 @@ class PersonRegistry:
     def _owner_contacts(self) -> list[Any]:
         with self._manager.profile_context.bound(self._profiles.get_owner().profile_id):
             return self._manager.longitudinal.list_people(status="active", limit=200)
+
+
+def _source_of_name(ledger: NameLedger, name: str) -> Optional[InfoSource]:
+    """Whose word a name is, leaving out what only the user calls the person."""
+    facts = ledger.facts(name)
+    ordered = (NameKind.COMMON, NameKind.FULL, NameKind.INTRODUCED, NameKind.CHOSEN, None, NameKind.NICKNAME)
+    return next((facts[kind].source for kind in ordered if kind in facts), None)
 
 
 def _others(name: str, names: Any) -> tuple[str, ...]:

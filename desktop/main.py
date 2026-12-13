@@ -264,8 +264,10 @@ class _PythonWorkerThread:
             try:
                 kind = task[0]
                 if kind == "generate":
-                    _, user_message, history, session, may_ask = task
-                    self._worker.run_generation(user_message, history, session, may_ask)
+                    _, user_message, history, session, may_ask, keep_message = task
+                    self._worker.run_generation(
+                        user_message, history, session, may_ask, keep_message
+                    )
                 elif kind == "close_session":
                     self._worker.run_close_session()
                 elif kind == "reset_context":
@@ -273,6 +275,12 @@ class _PythonWorkerThread:
                 elif kind == "retract_turn":
                     _, request_id, since, session = task
                     self._worker.run_retract_turn(request_id, since, session)
+                elif kind == "learn_people":
+                    _, user_message, recent, session = task
+                    self._worker.run_learn_people(user_message, recent, session)
+                elif kind == "connect_stories":
+                    _, session = task
+                    self._worker.run_connect_stories(session)
                 elif kind == "preload":
                     self._worker.run_preload()
                 elif kind == "unload":
@@ -310,6 +318,7 @@ class InferenceWorker(QObject):
     unload_finished = Signal()
     switch_finished = Signal(object)
     memory_extracted = Signal(object, object)  # ExtractionBatchResult, its ConversationSession
+    stories_connected = Signal(int)
     session_closed = Signal()
 
     def __init__(
@@ -383,12 +392,51 @@ class InferenceWorker(QObject):
             undone = self._memory_extractor._manager.retract_turn(request_id, since=since)
         logger.info("Retracted %d records after a speaker correction.", undone)
 
+    def run_learn_people(
+        self, user_message: str, recent_user_messages: Sequence[str], session: ConversationSession
+    ) -> None:
+        """Keep what a message says about people when the app answered it without the model.
+
+        The answer already took in what the owner said about a relationship.
+        """
+        if self._memory_extractor is None or self._shutdown_event.is_set():
+            return
+        request_id = f"req-{uuid.uuid4()}"
+        with self._as_speaker_of(session):
+            told = self._memory_extractor.learn_people(
+                user_message,
+                source_request_id=request_id,
+                recent_user_messages=recent_user_messages,
+                relationships_settled=True,
+            )
+        learned_count = len(told.learned_ids or told.person_ids)
+        if learned_count:
+            self.memory_extracted.emit(
+                ExtractionBatchResult(
+                    source_request_id=request_id, status="completed", people_saved=learned_count
+                ),
+                session,
+            )
+
+    def run_connect_stories(self, session: ConversationSession) -> None:
+        """Link stories that were saved before the person in them was known."""
+        if self._memory_extractor is None or self._shutdown_event.is_set():
+            return
+        with self._as_speaker_of(session):
+            if not self._memory_extractor._manager.is_auto_memory_enabled():
+                return
+            linked = self._memory_extractor.people.connect_stories()
+        if linked:
+            logger.info("Linked %d earlier stories to known people.", linked)
+            self.stories_connected.emit(linked)
+
     def run_generation(
         self,
         user_message: str,
         history: list[dict[str, str]],
         session: Optional[ConversationSession] = None,
         may_ask: bool = True,
+        keep_message: bool = True,
     ) -> None:
         """Execute local inference off the GUI thread."""
         if self._cancel_event.is_set():
@@ -405,8 +453,10 @@ class InferenceWorker(QObject):
                     status_callback=self._emit_status,
                     cancel_event=self._cancel_event,
                     **({} if may_ask else {"may_ask": False}),
+                    **({} if keep_message else {"keep_message": False}),
                 )
             if self._cancel_event.is_set():
+                self._take_back_unanswered(session)
                 return
 
             now_loaded = self._engine_is_loaded()
@@ -428,20 +478,34 @@ class InferenceWorker(QObject):
 
         except InferenceCancelledError:
             logger.info("Background inference cancelled cleanly.")
+            self._take_back_unanswered(session)
         except (
             CudaUnavailableError,
             ModelOOMError,
             AdapterLoadError,
             InferenceOOMError,
         ) as exc:
+            self._take_back_unanswered(session)
             self.generation_failed.emit(str(exc))
         except (ModelLoaderError, InferenceError, ValueError) as exc:
+            self._take_back_unanswered(session)
             self.generation_failed.emit(str(exc))
         except Exception as exc:
             logger.exception("Unexpected error during background inference.")
+            self._take_back_unanswered(session)
             self.generation_failed.emit(
                 f"Terjadi kesalahan tak terduga saat inferensi lokal: {exc}"
             )
+
+    def _take_back_unanswered(self, session: Optional[ConversationSession]) -> None:
+        """Forget what a message told when the chat drops it. Closing the app does not drop it."""
+        if self._shutdown_event.is_set() or not hasattr(self._engine, "take_back_unanswered"):
+            return
+        try:
+            with self._as_speaker_of(session):
+                self._engine.take_back_unanswered()
+        except Exception as exc:
+            logger.warning("Unanswered message not taken back: %s", type(exc).__name__)
 
     def run_preload(self) -> None:
         """Explicitly pre-load the active local model off the GUI thread."""
@@ -699,6 +763,9 @@ class ChatSessionController(QObject):
         self._worker.memory_extracted.connect(
             self._on_memory_extracted, Qt.ConnectionType.QueuedConnection
         )
+        self._worker.stories_connected.connect(
+            self._on_stories_connected, Qt.ConnectionType.QueuedConnection
+        )
         self._worker.session_closed.connect(
             self._on_session_closed, Qt.ConnectionType.QueuedConnection
         )
@@ -728,6 +795,18 @@ class ChatSessionController(QObject):
         """Take back what a message stored, on the worker and after pending extractions."""
         if not self._shutting_down:
             self._task_queue.put(("retract_turn", request_id, since, session))
+
+    def learn_people(self, user_message: str) -> None:
+        """Keep what a message says about people that the app answers without the model."""
+        if self._shutting_down or self._memory_extractor is None or self._session is None:
+            return
+        recent = [m["content"] for m in self._chat_panel.get_history() if m["role"] == "user"]
+        self._task_queue.put(("learn_people", user_message, tuple(recent[-4:]), self._session))
+
+    def connect_stories(self) -> None:
+        """Link earlier stories to the people in them, after the app was opened."""
+        if not self._shutting_down and self._memory_extractor is not None and self._session is not None:
+            self._task_queue.put(("connect_stories", self._session))
 
     def extract_earlier_turns(self, history: Sequence[dict[str, str]]) -> None:
         """Learn from turns that were not stored for this speaker when they were said."""
@@ -848,7 +927,14 @@ class ChatSessionController(QObject):
         self._cancel_event.clear()
         history_copy = [dict(item) for item in history]
         self._task_queue.put(
-            ("generate", user_message, history_copy, self._session, self.next_reply_may_ask)
+            (
+                "generate",
+                user_message,
+                history_copy,
+                self._session,
+                self.next_reply_may_ask,
+                self.keeps_next_turn,
+            )
         )
 
     def request_preload(self) -> None:
@@ -941,6 +1027,10 @@ class ChatSessionController(QObject):
                 self.memory_updated.emit(
                     {"source": res_source, "request_id": result.request_id}
                 )
+            elif getattr(result, "people_learned", 0):
+                self.memory_updated.emit(
+                    {"source": "people_learned", "request_id": result.request_id}
+                )
             if res_source == "personal_memory":
                 meta = f"Memori pribadi lokal · {result.model_id}"
             elif res_source.startswith("interaction_rule"):
@@ -988,6 +1078,11 @@ class ChatSessionController(QObject):
                     batch.persisted_categories,
                 )
             self.memory_updated.emit(batch)
+
+    @Slot(int)
+    def _on_stories_connected(self, linked: int) -> None:
+        if not self._shutting_down:
+            self.memory_updated.emit({"source": "stories_connected", "linked": linked})
 
     @Slot(str)
     def _on_generation_failed(self, error_text: str) -> None:

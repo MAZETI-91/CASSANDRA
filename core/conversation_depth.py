@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Mapping, Optional, Sequence
 
+from core.person_names import mentions
 from core.social_profile import BRIEF, CASUAL, DETAILED, resolve_turn_style
 
 class ConversationLevel(str, Enum):
@@ -529,10 +530,7 @@ class ConversationDepthController:
         preferred_name = raw_prefs.get("_preferred_name", "").strip() or None
         known_names_raw = raw_prefs.get("_known_person_names", "").strip()
         known_person_names = [n.strip() for n in known_names_raw.split("|") if len(n.strip()) >= 2]
-        mentions_known_person = any(
-            re.search(rf"(?<!\w){re.escape(nm)}(?!\w)", text, re.IGNORECASE)
-            for nm in known_person_names
-        )
+        mentions_known_person = any(mentions(text, nm) for nm in known_person_names)
         has_longitudinal_ref = mentions_known_person or bool(_LONGITUDINAL_REF_RE.search(text))
         # "aku/kamu" only exists in Indonesian
         pronoun_guidance = "" if style.language else _resolve_turn_pronoun_guidance(

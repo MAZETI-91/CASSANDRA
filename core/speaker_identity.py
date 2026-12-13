@@ -320,7 +320,7 @@ _STARTS_WITH_YES_RE = re.compile(
 _RESERVATION_RE = re.compile(r"\b(?:tapi|jangan|asal|kecuali|nggak|gak|tidak)\b", re.IGNORECASE)
 _BARE_NAME_RE = re.compile(
     rf"^\s*{_GREETING}(?:(?:{_SELF}|ini|nama(?:ku|\s+(?:saya|aku))|panggil\s+(?:aja|saja|aku))\s+)*"
-    rf"(?P<name>[A-Za-z][A-Za-z'\-]{{1,23}}(?:\s+(?!{_PARTICLE}\b)[A-Z][A-Za-z'\-]{{1,23}})?)(?:\s+{_PARTICLE})*\s*[.!]*\s*$",
+    rf"(?P<name>[A-Za-z][A-Za-z'\-]{{1,23}}(?:\s+(?!{_PARTICLE}\b)[A-Z][A-Za-z'\-]{{1,23}}){{0,3}})(?:\s+{_PARTICLE})*\s*[.!]*\s*$",
     re.IGNORECASE,
 )
 _NOT_AN_ANSWER = frozenset(
@@ -634,6 +634,14 @@ class ActiveSpeakerContext:
             return self._release(pending, message, adds_content=adds_content)
         if person is None and len(found.contacts) == 1:
             person = found.contacts[0]
+        elif person is None and len(found.contacts) > 1 and not chosen:
+            self._become(replace(ActiveSpeaker.unknown(), state=IdentityState.CONFLICTING))
+            return self._ask(
+                _Pending(_Expect.NAME, name=name, held=waiting, person=found.contacts[0]),
+                f"Aku punya catatan bahwa {self._registry.owner().name} mengenal lebih dari satu orang "
+                f"bernama {name}. Supaya tidak tertukar, siapa nama lengkapmu?",
+                message,
+            )
         if person is None:
             return self._welcome(
                 self._introduce(name, evidence), waiting if held else message,

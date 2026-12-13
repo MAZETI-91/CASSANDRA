@@ -3,7 +3,8 @@
 Gives the user complete transparency and control over local personal memories
 across 6 organized categories:
 1. Profil Saya (My Profile & structured memory items with provenance & audit history)
-2. Orang yang Kusebut (People & evolving relationships, disambiguators, merge duplicates)
+2. Orang yang Kusebut (Who people are and what they are called, facts about them, and the
+   stories that mention them, each with its source; disambiguators, merge duplicates)
 3. Cerita Penting (Episodic memory summaries, resolve, edit, archive, delete)
 4. Topik Berjalan (Ongoing & historical threads, resolve, archive, delete)
 5. Preferensi Pribadi (Pronoun/register style, preferred addressing name, communication preferences)
@@ -64,7 +65,10 @@ from continual_learning.memory.memory_manager import (
     MemoryStoreError,
 )
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryStatus
+from continual_learning.memory.name_provenance import InfoSource
 from continual_learning.memory.sensitive_crypto import SensitiveCryptoUnavailableError
+from continual_learning.person_registry import PersonAttributes, PersonRegistry
+from continual_learning.social_memory import RelationshipRecord, RelationshipStatus, SocialMemory
 from continual_learning.user_profiles import ProfileError
 from core.identity import sensitive_data_reply
 from desktop.ui.speaker_badge import SpeakerBadge
@@ -184,6 +188,14 @@ QPushButton#dangerButton {
 QPushButton#dangerButton:hover {
     background-color: rgba(185, 28, 28, 0.65);
 }
+QLineEdit:focus, QComboBox:focus, QTableWidget:focus, QPlainTextEdit:focus {
+    border: 2px solid #7DD3FC;
+    padding: 3px 5px;
+}
+QPushButton:focus {
+    border: 2px solid #7DD3FC;
+    padding: 4px 9px;
+}
 """
 
 _CATEGORY_DISPLAY: dict[str, str] = {
@@ -213,6 +225,33 @@ _SENSITIVE_TYPE_DISPLAY: dict[str, str] = {
     "phone_number": "Nomor Telepon",
     "personal_note": "Catatan Sensitif",
 }
+
+_RELATIONSHIP_VERIFICATION_DISPLAY: dict[RelationshipStatus, str] = {
+    RelationshipStatus.OWNER_CONFIRMED: "Terkonfirmasi Pemilik (OWNER_CONFIRMED)",
+    RelationshipStatus.OWNER_CORRECTED: "Diperbarui Pemilik (OWNER_CORRECTED)",
+    RelationshipStatus.SELF_CLAIMED: "Klaim Pihak Lain (SELF_CLAIMED)",
+    RelationshipStatus.DISPUTED: "Berbeda dengan Catatan (DISPUTED)",
+    RelationshipStatus.OUTDATED: "Riwayat Lama (OUTDATED)",
+    RelationshipStatus.UNKNOWN: "Belum Dikonfirmasi",
+}
+
+_RELATIONSHIP_STATE_DISPLAY: dict[str, str] = {
+    "active": "Aktif",
+    "ended": "Berakhir",
+}
+
+_SOURCE_DISPLAY: dict[InfoSource, str] = {
+    InfoSource.OWNER_STATEMENT: "dari ucapanmu",
+    InfoSource.OWNER_EDIT: "kamu tulis di jendela ini",
+    InfoSource.SELF_INTRODUCTION: "dari perkenalan dia sendiri",
+    InfoSource.SPEAKER_STATEMENT: "dari obrolan yang belum pasti siapa pembicaranya",
+    InfoSource.MERGED_PROFILE: "dari catatan yang digabungkan",
+    InfoSource.UNKNOWN: "sumbernya tidak tercatat",
+}
+
+
+def _local_time(iso_utc: Optional[str]) -> str:
+    return f"{datetime.fromisoformat(iso_utc).astimezone():%d/%m/%Y %H.%M}" if iso_utc else "-"
 
 
 class MemoryEditDialog(QDialog):
@@ -282,8 +321,8 @@ class PersonEditDialog(QDialog):
 
     def __init__(self, person: PersonRecord, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Edit Orang — {person.canonical_name}")
-        self.setMinimumWidth(440)
+        self.setWindowTitle(f"Edit Orang: {person.canonical_name}")
+        self.setMinimumWidth(480)
         self.setStyleSheet(_MEMORY_QSS)
 
         layout = QVBoxLayout(self)
@@ -294,12 +333,12 @@ class PersonEditDialog(QDialog):
         form.addRow("Nama Utama:", self._name_edit)
 
         self._pref_ref_edit = QLineEdit(person.preferred_reference or "", self)
-        self._pref_ref_edit.setPlaceholderText("Panggilan utama yang dipakai CASSANDRA (opsional)")
+        self._pref_ref_edit.setPlaceholderText("Caramu memanggil dia, dipakai CASSANDRA juga (opsional)")
         form.addRow("Panggilan Pilihan:", self._pref_ref_edit)
 
-        self._aliases_edit = QLineEdit(", ".join(person.aliases), self)
-        self._aliases_edit.setPlaceholderText("Pisahkan dengan koma, misal: Din, Nana")
-        form.addRow("Panggilan / Alias:", self._aliases_edit)
+        self._aliases_edit = QLineEdit(", ".join(person.common_aliases), self)
+        self._aliases_edit.setPlaceholderText("Nama yang dipakai orang lain, pisahkan dengan koma")
+        form.addRow("Alias:", self._aliases_edit)
 
         self._rel_combo = QComboBox(self)
         for rel_key, rel_label in RELATIONSHIP_DISPLAY_ID.items():
@@ -317,6 +356,12 @@ class PersonEditDialog(QDialog):
         self._disamb_edit.setPlaceholderText("Misal: teman kampus, rekan kerja")
         form.addRow("Pembeda (opsional):", self._disamb_edit)
 
+        self._facts_edit = QPlainTextEdit("\n".join(person.relevant_context), self)
+        self._facts_edit.setPlaceholderText("Satu fakta per baris, misalnya: suka kopi susu")
+        self._facts_edit.setTabChangesFocus(True)
+        self._facts_edit.setMaximumHeight(96)
+        form.addRow("Fakta:", self._facts_edit)
+
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
@@ -329,6 +374,8 @@ class PersonEditDialog(QDialog):
         save_btn.setObjectName("primaryButton")
         save_btn.clicked.connect(self.accept)
         btn_row.addWidget(save_btn)
+        for button in (cancel_btn, save_btn):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
         layout.addLayout(btn_row)
 
     @property
@@ -356,6 +403,10 @@ class PersonEditDialog(QDialog):
     def edited_disambiguator(self) -> str:
         return self._disamb_edit.text().strip()
 
+    @property
+    def edited_facts(self) -> list[str]:
+        return [line.strip() for line in self._facts_edit.toPlainText().splitlines() if line.strip()]
+
 
 class MemoryManagementDialog(QDialog):
     """Six-category Personal & Longitudinal Memory management page with full user control."""
@@ -371,6 +422,7 @@ class MemoryManagementDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self._manager = memory_manager
+        self._registry = PersonRegistry(memory_manager)
         self._export_dir = export_dir or (memory_manager.db_path.parent / "memory")
 
         self._displayed_items: list[MemoryItem] = []
@@ -598,10 +650,12 @@ class MemoryManagementDialog(QDialog):
         layout.setSpacing(8)
 
         hint = QLabel(
-            "Daftar orang penting yang pernah kamu sebut, hubungan, nama panggilan, dan riwayat perubahan hubungan.",
+            "Orang yang kamu ceritakan. Panggilan Pilihan adalah caramu memanggil mereka, "
+            "Alias adalah nama yang dipakai orang lain.",
             page,
         )
         hint.setObjectName("mutedHint")
+        hint.setWordWrap(True)
         layout.addWidget(hint)
 
         self._people_table = QTableWidget(0, 7, page)
@@ -611,7 +665,7 @@ class MemoryManagementDialog(QDialog):
                 "Panggilan Pilihan",
                 "Alias",
                 "Hubungan",
-                "Status",
+                "Status Hubungan",
                 "Cerita Terkait",
                 "Terakhir Disebut",
             ]
@@ -629,15 +683,15 @@ class MemoryManagementDialog(QDialog):
         hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         self._people_table.itemSelectionChanged.connect(self._on_person_selected)
-        layout.addWidget(self._people_table, 1)
+        layout.addWidget(self._people_table, 2)
 
         self._people_inspector = QPlainTextEdit(page)
         self._people_inspector.setReadOnly(True)
-        self._people_inspector.setMaximumHeight(104)
+        self._people_inspector.setTabChangesFocus(True)
         self._people_inspector.setPlaceholderText(
-            "Pilih orang di tabel untuk melihat panggilan pilihan, alias, tanggal pertama/terakhir disebut, riwayat hubungan, dan cerita terkait."
+            "Pilih orang di tabel untuk melihat nama, hubungan, fakta, dan ceritanya beserta sumbernya."
         )
-        layout.addWidget(self._people_inspector)
+        layout.addWidget(self._people_inspector, 3)
 
         btn_row = QHBoxLayout()
         self._add_alias_btn = QPushButton("Tambah Alias", page)
@@ -670,6 +724,8 @@ class MemoryManagementDialog(QDialog):
         self._delete_person_btn.clicked.connect(self._delete_selected_person)
         btn_row.addWidget(self._delete_person_btn)
         btn_row.addStretch(1)
+        for button in page.findChildren(QPushButton):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
         layout.addLayout(btn_row)
         return page
 
@@ -1078,6 +1134,7 @@ class MemoryManagementDialog(QDialog):
         )
 
         # Tab 2: People
+        selected = self._selected_person()
         self._displayed_people = store.list_people(status="active", limit=200)
         self._people_table.setRowCount(len(self._displayed_people))
         for row_idx, person in enumerate(self._displayed_people):
@@ -1087,15 +1144,20 @@ class MemoryManagementDialog(QDialog):
             linked_eps = store.list_episodes(
                 status="non_deleted", person_id=person.person_id, limit=20
             )
-            pref_disp = person.preferred_reference or person.canonical_name
+            status_disp, _rec, _hist = self._person_relationship_status_summary(person)
             self._people_table.setItem(row_idx, 0, QTableWidgetItem(person.canonical_name))
-            self._people_table.setItem(row_idx, 1, QTableWidgetItem(pref_disp))
-            self._people_table.setItem(row_idx, 2, QTableWidgetItem(", ".join(person.aliases) or "-"))
+            # A missing name shows as missing; the main name in its place would hide the gap
+            self._people_table.setItem(row_idx, 1, QTableWidgetItem(person.preferred_reference or "-"))
+            self._people_table.setItem(
+                row_idx, 2, QTableWidgetItem(", ".join(person.common_aliases) or "-")
+            )
             self._people_table.setItem(row_idx, 3, QTableWidgetItem(rel_lbl))
-            self._people_table.setItem(row_idx, 4, QTableWidgetItem(person.relationship_status))
+            self._people_table.setItem(row_idx, 4, QTableWidgetItem(status_disp))
             self._people_table.setItem(row_idx, 5, QTableWidgetItem(f"{len(linked_eps)} cerita"))
-            self._people_table.setItem(row_idx, 6, QTableWidgetItem(person.last_mentioned_at[:19]))
-        self._people_inspector.clear()
+            self._people_table.setItem(
+                row_idx, 6, QTableWidgetItem(_local_time(person.last_mentioned_at))
+            )
+        self._select_person(selected.person_id if selected else None)
 
         # Tab 4: Ongoing Threads (load first so Tab 3 can display linked thread titles)
         self._displayed_threads = store.list_threads(status="all", limit=100)
@@ -1314,35 +1376,124 @@ class MemoryManagementDialog(QDialog):
             return self._displayed_people[idx]
         return None
 
+    def _select_person(self, person_id: Optional[str]) -> None:
+        """Keep showing the same person after a reload, wherever their row is now."""
+        row = next((i for i, p in enumerate(self._displayed_people) if p.person_id == person_id), None)
+        if row is None:
+            self._people_table.clearSelection()
+        else:
+            self._people_table.selectRow(row)
+        self._on_person_selected()
+
+    def _person_relationship_status_summary(
+        self, person: PersonRecord
+    ) -> tuple[str, Optional[RelationshipRecord], list[RelationshipRecord]]:
+        """Format relationship state + owner verification provenance for Tab 2."""
+        base_state = _RELATIONSHIP_STATE_DISPLAY.get(
+            person.relationship_status, person.relationship_status
+        )
+        records: list[RelationshipRecord] = []
+        if self._manager.active_profile.is_owner:
+            records = SocialMemory(self._manager).history(contact_id=person.person_id)
+        status = self._registry.attributes(person).verification_status
+        if status is RelationshipStatus.UNKNOWN:
+            return base_state, None, records
+        current = next((r for r in records if r.is_current and r.status is status), None)
+        return f"{base_state} · {_RELATIONSHIP_VERIFICATION_DISPLAY[status]}", current, records
+
+    def _source_note(self, source: Optional[InfoSource], told_at: Optional[str] = None) -> str:
+        own_space = not self._manager.active_profile.is_owner
+        if source is InfoSource.SPEAKER_STATEMENT and own_space:
+            source = InfoSource.OWNER_STATEMENT  # the one whose memory this is
+        when = f", {_local_time(told_at)}" if told_at else ""
+        return f"({_SOURCE_DISPLAY[source or InfoSource.UNKNOWN]}{when})"
+
     def _on_person_selected(self) -> None:
         person = self._selected_person()
         if person is None:
             self._people_inspector.clear()
             return
-        store = self._manager.longitudinal
-        linked_eps = store.list_episodes(status="non_deleted", person_id=person.person_id, limit=5)
-        merged_children = store.list_merged_people(primary_id=person.person_id)
+        sections = (
+            self._describe_identity(person),
+            self._describe_facts(person),
+            self._describe_stories(person),
+            self._describe_relationship_history(person),
+            self._describe_record(person),
+        )
+        self._people_inspector.setPlainText("\n\n".join("\n".join(s) for s in sections if s))
+
+    def _describe_identity(self, person: PersonRecord) -> list[str]:
+        about: PersonAttributes = self._registry.attributes(person)
+        aliases = ", ".join(
+            f"{alias} {self._source_note(source)}"
+            for alias, source in zip(about.aliases, about.alias_sources)
+        )
+        nickname = (
+            f"{about.owner_given_nickname} {self._source_note(about.nickname_source)}"
+            if about.owner_given_nickname
+            else "belum ada"
+        )
         lines = [
-            f"ID: {person.person_id} | Nama Utama: {person.canonical_name} | Panggilan Pilihan: {person.effective_reference}",
-            f"Alias: {', '.join(person.aliases) if person.aliases else '-'} | Pembeda: {person.disambiguator or '-'}",
-            f"Pertama disebut: {person.first_mentioned_at[:19]} | Terakhir disebut: {person.last_mentioned_at[:19]}",
-            f"Konteks: {'; '.join(person.relevant_context) if person.relevant_context else '-'}",
+            "SIAPA DIA",
+            f"Nama utama: {about.canonical_name} {self._source_note(about.name_source)}",
+            f"Alias: {aliases or 'belum ada'}",
+            f"Panggilan darimu: {nickname}",
         ]
-        if linked_eps:
-            lines.append(f"Cerita terkait ({len(linked_eps)}):")
-            for ep in linked_eps[:3]:
-                lines.append(f"  - [{ep.occurred_date}] {ep.topic}: {ep.summary[:90]}")
-        if merged_children:
-            lines.append(
-                f"Catatan tergabung ({len(merged_children)}): {', '.join(m.canonical_name for m in merged_children)}"
-            )
-        if person.relationship_history:
-            lines.append("Riwayat perubahan hubungan:")
-            for h in person.relationship_history[-3:]:
-                lines.append(
-                    f"  - [{str(h.get('changed_at', ''))[:19]}] {h.get('from_relationship')} -> {h.get('to_relationship')} ({h.get('note', '')})"
+        if about.name_chosen_by_themself:
+            lines.append(f"Nama yang dia pilih sendiri: {about.name_chosen_by_themself}")
+        relation = RELATIONSHIP_DISPLAY_ID.get(person.relationship_to_user, person.relationship_to_user)
+        status, record, _history = self._person_relationship_status_summary(person)
+        line = f"Hubungan denganmu: {relation} | Status: {status}" if about.relationship_type else "Hubungan denganmu: belum disebut"
+        if record is not None:
+            line += f" | Sumber: {record.source} | Waktu: {_local_time(record.verified_at or record.valid_from)}"
+        return [*lines, line]
+
+    def _describe_facts(self, person: PersonRecord) -> list[str]:
+        if not person.facts:
+            return ["FAKTA (0)", f'Belum ada. Yang dicatat di sini misalnya "{person.effective_reference} suka kopi".']
+        return [
+            f"FAKTA ({len(person.facts)})",
+            *(f"- {fact.text} {self._source_note(fact.source, fact.told_at)}" for fact in person.facts),
+        ]
+
+    def _describe_stories(self, person: PersonRecord) -> list[str]:
+        stories = self._manager.longitudinal.list_episodes(
+            status="non_deleted", person_id=person.person_id, limit=20
+        )
+        if not stories:
+            return ["CERITA (0)", "Belum ada. Nama, panggilan, hubungan, dan fakta tidak dihitung sebagai cerita."]
+        lines = [f"- [{story.occurred_date}] {story.topic}: {story.summary[:160]}" for story in stories[:3]]
+        if len(stories) > 3:
+            lines.append(f"dan {len(stories) - 3} lagi di tab Cerita Penting")
+        return [f"CERITA ({len(stories)})", *lines]
+
+    def _describe_relationship_history(self, person: PersonRecord) -> list[str]:
+        _status, _record, records = self._person_relationship_status_summary(person)
+        lines = [
+            f"- [{_local_time(r.valid_from)}] {RELATIONSHIP_DISPLAY_ID.get(r.relationship, r.relationship)} "
+            f"({r.status.value}, sumber: {r.source})"
+            for r in records[:4]
+        ]
+        if not records:
+            for change in person.relationship_history[-3:]:
+                before, after = (
+                    RELATIONSHIP_DISPLAY_ID.get(str(change.get(key)), str(change.get(key)))
+                    for key in ("from_relationship", "to_relationship")
                 )
-        self._people_inspector.setPlainText("\n".join(lines))
+                lines.append(f"- [{_local_time(change.get('changed_at'))}] {before} menjadi {after}")
+        return ["RIWAYAT HUBUNGAN", *lines] if lines else []
+
+    def _describe_record(self, person: PersonRecord) -> list[str]:
+        lines = [
+            "CATATAN",
+            f"Pertama disebut: {_local_time(person.first_mentioned_at)} | "
+            f"Terakhir disebut: {_local_time(person.last_mentioned_at)}",
+            f"Pembeda: {person.disambiguator or '-'} | ID: {person.person_id}",
+        ]
+        merged = self._manager.longitudinal.list_merged_people(primary_id=person.person_id)
+        if merged:
+            lines.append(f"Catatan tergabung ({len(merged)}): {', '.join(m.canonical_name for m in merged)}")
+        return lines
 
     def _add_alias_to_selected_person(self) -> None:
         person = self._selected_person()
@@ -1374,8 +1525,8 @@ class MemoryManagementDialog(QDialog):
         new_pref, ok = QInputDialog.getText(
             self,
             "Ubah Panggilan Pilihan",
-            f"Nama panggilan pilihan untuk '{person.canonical_name}' (kosongkan untuk kembali ke nama utama):",
-            text=person.preferred_reference or person.canonical_name,
+            f"Kamu memanggil '{person.canonical_name}' dengan nama apa? Kosongkan untuk memakai nama utama:",
+            text=person.preferred_reference or "",
         )
         if not ok:
             return
@@ -1386,7 +1537,9 @@ class MemoryManagementDialog(QDialog):
             )
             self.refresh_memories()
             self._set_feedback(
-                f"Panggilan pilihan untuk '{person.canonical_name}' diubah ke '{clean or person.canonical_name}'."
+                f"Panggilan pilihan untuk '{person.canonical_name}' diubah ke '{clean}'."
+                if clean
+                else f"Panggilan pilihan untuk '{person.canonical_name}' dihapus, nama utamanya yang dipakai."
             )
         except MemoryPolicyRejectedError as exc:
             QMessageBox.warning(self, "Pembaruan Ditolak", str(exc))
@@ -1398,8 +1551,10 @@ class MemoryManagementDialog(QDialog):
         dlg = PersonEditDialog(person, parent=self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
+        store = self._manager.longitudinal
+        refused = [fact for fact in dlg.edited_facts if not store.may_keep_fact(fact)]
         try:
-            self._manager.longitudinal.update_person(
+            store.update_person(
                 person.person_id,
                 canonical_name=dlg.edited_name,
                 preferred_reference=dlg.edited_preferred_reference,
@@ -1408,9 +1563,13 @@ class MemoryManagementDialog(QDialog):
                 relationship_to_user=dlg.edited_relationship,
                 relationship_status=dlg.edited_relationship_status,
                 disambiguator=dlg.edited_disambiguator,
+                facts=dlg.edited_facts,
             )
             self.refresh_memories()
-            self._set_feedback(f"Informasi '{dlg.edited_name}' berhasil diperbarui.")
+            self._set_feedback(
+                f"Informasi '{dlg.edited_name}' berhasil diperbarui."
+                + (f" Tidak disimpan karena sensitif: {'; '.join(refused)}" if refused else "")
+            )
         except MemoryPolicyRejectedError as exc:
             QMessageBox.warning(self, "Pembaruan Ditolak", str(exc))
 

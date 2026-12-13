@@ -30,6 +30,7 @@ from core.attribution import (
     read_manner,
     remark_parts,
 )
+from core.person_names import mention_spans, who_is_named
 
 _WS_RE = re.compile(r"\s+")
 
@@ -209,6 +210,15 @@ def _clean(text: Optional[str], max_len: int = 160) -> str:
     if len(cleaned) > max_len:
         cleaned = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;:-") + "…"
     return cleaned
+
+
+def _names_of(person: Any) -> list[str]:
+    names = getattr(person, "all_names", (getattr(person, "canonical_name", ""),))
+    return [name for name in (str(n or "").strip() for n in names) if len(name) >= 2]
+
+
+def _people_named_in(text: str, people: Sequence[Any]) -> list[Any]:
+    return [people[index] for index, _ in who_is_named(text, [_names_of(p) for p in people])]
 
 
 def _norm(text: Optional[str]) -> str:
@@ -562,15 +572,9 @@ class ConversationStateTracker:
             return "user", False
 
         # 2. Direct canonical name, preferred_reference, or alias match
-        direct_matches: list[Any] = []
-        for p in known_people:
-            all_nms = getattr(p, "all_names", (getattr(p, "canonical_name", ""),))
-            for nm in all_nms:
-                nm_c = str(nm or "").strip()
-                if len(nm_c) >= 2 and re.search(rf"(?<!\w){re.escape(nm_c)}(?!\w)", raw, re.IGNORECASE):
-                    if p not in direct_matches:
-                        direct_matches.append(p)
-                    break
+        direct_matches = [
+            p for p in known_people if raw.lower() in {nm.lower() for nm in _names_of(p)}
+        ] or _people_named_in(raw, known_people)
         if len(direct_matches) == 1:
             part = self._ensure_person_participant(direct_matches[0])
             self._register_active_third_party(part.entity_id)
@@ -652,17 +656,8 @@ class ConversationStateTracker:
     def _find_people_mentioned_in_text(
         self, text: str, known_people: Sequence[Any]
     ) -> list[ParticipantState]:
-        found: list[ParticipantState] = []
-        seen: set[str] = set()
-        for p in known_people:
-            for nm in getattr(p, "all_names", (getattr(p, "canonical_name", ""),)):
-                nm_c = str(nm or "").strip()
-                if len(nm_c) >= 2 and re.search(rf"(?<!\w){re.escape(nm_c)}(?!\w)", text, re.IGNORECASE):
-                    part = self._ensure_person_participant(p)
-                    if part.entity_id not in seen:
-                        seen.add(part.entity_id)
-                        found.append(part)
-                    break
+        found = [self._ensure_person_participant(p) for p in _people_named_in(text, known_people)]
+        seen = {part.entity_id for part in found}
         for pat, rel_targets, _lbl in _REL_LABEL_PATTERNS:
             if pat.search(text):
                 rel_matches = [
@@ -978,12 +973,8 @@ class ConversationStateTracker:
             # Determine which entity appears earlier as clause subject ("Cici yang sakit" vs "akunya sibuk")
             fp_m = _FIRST_PERSON_SUBJECT_RE.search(clause)
             fp_pos = fp_m.start() if fp_m else 999
-            p_pos = 999
-            for nm in clause_people[0].aliases + [clause_people[0].canonical_name or ""]:
-                if nm:
-                    pm = re.search(rf"(?<!\w){re.escape(nm)}(?!\w)", clause, re.IGNORECASE)
-                    if pm and pm.start() < p_pos:
-                        p_pos = pm.start()
+            names = [*clause_people[0].aliases, clause_people[0].canonical_name or ""]
+            p_pos = min((start for nm in names for start, _ in mention_spans(clause, nm)), default=999)
             subject_eid = "user" if fp_pos < p_pos else clause_people[0].entity_id
         elif has_pronoun and not has_first_person:
             pm = _THIRD_PERSON_PRONOUN_RE.search(clause)

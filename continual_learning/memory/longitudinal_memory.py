@@ -43,13 +43,23 @@ import sqlite3
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Optional, Sequence
 
+from continual_learning.memory.fact_records import PersonFact, PersonFacts
+from continual_learning.memory.name_provenance import (
+    InfoSource,
+    NameLedger,
+    PersonNames,
+    StatedNames,
+    info_source,
+)
 from continual_learning.social_memory import (
     UNSPECIFIED_RELATIONSHIPS,
     forget_contact,
     move_contact,
     note_owner_relationship,
+    open_owner_relationship_snapshot,
+    undo_owner_relationship,
 )
 from continual_learning.memory.memory_policy import (
     MemoryCategory,
@@ -60,6 +70,8 @@ from continual_learning.memory.sensitive_crypto import (
     LocalSensitiveVault,
     SensitiveCryptoUnavailableError,
 )
+from core.person_facts import FactStatement, topic_of
+from core.person_names import NameKind, is_part_of_name, who_is_named
 
 if TYPE_CHECKING:
     from continual_learning.memory.memory_manager import MemoryManager
@@ -143,6 +155,10 @@ _THIRD_PARTY_PII_RE = re.compile(
 _COMPATIBLE_TRANSITIONS: set[tuple[str, str]] = {
     ("partner", "ex_partner"),
     ("ex_partner", "partner"),
+    ("partner", "friend"),
+    ("ex_partner", "friend"),
+    ("partner", "best_friend"),
+    ("ex_partner", "best_friend"),
     ("friend", "partner"),
     ("friend", "best_friend"),
     ("friend", "ex_partner"),
@@ -164,6 +180,9 @@ _COMPATIBLE_TRANSITIONS: set[tuple[str, str]] = {
     ("other", "colleague"),
     ("other", "family"),
 }
+
+# One person usually has one of these, so a shorter or fuller name still means the same person
+_ONE_OF_A_KIND = frozenset({"partner", "mother", "father"})
 
 # Indonesian & English relationship label lookup map
 _RELATIONSHIP_QUERY_MAP: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
@@ -218,7 +237,9 @@ _RELATIONSHIP_QUERY_MAP: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
 )
 
 _PRONOUN_REF_RE = re.compile(
-    r"\b(dia|beliau|orang\s+itu|orang\s+yang\s+sama|orangnya|si\s+dia|doi|mereka|him|her|them)\b",
+    r"\b(?:dia|beliau|orang\s+itu|orang\s+yang\s+sama|orangnya|si\s+dia|doi|mereka|him|her|them|"
+    r"(?:me)?manggilnya|panggilnya|kupanggil|dipanggil(?:nya)?|panggilannya|"
+    r"rumahnya|keluarganya|orang\s*tuanya|temannya|pacarnya)\b",
     re.IGNORECASE,
 )
 
@@ -333,7 +354,11 @@ def _tokenize_fts(query: str) -> list[str]:
 
 @dataclass(frozen=True)
 class PersonRecord:
-    """A person mentioned by the user and their evolving relationship."""
+    """A person mentioned by the user and their evolving relationship.
+
+    Who they are (names, relationship) and ``facts`` about them live here. What happened
+    with them is an ``EpisodeRecord`` that links to them.
+    """
 
     person_id: str
     canonical_name: str
@@ -341,7 +366,7 @@ class PersonRecord:
     relationship_to_user: str
     relationship_status: str
     relationship_history: tuple[dict[str, Any], ...]
-    relevant_context: tuple[str, ...]
+    facts: tuple[PersonFact, ...]
     disambiguator: Optional[str]
     first_mentioned_at: str
     last_mentioned_at: str
@@ -353,6 +378,28 @@ class PersonRecord:
     updated_at: str
     preferred_reference: Optional[str] = None
     alias_provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def names(self) -> PersonNames:
+        """A working copy of every name, with the kind and the source of each."""
+        return PersonNames(
+            self.canonical_name, list(self.aliases), self.preferred_reference, NameLedger(self.alias_provenance)
+        )
+
+    @property
+    def relevant_context(self) -> tuple[str, ...]:
+        """``facts`` without their sources."""
+        return tuple(fact.text for fact in self.facts)
+
+    @property
+    def owner_given_nickname(self) -> Optional[str]:
+        """What the user calls them, as opposed to a name that everybody uses."""
+        return self.names.nickname
+
+    @property
+    def common_aliases(self) -> tuple[str, ...]:
+        """``aliases`` without the user's own nickname for the person."""
+        return tuple(self.names.common_aliases)
 
     @property
     def effective_reference(self) -> str:
@@ -420,6 +467,16 @@ class EpisodeRecord:
     latest_development: Optional[str] = None
     uncertainty_notes: Optional[str] = None
     attribution: Optional[str] = None  # StatementAttribution as JSON; None before M5.6
+
+    @property
+    def told_text(self) -> str:
+        """What the user told, sentence by sentence, without saying the same twice."""
+        parts: list[str] = []
+        for part in (self.background_context, self.summary, *self.key_facts, self.latest_development):
+            part = (part or "").strip()
+            if part and not any(part.rstrip(".") in kept for kept in parts):
+                parts.append(part)
+        return "\n".join(parts)
 
 
 @dataclass(frozen=True)
@@ -733,9 +790,6 @@ class LongitudinalMemoryStore:
         history = tuple(
             x for x in _safe_json_list(row["relationship_history_json"]) if isinstance(x, dict)
         )
-        context = tuple(
-            str(x) for x in _safe_json_list(row["relevant_context_json"]) if str(x).strip()
-        )
         pref_ref = (
             str(row["preferred_reference"]).strip()
             if "preferred_reference" in keys and row["preferred_reference"]
@@ -746,6 +800,9 @@ class LongitudinalMemoryStore:
             if "alias_provenance_json" in keys
             else {}
         )
+        # aliases_json holds what others call the person; the user's nickname has its own column
+        if pref_ref and _norm_key(pref_ref) not in {_norm_key(n) for n in (row["canonical_name"], *aliases)}:
+            aliases = (*aliases, pref_ref)
         return PersonRecord(
             person_id=str(row["person_id"]),
             canonical_name=str(row["canonical_name"]),
@@ -753,7 +810,7 @@ class LongitudinalMemoryStore:
             relationship_to_user=str(row["relationship_to_user"]),
             relationship_status=str(row["relationship_status"]),
             relationship_history=history,
-            relevant_context=context,
+            facts=tuple(PersonFacts(_safe_json_list(row["relevant_context_json"]))),
             disambiguator=row["disambiguator"],
             first_mentioned_at=str(row["first_mentioned_at"]),
             last_mentioned_at=str(row["last_mentioned_at"]),
@@ -767,7 +824,11 @@ class LongitudinalMemoryStore:
             alias_provenance=alias_prov,
         )
 
-    def _sanitize_third_party_note(self, note: Optional[str]) -> Optional[str]:
+    def may_keep_fact(self, text: str) -> bool:
+        return self._clean_fact(text) is not None
+
+    def _clean_fact(self, note: Optional[str]) -> Optional[str]:
+        """What may be kept about somebody else, or None for contact and other sensitive data."""
         cleaned = _clean_text(note, max_len=200)
         if not cleaned:
             return None
@@ -794,7 +855,8 @@ class LongitudinalMemoryStore:
                 person.relationship_to_user,
                 RELATIONSHIP_DISPLAY_ID.get(person.relationship_to_user, ""),
                 person.relationship_status,
-                " ".join(person.relevant_context),
+                # A fact is found through its person: "aku mau kopi" must not bring up who likes it
+                " ".join(fact.text for fact in person.facts if not fact.topic),
             )
             if part
         )
@@ -807,6 +869,48 @@ class LongitudinalMemoryStore:
             is_searchable=(person.status == "active"),
         )
 
+    def _source_of(self, label: Optional[str]) -> InfoSource:
+        """``label`` as a source, where only an owner who used the device speaks as the owner."""
+        source = info_source(label)
+        if source is InfoSource.OWNER_STATEMENT and not (
+            self._mm.active_profile.is_owner and self._mm.active_speaker.permissions.administer
+        ):
+            return InfoSource.SPEAKER_STATEMENT
+        return source
+
+    def _clean_name(self, name: Optional[str], *, max_len: int = 60) -> Optional[str]:
+        from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
+
+        cleaned = _clean_text(name, max_len=max_len) or None
+        if cleaned:
+            violation = self.policy.contains_sensitive_or_prohibited_content(cleaned)
+            if violation is not None:
+                raise MemoryPolicyRejectedError(violation[0], violation[1])
+        return cleaned
+
+    def _clean_stated(self, names: StatedNames) -> StatedNames:
+        def several(given: Sequence[str]) -> tuple[str, ...]:
+            return tuple(n for n in (self._clean_name(g) for g in given) if n and len(n) >= 2)
+
+        return StatedNames(
+            full=self._clean_name(names.full, max_len=80),
+            common=several(names.common),
+            nicknames=several(names.nicknames),
+            extra_nicknames=several(names.extra_nicknames),
+            chosen=self._clean_name(names.chosen),
+        )
+
+    @staticmethod
+    def _name_columns(names: PersonNames) -> tuple[str, str, Optional[str], str]:
+        """Values of canonical_name, aliases_json, preferred_reference, alias_provenance_json."""
+        names.tidy()
+        return (
+            names.canonical,
+            json.dumps(names.common_aliases, ensure_ascii=False),
+            names.preferred,
+            names.ledger.to_json(),
+        )
+
     def upsert_person(
         self,
         *,
@@ -814,6 +918,7 @@ class LongitudinalMemoryStore:
         relationship_to_user: str = "acquaintance",
         aliases: Sequence[str] = (),
         preferred_reference: Optional[str] = None,
+        names: StatedNames = StatedNames(),
         alias_source: str = "explicit_user_statement",
         relationship_status: str = "active",
         context_note: Optional[str] = None,
@@ -821,11 +926,16 @@ class LongitudinalMemoryStore:
         source_request_id: Optional[str] = None,
         confidence: float = 0.85,
         separate_from: Sequence[str] = (),
+        introduces: bool = False,
         now_utc: Optional[datetime] = None,
     ) -> tuple[PersonRecord, str]:
-        """Create or update a person record cleanly with transition, alias provenance & disambiguation.
+        """Create a person, or add what is new to the one already known. Nothing gets lost.
 
-        ``separate_from`` lists people known to be somebody else, whatever their name is.
+        ``names`` are the further names a message gives. ``aliases`` and
+        ``preferred_reference`` do the same for callers that do not tell kinds of names
+        apart. ``separate_from`` lists people known to be somebody else, whatever their name
+        is. With ``introduces`` the relationship only says who is meant ("temanku Cinta"), so
+        it never ends a closer one: the partner of the same name is then another person.
 
         Returns ``(person_record, action)`` where ``action`` is ``'saved'``,
         ``'updated'``, or ``'transitioned'``.
@@ -833,12 +943,9 @@ class LongitudinalMemoryStore:
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
         self._mm.require_persistence()
-        clean_name = _clean_text(canonical_name, max_len=80)
+        clean_name = self._clean_name(canonical_name, max_len=80)
         if not clean_name or len(clean_name) < 2:
             raise MemoryPolicyRejectedError("invalid_person_name", "Nama orang terlalu pendek.")
-        violation = self.policy.contains_sensitive_or_prohibited_content(clean_name)
-        if violation is not None:
-            raise MemoryPolicyRejectedError(violation[0], violation[1])
 
         rel = (relationship_to_user or "acquaintance").strip().lower()
         if rel not in VALID_RELATIONSHIPS:
@@ -846,27 +953,22 @@ class LongitudinalMemoryStore:
 
         rel_status = _clean_text(relationship_status or ("ended" if rel == "ex_partner" else "active"), 40).lower()
         clean_disamb = _clean_text(disambiguator, max_len=80) or None
-        clean_note = self._sanitize_third_party_note(context_note)
-        clean_pref_ref = _clean_text(preferred_reference, max_len=60) or None
-        if clean_pref_ref:
-            pv = self.policy.contains_sensitive_or_prohibited_content(clean_pref_ref)
-            if pv is not None:
-                raise MemoryPolicyRejectedError(pv[0], pv[1])
-
-        clean_aliases: list[str] = []
-        raw_alias_inputs = list(aliases)
-        if clean_pref_ref and _norm_key(clean_pref_ref) != _norm_key(clean_name):
-            raw_alias_inputs.append(clean_pref_ref)
-        for a in raw_alias_inputs:
-            ca = _clean_text(a, max_len=60)
-            if ca and _norm_key(ca) != _norm_key(clean_name) and _norm_key(ca) not in {_norm_key(x) for x in clean_aliases}:
-                clean_aliases.append(ca)
+        clean_note = self._clean_fact(context_note)
+        source = self._source_of(alias_source)
+        theirs = source is InfoSource.SELF_INTRODUCTION
+        stated = self._clean_stated(
+            StatedNames(
+                full=names.full,
+                common=(*names.common, *(a for a in aliases if _norm_key(a) != _norm_key(preferred_reference))),
+                nicknames=(*((preferred_reference,) if preferred_reference and not theirs else ()), *names.nicknames),
+                extra_nicknames=names.extra_nicknames,
+                chosen=names.chosen or (preferred_reference if theirs else None),
+            )
+        )
 
         now_iso = _utc_now_iso(now_utc)
-        norm_name = _norm_key(clean_name)
-        norm_aliases = {_norm_key(a) for a in clean_aliases}
-        if clean_pref_ref:
-            norm_aliases.add(_norm_key(clean_pref_ref))
+        said = {"source_request_id": source_request_id, "at": now_iso}
+        norm_names = {_norm_key(n) for n in (clean_name, *stated)}
         conf = round(max(0.0, min(1.0, float(confidence))), 4)
 
         with self._mm._transaction() as conn:
@@ -874,13 +976,17 @@ class LongitudinalMemoryStore:
                 "SELECT * FROM memory_people "
                 "WHERE profile_id = active_profile() AND status = 'active' ORDER BY last_mentioned_at DESC"
             ).fetchall()
-            active_people = [self._row_to_person(r) for r in active_rows]
+            active_people = [
+                p for p in map(self._row_to_person, active_rows) if p.person_id not in separate_from
+            ]
 
             matched: Optional[PersonRecord] = None
             for existing in active_people:
-                ex_names = {_norm_key(n) for n in existing.all_names}
-                name_overlap = (norm_name in ex_names) or bool(norm_aliases & ex_names)
-                if not name_overlap or existing.person_id in separate_from:
+                if not norm_names & {_norm_key(n) for n in existing.all_names}:
+                    continue
+                if introduces and existing.relationship_to_user == "partner" and rel in (
+                    "best_friend", "friend", "classmate", "colleague",
+                ):
                     continue
 
                 # Check disambiguators to prevent merging two distinct people with the same name
@@ -915,17 +1021,27 @@ class LongitudinalMemoryStore:
                 matched = existing
                 break
 
+            if matched is None and rel in _ONE_OF_A_KIND:
+                # "Cinta adalah pacarku" about the partner stored as Cinta Dina Puspita
+                same = [
+                    p for p in active_people
+                    if p.relationship_to_user == rel
+                    and (
+                        is_part_of_name(clean_name, p.canonical_name)
+                        or is_part_of_name(p.canonical_name, clean_name)
+                    )
+                ]
+                matched = same[0] if len(same) == 1 else None
+
             if matched is None:
                 person_id = str(uuid.uuid4())
-                ctx_list = [clean_note] if clean_note else []
-                alias_prov: dict[str, dict[str, Any]] = {
-                    a: {
-                        "source": alias_source,
-                        "source_request_id": source_request_id,
-                        "added_at": now_iso,
-                    }
-                    for a in clean_aliases
-                }
+                facts = PersonFacts()
+                if clean_note:
+                    facts.tell(clean_note, topic_of(clean_note), source, **said)
+                person_names = PersonNames(clean_name, [], None, NameLedger())
+                person_names.ledger.record(clean_name, NameKind.INTRODUCED, source, **said)
+                person_names.state(stated, source, **said)
+                canonical, aliases_json, preferred, provenance = self._name_columns(person_names)
                 conn.execute(
                     """
                     INSERT INTO memory_people (
@@ -939,12 +1055,12 @@ class LongitudinalMemoryStore:
                     """,
                     (
                         person_id,
-                        clean_name,
-                        json.dumps(clean_aliases, ensure_ascii=False),
+                        canonical,
+                        aliases_json,
                         rel,
                         rel_status,
                         json.dumps([], ensure_ascii=False),
-                        json.dumps(ctx_list, ensure_ascii=False),
+                        facts.to_json(),
                         clean_disamb,
                         now_iso,
                         now_iso,
@@ -952,8 +1068,8 @@ class LongitudinalMemoryStore:
                         source_request_id,
                         now_iso,
                         now_iso,
-                        clean_pref_ref,
-                        json.dumps(alias_prov, ensure_ascii=False),
+                        preferred,
+                        provenance,
                     ),
                 )
                 row = conn.execute(
@@ -965,38 +1081,27 @@ class LongitudinalMemoryStore:
                 return person, "saved"
 
             # Update existing matched person cleanly
-            merged_aliases = list(matched.aliases)
-            merged_prov = dict(matched.alias_provenance)
-            seen_alias_norms = {_norm_key(matched.canonical_name)} | {_norm_key(a) for a in merged_aliases}
-            if _norm_key(clean_name) not in seen_alias_norms:
-                merged_aliases.append(clean_name)
-                seen_alias_norms.add(_norm_key(clean_name))
-                merged_prov[clean_name] = {
-                    "source": alias_source,
-                    "source_request_id": source_request_id,
-                    "added_at": now_iso,
-                }
-            for a in clean_aliases:
-                if _norm_key(a) not in seen_alias_norms:
-                    merged_aliases.append(a)
-                    seen_alias_norms.add(_norm_key(a))
-                    merged_prov[a] = {
-                        "source": alias_source,
-                        "source_request_id": source_request_id,
-                        "added_at": now_iso,
-                    }
+            person_names = matched.names
+            person_names.introduce(clean_name, source, **said)
+            person_names.state(stated, source, **said)
+            canonical, aliases_json, preferred, provenance = self._name_columns(person_names)
 
-            merged_ctx = list(matched.relevant_context)
-            if clean_note and _norm_key(clean_note) not in {_norm_key(c) for c in merged_ctx}:
-                merged_ctx.append(clean_note)
-                merged_ctx = merged_ctx[-6:]
+            facts = PersonFacts(matched.facts)
+            if clean_note:
+                facts.tell(clean_note, topic_of(clean_note), source, **said)
 
             history_list = list(matched.relationship_history)
             new_rel = matched.relationship_to_user
             new_rel_status = matched.relationship_status
             action = "updated"
+            specified = rel not in UNSPECIFIED_RELATIONSHIPS
+            if introduces and matched.relationship_to_user == "best_friend" and rel in (
+                "friend", "classmate", "colleague",
+            ):
+                rel, specified = matched.relationship_to_user, False  # "temanku" is also true of a best friend
 
-            if rel != matched.relationship_to_user and rel not in ("acquaintance", "other"):
+            if rel != matched.relationship_to_user and specified:
+                prev_records = open_owner_relationship_snapshot(conn, matched.person_id)
                 history_list.append(
                     {
                         "from_relationship": matched.relationship_to_user,
@@ -1005,22 +1110,24 @@ class LongitudinalMemoryStore:
                         "to_status": rel_status,
                         "changed_at": now_iso,
                         "note": clean_note or "",
+                        "source_request_id": source_request_id,
+                        "prev_records": prev_records,
                     }
                 )
                 new_rel = rel
                 new_rel_status = rel_status
                 action = "transitioned"
-            elif rel_status != matched.relationship_status and rel_status:
+            elif specified and rel_status:
                 new_rel_status = rel_status
 
             new_disamb = matched.disambiguator or clean_disamb
             new_conf = max(matched.confidence, conf)
-            new_pref_ref = clean_pref_ref if clean_pref_ref is not None else matched.preferred_reference
 
             conn.execute(
                 """
                 UPDATE memory_people
-                SET aliases_json = ?,
+                SET canonical_name = ?,
+                    aliases_json = ?,
                     preferred_reference = ?,
                     alias_provenance_json = ?,
                     relationship_to_user = ?,
@@ -1030,18 +1137,19 @@ class LongitudinalMemoryStore:
                     disambiguator = ?,
                     last_mentioned_at = ?,
                     confidence = ?,
-                    source_request_id = COALESCE(?, source_request_id),
+                    source_request_id = COALESCE(source_request_id, ?),
                     updated_at = ?
                 WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (
-                    json.dumps(merged_aliases, ensure_ascii=False),
-                    new_pref_ref,
-                    json.dumps(merged_prov, ensure_ascii=False),
+                    canonical,
+                    aliases_json,
+                    preferred,
+                    provenance,
                     new_rel,
                     new_rel_status,
                     json.dumps(history_list, ensure_ascii=False),
-                    json.dumps(merged_ctx, ensure_ascii=False),
+                    facts.to_json(),
                     new_disamb,
                     now_iso,
                     new_conf,
@@ -1055,11 +1163,158 @@ class LongitudinalMemoryStore:
             ).fetchone()
             person = self._row_to_person(row)
             self._index_person_row(conn, person)
-            if rel not in UNSPECIFIED_RELATIONSHIPS:
+            if specified:
                 self._note_relationship(
                     conn, person, previous=matched.relationship_to_user, now_iso=now_iso
                 )
             return person, action
+
+    def name_person(
+        self,
+        person_id: str,
+        names: StatedNames,
+        *,
+        source: str = "explicit_user_statement",
+        source_request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> PersonRecord:
+        """Add what was said about somebody's names. Saying it again changes nothing."""
+        self._mm.require_persistence()
+        stated = self._clean_stated(names)
+        now_iso = _utc_now_iso(now_utc)
+        with self._mm._transaction() as conn:
+            row = conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Person {person_id!r} not found.")
+            person = self._row_to_person(row)
+            before = self._name_columns(person.names)
+            person_names = person.names
+            person_names.state(
+                stated, self._source_of(source), source_request_id=source_request_id, at=now_iso
+            )
+            after = self._name_columns(person_names)
+            if after == before:
+                return person
+            return self._write_names(conn, person_id, after, now_iso)
+
+    def _write_names(
+        self, conn: sqlite3.Connection, person_id: str, columns: tuple[str, str, Optional[str], str], now_iso: str
+    ) -> PersonRecord:
+        conn.execute(
+            """
+            UPDATE memory_people
+            SET canonical_name = ?, aliases_json = ?, preferred_reference = ?,
+                alias_provenance_json = ?, updated_at = ?
+            WHERE profile_id = active_profile() AND person_id = ?
+            """,
+            (*columns, now_iso, person_id),
+        )
+        person = self._row_to_person(conn.execute(_SELECT_PERSON, (person_id,)).fetchone())
+        self._index_person_row(conn, person)
+        return person
+
+    def note_facts(
+        self,
+        person_id: str,
+        told: Sequence[FactStatement],
+        *,
+        source: str = "explicit_user_statement",
+        source_request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> bool:
+        """Keep what was said about somebody. Saying it again changes nothing."""
+        self._mm.require_persistence()
+        now_iso = _utc_now_iso(now_utc)
+        with self._mm._transaction() as conn:
+            row = conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Person {person_id!r} not found.")
+            facts = PersonFacts(self._row_to_person(row).facts)
+            changed = [
+                facts.tell(
+                    fact.text, fact.topic, self._source_of(source),
+                    source_request_id=source_request_id, at=now_iso,
+                )
+                for fact in told
+                if self._clean_fact(fact.text) == fact.text
+            ]
+            if any(changed):
+                self._write_facts(conn, person_id, facts, now_iso)
+                return True
+            return False
+
+    @staticmethod
+    def _write_facts(conn: sqlite3.Connection, person_id: str, facts: PersonFacts, now_iso: str) -> None:
+        conn.execute(
+            "UPDATE memory_people SET relevant_context_json = ?, updated_at = ? "
+            "WHERE profile_id = active_profile() AND person_id = ?",
+            (facts.to_json(), now_iso, person_id),
+        )
+
+    def take_back_about_people(self, request_id: str) -> int:
+        """Undo names, facts, and relationship changes one message made on existing people."""
+        changed = 0
+        now_iso = _utc_now_iso()
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                "SELECT * FROM memory_people WHERE profile_id = active_profile() "
+                "AND status = 'active' AND ("
+                "alias_provenance_json LIKE ? OR relevant_context_json LIKE ? "
+                "OR relationship_history_json LIKE ?)",
+                (f"%{request_id}%", f"%{request_id}%", f"%{request_id}%"),
+            ).fetchall()
+            for person in map(self._row_to_person, rows):
+                names, facts = person.names, PersonFacts(person.facts)
+                took_names = names.take_back(request_id)
+                if took_names:
+                    self._write_names(conn, person.person_id, self._name_columns(names), now_iso)
+                took_facts = facts.take_back(request_id)
+                if took_facts:
+                    self._write_facts(conn, person.person_id, facts, now_iso)
+                took_rel = False
+                history_list = list(person.relationship_history)
+                popped: list[dict[str, Any]] = []
+                while history_list and history_list[-1].get("source_request_id") == request_id:
+                    popped.append(history_list.pop())
+                if popped:
+                    took_rel = True
+                    earliest = popped[-1]
+                    restored_rel = str(earliest.get("from_relationship") or person.relationship_to_user)
+                    restored_status = str(earliest.get("from_status") or "active")
+                    conn.execute(
+                        """
+                        UPDATE memory_people
+                        SET relationship_to_user = ?,
+                            relationship_status = ?,
+                            relationship_history_json = ?,
+                            updated_at = ?
+                        WHERE profile_id = active_profile() AND person_id = ?
+                        """,
+                        (
+                            restored_rel,
+                            restored_status,
+                            json.dumps(history_list, ensure_ascii=False),
+                            now_iso,
+                            person.person_id,
+                        ),
+                    )
+                    for entry in popped:
+                        changed_at = str(entry.get("changed_at") or "")
+                        prev_records = entry.get("prev_records")
+                        if changed_at:
+                            undo_owner_relationship(
+                                conn,
+                                contact_id=person.person_id,
+                                changed_at=changed_at,
+                                prev_records=prev_records if isinstance(prev_records, list) else [],
+                                now=now_iso,
+                            )
+                    updated_p = self._row_to_person(
+                        conn.execute(_SELECT_PERSON, (person.person_id,)).fetchone()
+                    )
+                    self._index_person_row(conn, updated_p)
+                changed += bool(took_names or took_facts or took_rel)
+        return changed
 
     def _note_relationship(
         self, conn: sqlite3.Connection, person: PersonRecord, *, previous: Optional[str], now_iso: str
@@ -1098,10 +1353,10 @@ class LongitudinalMemoryStore:
             like = f"%{search_query.strip().lower()}%"
             clauses.append(
                 "(LOWER(canonical_name) LIKE ? OR LOWER(aliases_json) LIKE ? "
-                "OR LOWER(relationship_to_user) LIKE ? OR LOWER(COALESCE(disambiguator, '')) LIKE ? "
-                "OR LOWER(relevant_context_json) LIKE ?)"
+                "OR LOWER(COALESCE(preferred_reference, '')) LIKE ? "
+                "OR LOWER(relationship_to_user) LIKE ? OR LOWER(COALESCE(disambiguator, '')) LIKE ?)"
             )
-            params.extend([like, like, like, like, like])
+            params.extend([like] * 5)
         params.append(max(1, int(limit)))
         with self._mm._transaction() as conn:
             rows = conn.execute(
@@ -1127,10 +1382,14 @@ class LongitudinalMemoryStore:
         relationship_to_user: Optional[str] = None,
         relationship_status: Optional[str] = None,
         disambiguator: Optional[str] = None,
-        relevant_context: Optional[Sequence[str]] = None,
+        facts: Optional[Sequence[str]] = None,
         source_request_id: Optional[str] = None,
         note: str = "user_manual_edit",
     ) -> PersonRecord:
+        """Change a person directly, as the memory window does. ``None`` leaves a value as it is.
+
+        ``facts`` is the complete list; facts that stay in it keep their source.
+        """
         from continual_learning.memory.memory_manager import MemoryPolicyRejectedError
 
         now_iso = _utc_now_iso()
@@ -1142,58 +1401,25 @@ class LongitudinalMemoryStore:
                 raise KeyError(f"Person {person_id!r} not found.")
             existing = self._row_to_person(row)
 
-            new_name = existing.canonical_name
-            if canonical_name is not None:
-                cleaned = _clean_text(canonical_name, max_len=80)
-                if len(cleaned) < 2:
-                    raise MemoryPolicyRejectedError("invalid_person_name", "Nama orang terlalu pendek.")
-                v = self.policy.contains_sensitive_or_prohibited_content(cleaned)
-                if v is not None:
-                    raise MemoryPolicyRejectedError(v[0], v[1])
-                new_name = cleaned
-
-            new_pref_ref = existing.preferred_reference
-            if clear_preferred_reference:
-                new_pref_ref = None
-            elif preferred_reference is not None:
-                cleaned_pref = _clean_text(preferred_reference, max_len=60) or None
-                if cleaned_pref:
-                    vp = self.policy.contains_sensitive_or_prohibited_content(cleaned_pref)
-                    if vp is not None:
-                        raise MemoryPolicyRejectedError(vp[0], vp[1])
-                new_pref_ref = cleaned_pref
-
-            new_aliases = list(existing.aliases)
-            new_prov = dict(existing.alias_provenance)
-            if aliases is not None:
-                new_aliases = []
-                for a in aliases:
-                    ca = _clean_text(a, max_len=60)
-                    if ca and _norm_key(ca) != _norm_key(new_name):
-                        if _norm_key(ca) not in {_norm_key(x) for x in new_aliases}:
-                            new_aliases.append(ca)
-                            if ca not in new_prov:
-                                new_prov[ca] = {
-                                    "source": alias_source,
-                                    "source_request_id": source_request_id,
-                                    "added_at": now_iso,
-                                }
-                # Prune provenance entries for removed aliases
-                kept_norms = {_norm_key(x) for x in new_aliases}
-                new_prov = {k: v for k, v in new_prov.items() if _norm_key(k) in kept_norms}
-
-            # Ensure preferred_reference (if distinct from canonical_name) is also indexed in aliases
-            if (
-                new_pref_ref
-                and _norm_key(new_pref_ref) != _norm_key(new_name)
-                and _norm_key(new_pref_ref) not in {_norm_key(x) for x in new_aliases}
+            names = existing.names
+            if clear_preferred_reference or any(
+                given is not None for given in (canonical_name, aliases, preferred_reference)
             ):
-                new_aliases.append(new_pref_ref)
-                new_prov[new_pref_ref] = {
-                    "source": alias_source,
-                    "source_request_id": source_request_id,
-                    "added_at": now_iso,
-                }
+                new_name = self._clean_name(canonical_name, max_len=80) if canonical_name is not None else None
+                if canonical_name is not None and (not new_name or len(new_name) < 2):
+                    raise MemoryPolicyRejectedError("invalid_person_name", "Nama orang terlalu pendek.")
+                new_preferred = self._clean_name(preferred_reference)
+                names.edit(
+                    self._source_of(alias_source),
+                    canonical=new_name,
+                    others=None if aliases is None else [n for n in map(self._clean_name, aliases) if n],
+                    preferred=new_preferred,
+                    clear_preferred=clear_preferred_reference
+                    or (preferred_reference is not None and new_preferred is None),
+                    source_request_id=source_request_id,
+                    at=now_iso,
+                )
+            new_name, aliases_json, new_pref_ref, provenance = self._name_columns(names)
 
             new_rel = existing.relationship_to_user
             new_rel_status = existing.relationship_status
@@ -1208,6 +1434,7 @@ class LongitudinalMemoryStore:
                         if relationship_status
                         else ("ended" if candidate_rel == "ex_partner" else "active")
                     )
+                    prev_records = open_owner_relationship_snapshot(conn, person_id)
                     history_list.append(
                         {
                             "from_relationship": existing.relationship_to_user,
@@ -1216,6 +1443,8 @@ class LongitudinalMemoryStore:
                             "to_status": target_status,
                             "changed_at": now_iso,
                             "note": note,
+                            "source_request_id": source_request_id,
+                            "prev_records": prev_records,
                         }
                     )
                     new_rel = candidate_rel
@@ -1227,13 +1456,10 @@ class LongitudinalMemoryStore:
             if disambiguator is not None:
                 new_disamb = _clean_text(disambiguator, max_len=80) or None
 
-            new_ctx = list(existing.relevant_context)
-            if relevant_context is not None:
-                new_ctx = []
-                for c in relevant_context:
-                    sc = self._sanitize_third_party_note(c)
-                    if sc and _norm_key(sc) not in {_norm_key(x) for x in new_ctx}:
-                        new_ctx.append(sc)
+            known_facts = PersonFacts(existing.facts)
+            if facts is not None:
+                cleaned = [fact for fact in map(self._clean_fact, facts) if fact]
+                known_facts.edit(cleaned, self._source_of(alias_source), at=now_iso)
 
             conn.execute(
                 """
@@ -1252,13 +1478,13 @@ class LongitudinalMemoryStore:
                 """,
                 (
                     new_name,
-                    json.dumps(new_aliases, ensure_ascii=False),
+                    aliases_json,
                     new_pref_ref,
-                    json.dumps(new_prov, ensure_ascii=False),
+                    provenance,
                     new_rel,
                     new_rel_status,
                     json.dumps(history_list, ensure_ascii=False),
-                    json.dumps(new_ctx, ensure_ascii=False),
+                    known_facts.to_json(),
                     new_disamb,
                     now_iso,
                     person_id,
@@ -1288,18 +1514,48 @@ class LongitudinalMemoryStore:
         if existing is None:
             raise KeyError(f"Person {person_id!r} not found.")
         clean_alias = _clean_text(alias, max_len=60)
-        aliases = list(existing.aliases)
-        if clean_alias and _norm_key(clean_alias) != _norm_key(existing.canonical_name):
-            if _norm_key(clean_alias) not in {_norm_key(a) for a in aliases}:
-                aliases.append(clean_alias)
+        if not clean_alias:
+            return existing
         return self.update_person(
             person_id,
-            aliases=aliases,
-            preferred_reference=clean_alias if (set_as_preferred and clean_alias) else None,
+            aliases=None if set_as_preferred else [*existing.aliases, clean_alias],
+            preferred_reference=clean_alias if set_as_preferred else None,
             alias_source=source,
             source_request_id=source_request_id,
             note=f"add_alias:{source}",
         )
+
+    def replace_person_alias(
+        self,
+        person_id: str,
+        wrong_alias: str,
+        right_alias: str,
+        *,
+        source: str = "explicit_user_alias_correction",
+        source_request_id: Optional[str] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> PersonRecord:
+        """Atomically replace an alias/nickname so a failed turn can restore the previous one."""
+        self._mm.require_persistence()
+        clean_wrong = self._clean_name(wrong_alias)
+        clean_right = self._clean_name(right_alias)
+        if not clean_right:
+            raise ValueError("Alias baru tidak boleh kosong.")
+        now_iso = _utc_now_iso(now_utc)
+        with self._mm._transaction() as conn:
+            row = conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Person {person_id!r} not found.")
+            person = self._row_to_person(row)
+            names = person.names
+            names.replace_alias(
+                clean_wrong or wrong_alias,
+                clean_right,
+                self._source_of(source),
+                source_request_id=source_request_id,
+                at=now_iso,
+            )
+            return self._write_names(conn, person_id, self._name_columns(names), now_iso)
 
     def remove_person_alias(self, person_id: str, alias: str) -> PersonRecord:
         """Remove an incorrectly linked alias (and clear preferred_reference if it matched)."""
@@ -1355,35 +1611,12 @@ class LongitudinalMemoryStore:
             primary = self._row_to_person(p_row)
             duplicate = self._row_to_person(d_row)
 
-            # Merge aliases (including duplicate's canonical name if distinct) & preserve provenance
-            merged_aliases = list(primary.aliases)
-            merged_prov = dict(primary.alias_provenance)
-            added_aliases: list[str] = []
-            seen = {_norm_key(primary.canonical_name)} | {_norm_key(a) for a in merged_aliases}
-            for cand in [duplicate.canonical_name, *duplicate.aliases]:
-                if cand and _norm_key(cand) not in seen:
-                    merged_aliases.append(cand)
-                    added_aliases.append(cand)
-                    seen.add(_norm_key(cand))
-                    merged_prov[cand] = duplicate.alias_provenance.get(
-                        cand,
-                        {
-                            "source": "merged_from_person",
-                            "source_person_id": duplicate_id,
-                            "added_at": now_iso,
-                        },
-                    )
-            new_pref_ref = primary.preferred_reference or duplicate.preferred_reference
+            names = primary.names
+            added_aliases = names.absorb(duplicate.names)
+            _, aliases_json, new_pref_ref, provenance = self._name_columns(names)
 
-            # Merge context & history
-            merged_ctx = list(primary.relevant_context)
-            seen_ctx = {_norm_key(c) for c in merged_ctx}
-            for c in duplicate.relevant_context:
-                if _norm_key(c) not in seen_ctx:
-                    merged_ctx.append(c)
-                    seen_ctx.add(_norm_key(c))
-            merged_ctx = merged_ctx[-8:]
-
+            facts = PersonFacts(primary.facts)
+            added_facts = facts.absorb(duplicate.facts)
             merged_hist = list(primary.relationship_history) + list(duplicate.relationship_history)
             first_seen = min(primary.first_mentioned_at, duplicate.first_mentioned_at)
             last_seen = max(primary.last_mentioned_at, duplicate.last_mentioned_at)
@@ -1404,10 +1637,10 @@ class LongitudinalMemoryStore:
                 WHERE profile_id = active_profile() AND person_id = ?
                 """,
                 (
-                    json.dumps(merged_aliases, ensure_ascii=False),
+                    aliases_json,
                     new_pref_ref,
-                    json.dumps(merged_prov, ensure_ascii=False),
-                    json.dumps(merged_ctx, ensure_ascii=False),
+                    provenance,
+                    facts.to_json(),
                     json.dumps(merged_hist, ensure_ascii=False),
                     disamb,
                     first_seen,
@@ -1469,7 +1702,9 @@ class LongitudinalMemoryStore:
             merge_snapshot = {
                 "primary_id": primary_id,
                 "added_aliases": added_aliases,
+                "added_facts": added_facts,
                 "previous_primary_preferred_reference": primary.preferred_reference,
+                "merged_preferred_reference": new_pref_ref,
                 "moved_episode_links": moved_ep_links,
                 "moved_thread_ids": moved_thread_ids,
                 "merged_at": now_iso,
@@ -1543,23 +1778,20 @@ class LongitudinalMemoryStore:
             primary = self._row_to_person(p_row)
             snapshot = _safe_json_dict(m_row["merge_snapshot_json"]) if "merge_snapshot_json" in set(m_row.keys()) else {}
 
-            added_aliases = {
-                _norm_key(str(a))
-                for a in snapshot.get("added_aliases", [])
-                if str(a).strip()
-            }
+            added_aliases = [str(a) for a in snapshot.get("added_aliases", []) if str(a).strip()]
             if not added_aliases:
                 # Fallback if merged prior to snapshot support
                 dup_obj = self._row_to_person(m_row)
-                added_aliases = {_norm_key(dup_obj.canonical_name)} | {_norm_key(a) for a in dup_obj.aliases}
+                added_aliases = [dup_obj.canonical_name, *dup_obj.aliases]
 
-            remaining_aliases = [a for a in primary.aliases if _norm_key(a) not in added_aliases]
-            remaining_prov = {
-                k: v for k, v in primary.alias_provenance.items() if _norm_key(k) not in added_aliases
-            }
-            restored_pref = primary.preferred_reference
-            if restored_pref and _norm_key(restored_pref) in added_aliases:
-                restored_pref = snapshot.get("previous_primary_preferred_reference")
+            names = primary.names
+            names.give_back(added_aliases)
+            from_merge = {_norm_key(n) for n in (*added_aliases, snapshot.get("merged_preferred_reference")) if n}
+            if _norm_key(names.preferred) in from_merge:
+                names.preferred = snapshot.get("previous_primary_preferred_reference")
+            _, aliases_json, restored_pref, provenance = self._name_columns(names)
+            facts = PersonFacts(primary.facts)
+            facts.give_back(str(text) for text in snapshot.get("added_facts", []))
 
             conn.execute(
                 """
@@ -1567,16 +1799,11 @@ class LongitudinalMemoryStore:
                 SET aliases_json = ?,
                     preferred_reference = ?,
                     alias_provenance_json = ?,
+                    relevant_context_json = ?,
                     updated_at = ?
                 WHERE profile_id = active_profile() AND person_id = ?
                 """,
-                (
-                    json.dumps(remaining_aliases, ensure_ascii=False),
-                    restored_pref,
-                    json.dumps(remaining_prov, ensure_ascii=False),
-                    now_iso,
-                    primary_id,
-                ),
+                (aliases_json, restored_pref, provenance, facts.to_json(), now_iso, primary_id),
             )
 
             # Restore episode links that originated from the unmerged record
@@ -1700,49 +1927,22 @@ class LongitudinalMemoryStore:
         q_tokens = set(_tokenize_fts(q_low))
 
         # --- Pass 1: Direct canonical name, preferred_reference, or alias match in current query ---
-        name_matches: list[PersonRecord] = []
-        for person in people:
-            for nm in person.all_names:
-                nm_clean = nm.strip()
-                if len(nm_clean) < 2:
-                    continue
-                if re.search(rf"(?<!\w){re.escape(nm_clean)}(?!\w)", text, re.IGNORECASE):
-                    name_matches.append(person)
-                    break
-
-        if name_matches:
-            # Group by normalized name to detect same-name collisions (e.g., two Rinas)
-            if len(name_matches) == 1:
-                return EntityResolutionResult(
-                    matched_people=(name_matches[0],),
-                    resolution_method="name_or_alias",
-                )
-
-            # Multiple matched people: check whether they share the same name/alias
-            # (ambiguity!) vs two distinct people explicitly mentioned together ("Dina dan Raka")
-            distinct_canonical = {_norm_key(p.canonical_name) for p in name_matches}
-            if len(distinct_canonical) == 1:
-                # Same name collision — try narrowing via disambiguator or relationship keywords
-                narrowed = self._narrow_by_context_hints(name_matches, q_low, history)
-                if len(narrowed) == 1:
-                    return EntityResolutionResult(
-                        matched_people=(narrowed[0],),
-                        resolution_method="name_disambiguated",
-                    )
-                labels = " atau ".join(p.display_label for p in name_matches[:3])
-                return EntityResolutionResult(
-                    ambiguous=True,
-                    ambiguous_candidates=tuple(name_matches[:4]),
-                    resolution_method="ambiguous_same_name",
-                    clarification_hint=(
-                        f"Ada lebih dari satu orang bernama sama ({labels}). "
-                        "Tanyakan klarifikasi singkat siapa yang dimaksud tanpa menebak."
-                    ),
-                )
-            # Distinct people mentioned together in the same message
+        named, rivals = self._people_named(text, people, history)
+        if rivals:
+            labels = " atau ".join(p.display_label for p in rivals[:3])
             return EntityResolutionResult(
-                matched_people=tuple(name_matches),
-                resolution_method="multiple_named",
+                ambiguous=True,
+                ambiguous_candidates=tuple(rivals[:4]),
+                resolution_method="ambiguous_same_name",
+                clarification_hint=(
+                    f"Ada lebih dari satu orang bernama sama ({labels}). "
+                    "Tanyakan klarifikasi singkat siapa yang dimaksud tanpa menebak."
+                ),
+            )
+        if named:
+            return EntityResolutionResult(
+                matched_people=tuple(named),
+                resolution_method="name_or_alias" if len(named) == 1 else "multiple_named",
             )
 
         # --- Pass 2: Relationship phrase match ("mantanku", "pacarku", "ibuku", ...) ---
@@ -1778,15 +1978,8 @@ class LongitudinalMemoryStore:
             if history:
                 hist_matches: list[PersonRecord] = []
                 for turn in reversed(list(history)[-6:]):
-                    turn_text = str(turn.get("content", "") or "")
-                    for person in people:
-                        for nm in person.all_names:
-                            if len(nm.strip()) >= 2 and re.search(
-                                rf"(?<!\w){re.escape(nm.strip())}(?!\w)", turn_text, re.IGNORECASE
-                            ):
-                                if person not in hist_matches:
-                                    hist_matches.append(person)
-                                break
+                    named, rivals = self._people_named(str(turn.get("content", "") or ""), people, None)
+                    hist_matches = [*named, *rivals]
                     if hist_matches:
                         break
                 if len(hist_matches) == 1:
@@ -1878,6 +2071,31 @@ class LongitudinalMemoryStore:
                 )
 
         return EntityResolutionResult()
+
+    def _people_named(
+        self,
+        text: str,
+        people: Sequence[PersonRecord],
+        history: Optional[Sequence[dict[str, str]]],
+    ) -> tuple[list[PersonRecord], list[PersonRecord]]:
+        """``(who is named, who shares that name with somebody else)``.
+
+        Two people called Rina are told apart by the words around the name, if at all.
+        """
+        found = [(people[i], spans) for i, spans in who_is_named(text, [p.all_names for p in people])]
+        named: list[PersonRecord] = []
+        rivals: list[PersonRecord] = []
+        for person, spans in found:
+            same = [other for other, theirs in found if theirs & spans]
+            if len(same) > 1:
+                likely = self._narrow_by_context_hints(same, text.lower(), history)
+                if len(likely) > 1:
+                    rivals.append(person)
+                    continue
+                if likely[0] is not person:
+                    continue
+            named.append(person)
+        return named, rivals
 
     @staticmethod
     def _narrow_by_context_hints(
@@ -2673,6 +2891,48 @@ class LongitudinalMemoryStore:
                 params,
             ).fetchall()
             return [self._hydrate_episode(conn, r) for r in rows]
+
+    def link_stories(
+        self, person_ids: Optional[Collection[str]] = None
+    ) -> list[tuple[EpisodeRecord, PersonRecord]]:
+        """Connect stored stories with the people they name. Returns the new links.
+
+        A story can be older than the profile of somebody in it. Only links are added: no
+        story is made or changed. Stories that wait for a review of whose they are, and
+        names that two people share, are left alone.
+        """
+        people = self.list_people(status="active", limit=200)
+        if person_ids is not None and not any(p.person_id in person_ids for p in people):
+            return []
+        new_links: list[tuple[EpisodeRecord, PersonRecord]] = []
+        with self._mm._transaction() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM memory_episodes
+                WHERE profile_id = active_profile() AND status IN ('active', 'resolved')
+                  AND episode_id NOT IN (
+                      SELECT record_id FROM profile_ownership_review
+                      WHERE table_name = 'memory_episodes' AND status = 'pending')
+                """
+            ).fetchall()
+            for story in [self._hydrate_episode(conn, row) for row in rows]:
+                named, _ = self._people_named(story.told_text, people, None)
+                missing = [
+                    p for p in named
+                    if p.person_id not in story.people_ids and (person_ids is None or p.person_id in person_ids)
+                ]
+                for person in missing:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_episode_people "
+                        "(profile_id, episode_id, person_id, role_in_episode) "
+                        "VALUES (active_profile(), ?, ?, 'mentioned')",
+                        (story.episode_id, person.person_id),
+                    )
+                if missing:
+                    story = self._hydrate_episode(conn, conn.execute(_SELECT_EPISODE, (story.episode_id,)).fetchone())
+                    self._index_episode_row(conn, story)
+                    new_links += [(story, person) for person in missing]
+        return new_links
 
     # ------------------------------------------------------------------
     # 4. Ongoing Conversation Threads

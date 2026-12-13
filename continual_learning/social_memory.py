@@ -275,6 +275,59 @@ def note_owner_relationship(
         )
 
 
+def open_owner_relationship_snapshot(
+    conn: sqlite3.Connection, contact_id: str
+) -> list[dict[str, Optional[str]]]:
+    """Snapshot open relationship records for ``contact_id`` so a failed turn can restore them."""
+    rows = conn.execute(
+        """
+        SELECT record_id, verification_status, note FROM relationship_records
+        WHERE profile_id = active_profile() AND known_person_id = ? AND valid_until IS NULL
+        """,
+        (contact_id,),
+    ).fetchall()
+    return [
+        {
+            "record_id": str(r["record_id"]),
+            "verification_status": str(r["verification_status"]),
+            "note": r["note"],
+        }
+        for r in rows
+    ]
+
+
+def undo_owner_relationship(
+    conn: sqlite3.Connection,
+    *,
+    contact_id: str,
+    changed_at: str,
+    prev_records: list[dict[str, Optional[str]]],
+    now: str,
+) -> None:
+    """Undo an owner relationship transition recorded at ``changed_at``."""
+    conn.execute(
+        """
+        DELETE FROM relationship_records
+        WHERE profile_id = active_profile() AND known_person_id = ?
+          AND source = 'owner' AND valid_from = ?
+        """,
+        (contact_id, changed_at),
+    )
+    for prev in prev_records:
+        rec_id = prev.get("record_id")
+        prev_status = prev.get("verification_status")
+        if not rec_id or not prev_status:
+            continue
+        conn.execute(
+            """
+            UPDATE relationship_records
+            SET verification_status = ?, valid_until = NULL, note = ?, updated_at = ?
+            WHERE profile_id = active_profile() AND record_id = ?
+            """,
+            (prev_status, prev.get("note"), now, rec_id),
+        )
+
+
 def forget_contact(conn: sqlite3.Connection, contact_id: str) -> None:
     """The owner deleted somebody from their list. What that person claimed is theirs."""
     conn.execute(
@@ -514,6 +567,16 @@ class SocialMemory:
         if by_owner and about_contact:
             return RelationshipState(about_contact, about_status, claim)
         return RelationshipState(claim=claim, contact_relationship=about_contact)
+
+    def about_contact(self, contact_id: str) -> tuple[RelationshipStatus, Optional[RelationshipRecord]]:
+        """How certain the relationship with somebody from the owner's list is, and who told it.
+
+        The record is None when the owner told it before records were kept.
+        """
+        with self._records() as conn:
+            records = _records_of(conn, contact_id=contact_id, open_only=True)
+            record = next((r for r in records if r.status in _OWNER_VERIFIED), None) or next(iter(records), None)
+            return (record.status, record) if record else (_owner_fact(conn, contact_id)[1], None)
 
     def claims_in_session(self, session_id: str) -> list[RelationshipRecord]:
         """Claims of somebody without a record of their own."""

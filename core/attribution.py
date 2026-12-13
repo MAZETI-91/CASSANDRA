@@ -14,6 +14,7 @@ from enum import Enum
 from typing import Iterable, Optional, Sequence
 
 from continual_learning.user_profiles import name_tokens
+from core.person_names import mentions
 
 
 class Stance(str, Enum):
@@ -187,7 +188,8 @@ def asks_for_a_fact(sentence: str) -> bool:
 def find_named_subject(clause: str, known_names: Iterable[str] = ()) -> Optional[str]:
     """Name of the person a clause is about, when the clause starts with that name."""
     for name in sorted(known_names, key=len, reverse=True):
-        if re.match(rf"{_LEAD_IN}(?:{_RELATION}\s+)?{re.escape(name)}\b", clause, re.IGNORECASE):
+        # "Cinta lagi sakit" is about the person, "cinta memang rumit" is not
+        if re.match(rf"{_LEAD_IN}(?:{_RELATION}\s+)?{re.escape(name)}\b", clause, re.IGNORECASE) and mentions(clause, name):
             return name
     match = _NAMED_SUBJECT_RE.match(clause) or _CLEFT_SUBJECT_RE.search(clause)
     if match is None:

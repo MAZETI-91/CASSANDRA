@@ -223,6 +223,14 @@ def _lexical_overlap_score(
     )
 
 
+def _facts_about(person: Any, *, limit: int) -> str:
+    """The latest facts with a known source. Older notes may have been overtaken since."""
+    from continual_learning.memory.name_provenance import InfoSource
+
+    told = [fact.text for fact in person.facts if fact.source is not InfoSource.UNKNOWN]
+    return "; ".join(told[-limit:])[:280]
+
+
 class SQLiteFTS5RetrievalBackend:
     """SQLite FTS5 + structured category query backend with safe non-FTS fallback."""
 
@@ -452,13 +460,24 @@ class MemoryRetriever:
         *,
         query: str,
         history: Optional[Sequence[dict[str, str]]],
+        people_told: Sequence[str] = (),
     ) -> tuple[list[str], tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], bool, Optional[str], bool]:
         """Resolve people, episodes, ongoing threads, and explicitly requested sensitive data."""
-        from continual_learning.memory.longitudinal_memory import RELATIONSHIP_DISPLAY_ID
+        from continual_learning.memory.longitudinal_memory import (
+            RELATIONSHIP_DISPLAY_ID,
+            EntityResolutionResult,
+        )
+        from continual_learning.memory.person_extractor import brief_of
+        from core.person_briefing import who_calls_them_what
 
         lines: list[str] = []
         store = self._manager.longitudinal
         resolution = store.resolve_person_references(query, history=history)
+        if resolution.ambiguous and people_told:
+            told = (store.get_person(person_id) for person_id in people_told)
+            resolution = EntityResolutionResult(
+                matched_people=tuple(p for p in told if p is not None), resolution_method="told_in_message"
+            )
 
         matched_people = list(resolution.matched_people)
         episodes: list[Any] = []
@@ -494,6 +513,10 @@ class MemoryRetriever:
                 lines.append(
                     f"- Relationship to user: {rel_id}{disamb_part}{status_part} | Identity: One person, same person_id ({person.person_id})"
                 )
+                if names := who_calls_them_what(brief_of(person)):
+                    lines.append(f"- Names in use: {names}")
+                if facts := _facts_about(person, limit=6):
+                    lines.append(f"- What the user told about them: {facts}")
                 lines.append("REFERENCE GUIDANCE:")
                 same_note = (
                     f" {' dan '.join(repr(nm) for nm in all_names[:4])} refer to the SAME single person."
@@ -518,9 +541,11 @@ class MemoryRetriever:
                         if person.relationship_status and person.relationship_status != "active"
                         else ""
                     )
+                    facts = _facts_about(person, limit=3)
                     lines.append(
                         f"- {person.canonical_name} [person_id: {person.person_id[:8]}, preferred: {pref_ref}] "
                         f"({rel_id}{alias_part}{disamb_part}{status_part})"
+                        + "".join(f" | {part}" for part in (who_calls_them_what(brief_of(person)), facts) if part)
                     )
                 lines.append(
                     '- Multiple distinct people are involved; plural references such as "mereka" are valid when referring to them together.'
@@ -672,8 +697,13 @@ class MemoryRetriever:
         now_utc: Optional[datetime] = None,
         record_access: bool = True,
         history: Optional[Sequence[dict[str, str]]] = None,
+        people_told: Sequence[str] = (),
     ) -> RetrievalResult:
-        """Retrieve, rank, and format relevant active personal & longitudinal memories."""
+        """Retrieve, rank, and format relevant active personal & longitudinal memories.
+
+        ``people_told`` are ids of people the message itself explains, as in "aku punya teman
+        namanya Cinta". Asking which Cinta is meant would then make no sense.
+        """
         cleaned = (user_message or "").strip()
         if not cleaned:
             return RetrievalResult(
@@ -724,7 +754,7 @@ class MemoryRetriever:
                 ambiguous_candidates,
                 clarification_hint,
                 sensitive_used,
-            ) = self._build_longitudinal_lines(query=cleaned, history=history)
+            ) = self._build_longitudinal_lines(query=cleaned, history=history, people_told=people_told)
         except Exception as exc:
             logger.debug("Longitudinal memory retrieval skipped safely: %s", exc)
 

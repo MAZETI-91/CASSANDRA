@@ -1948,6 +1948,7 @@ class MemoryManager:
                     """,
                     (str(uuid.uuid4()), row["episode_id"], reason, now),
                 )
+        undone += self.longitudinal.take_back_about_people(request_id)
         logger.info("Retracted %d records of a message typed by someone else.", undone)
         return undone
 

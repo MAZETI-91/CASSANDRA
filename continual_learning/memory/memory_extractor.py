@@ -31,6 +31,7 @@ from continual_learning.memory.memory_manager import (
     MemorySaveOutcome,
 )
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryPolicy
+from continual_learning.memory.person_extractor import PersonExtractor, brief_of
 from continual_learning.user_profiles import name_tokens
 from core.attribution import (
     ClauseSubject,
@@ -40,6 +41,7 @@ from core.attribution import (
     find_clause_subject,
     split_by_subject,
 )
+from core.person_briefing import PeopleTold
 from core.social_profile import AVOIDED, LIKED, read_style_statements, values_to_store
 
 logger = logging.getLogger(__name__)
@@ -416,157 +418,6 @@ _SENSITIVE_ADDRESS_EXTRACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-_RELATIONSHIP_TRANSITION_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
-    (
-        re.compile(
-            r"\b(?i:aku|saya|gue)\s+(?i:sama|dan|dengan)\s+([A-Z][a-zA-Z'\-]{1,22})\s+"
-            r"(?i:sudah|udah|baru(?:\s+saja)?)\s+(?i:putus)\b",
-        ),
-        "ex_partner",
-        "ended",
-        "Hubungan berakhir (putus)",
-    ),
-    (
-        re.compile(
-            r"\b(?i:aku|saya|gue)\s+(?i:sudah|udah|baru(?:\s+saja)?)\s+(?i:putus)\s+(?i:sama|dari|dengan)\s+"
-            r"([A-Z][a-zA-Z'\-]{1,22})\b",
-        ),
-        "ex_partner",
-        "ended",
-        "Hubungan berakhir (putus)",
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][a-zA-Z'\-]{1,22})\s+(?i:sekarang\s+)?(?i:sudah|udah)\s+(?i:jadi\s+)?(?i:mantan(?:ku|\s+(?:saya|aku))?)\b",
-        ),
-        "ex_partner",
-        "ended",
-        "Sekarang menjadi mantan pasangan",
-    ),
-    (
-        re.compile(
-            r"\b(?i:aku|saya|gue)\s+(?i:baru\s+|sudah\s+|udah\s+)?(?i:jadian)\s+(?i:sama|dengan)\s+([A-Z][a-zA-Z'\-]{1,22})\b",
-        ),
-        "partner",
-        "active",
-        "Mulai berpacaran",
-    ),
-)
-
-_PERSON_ROLE_BEFORE_NAME_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[str]], ...] = (
-    (re.compile(r"\b(?i:(?:nama\s+)?mantan(?:\s+pacar)?(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah|\s+itu)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "ex_partner", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?(?:pacar|pasangan)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah|\s+itu)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
-    (re.compile(r"\b(?i:(?:punya\s+pacar|pacar)\s+namanya)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
-    (re.compile(r"\b(?i:my\s+(?:partner|girlfriend|boyfriend)(?:'s\s+name)?\s+is)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?(?:ibu|mama|bunda)(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "mother", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?(?:ayah|bapak|papa)(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "father", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?(?:kakak|adik|adek)(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "sibling", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?sahabat(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "best_friend", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?teman\s+(?:kampus|kuliah|sekelas|kelas)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "classmate", "teman kampus"),
-    (re.compile(r"\b(?i:(?:nama\s+)?(?:rekan\s+kerja|teman\s+(?:kerja|kantor))(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "colleague", "rekan kerja"),
-    (re.compile(r"\b(?i:(?:nama\s+)?(?:teman|temen)(?:ku|\s+(?:saya|aku|gue))(?:\s+namanya|\s+bernama|\s+adalah)?)\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "friend", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?dosen(?:\s+pembimbing)?(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+((?:(?:Pak|Bu|Prof\.?)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "lecturer", None),
-    (re.compile(r"\b(?i:(?:nama\s+)?mentor(?:ku|\s+(?:saya|aku))(?:\s+namanya|\s+adalah)?)\s+((?:(?:Mas|Mbak|Pak|Bu)\s+)?[A-Z][a-zA-Z'\-]{1,22})\b"), "mentor", None),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:mantan)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "ex_partner", None),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:pacar|pasangan)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "partner", None),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:kakak|adik|adek)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "sibling", None),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?sahabat(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "best_friend", None),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:teman|temen)\s+(?:kampus|kuliah|sekelas|kelas)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "classmate", "teman kampus"),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:rekan\s+kerja|(?:teman|temen)\s+(?:kerja|kantor))(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "colleague", "rekan kerja"),
-    (re.compile(r"\b(?i:punya\s+(?:seorang\s+)?(?:teman|temen)(?:\s+(?:baik|dekat|lama))?\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "friend", None),
-    (re.compile(r"\b(?i:punya\s+kenalan\s*,?\s+(?:yang\s+)?(?:namanya|bernama))\s+([A-Z][a-zA-Z'\-]{1,22})\b"), "acquaintance", None),
-)
-
-_PERSON_NAME_BEFORE_ROLE_PATTERNS: tuple[tuple[re.Pattern[str], str, Optional[str]], ...] = (
-    (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:mantan(?:\s+pacar)?(?:ku|\s+(?:saya|aku|gue)))\b"), "ex_partner", None),
-    (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:(?:pacar|pasangan)(?:ku|\s+(?:saya|aku|gue)))\b"), "partner", None),
-    (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:teman\s+(?:kampus|kuliah|sekelas|kelas)(?:ku|\s+(?:saya|aku|gue))?)\b"), "classmate", "teman kampus"),
-    (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:(?:rekan\s+kerja|teman\s+(?:kerja|kantor))(?:ku|\s+(?:saya|aku|gue))?)\b"), "colleague", "rekan kerja"),
-    (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:sahabat(?:ku|\s+(?:saya|aku|gue)))\b"), "best_friend", None),
-    (re.compile(r"\b([A-Z][a-zA-Z'\-]{1,22})\s*(?:,\s*|\s+(?i:itu|adalah)\s+)?(?i:(?:teman|temen)(?:ku|\s+(?:saya|aku|gue)))\b"), "friend", None),
-)
-
-# Explicit pair-alias patterns: (pattern, target_first_bool, set_preferred_bool)
-# e.g., "Cinta itu aku panggil Cici", "Aku biasa manggil Cinta Cici", "Cici itu panggilan untuk Cinta"
-_PERSON_EXPLICIT_PAIR_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], bool, bool], ...] = (
-    (
-        re.compile(
-            r"\b([A-Z][a-zA-Z'\-]{1,22})\s+(?i:(?:itu\s+)?(?:biasa|sering)?\s*(?:aku|saya|gue|ku)?\s*(?:panggil|manggil|kupanggil|manggilnya|panggilnya|dipanggil)(?:\s+(?:dengan|sebagai|itu))?)\s+"
-            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
-        ),
-        True,
-        True,
-    ),
-    (
-        re.compile(
-            r"\b(?i:(?:aku|saya|gue)\s+(?:biasa|sering|suka)?\s*(?:panggil|manggil))\s+"
-            r"([A-Z][a-zA-Z'\-]{1,22})\s+(?i:(?:itu|dengan|sebagai|jadi)?\s*)?"
-            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
-        ),
-        True,
-        True,
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][a-zA-Z'\-]{1,20})\s+(?i:(?:itu|adalah)\s+(?:nama\s+)?panggilan(?:\s+(?:untuk|buat|dari|nya))?)\s+"
-            r"([A-Z][a-zA-Z'\-]{1,22})\b"
-        ),
-        False,
-        True,
-    ),
-    (
-        re.compile(
-            r"\b([A-Z][a-zA-Z'\-]{1,22})\s+(?i:(?:dan|sama)\s+)([A-Z][a-zA-Z'\-]{1,22})\s+"
-            r"(?i:(?:itu\s+|adalah\s+)?orang\s+yang\s+sama)\b"
-        ),
-        True,
-        False,
-    ),
-)
-
-# Inline / anaphoric alias patterns: (pattern, sets_preferred_reference_bool)
-_PERSON_ALIAS_PATTERNS: tuple[tuple[re.Pattern[str], bool], ...] = (
-    (  # "namanya Cinta, biasa aku panggil Cici"; "aku panggil Budi" alone may be calling out to Budi
-        re.compile(
-            r"\b(?i:namanya|bernama)\s+[A-Z][a-zA-Z'\-]{1,22}\s*,?\s*"
-            r"(?i:(?:tapi|dan|yang)\s+)?(?i:(?:biasa(?:nya)?|sering|suka)\s+)?"
-            r"(?i:(?:aku|saya|gue)\s+(?:(?:biasa|sering|suka)\s+)?(?:manggil|panggil)(?:nya|\s+dia)?|dipanggil)\s+"
-            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
-        ),
-        True,
-    ),
-    (
-        re.compile(
-            r"\b(?i:(?:aku|saya|gue)\s+(?:biasa|sering|suka)?\s*(?:manggil|panggil)\s+(?:dia|orangnya|beliau|nya)|"
-            r"(?:aku|saya|gue)\s+(?:biasa|sering)?\s*(?:manggilnya|panggilnya)|"
-            r"kupanggil|"
-            r"biasa\s+(?:aku|saya|gue)\s+(?:manggil|panggil)\s+dia|"
-            r"i\s+(?:usually\s+)?call\s+(?:him|her|them))\s+"
-            r"(?i:(?:dengan|itu)\s+)?[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
-        ),
-        True,
-    ),
-    (
-        re.compile(
-            r"\b(?i:(?:nama\s+)?panggilannya(?:\s+adalah|\s+itu)?|biasa\s+dipanggil|sering\s+dipanggil|dipanggil(?:\s+nya)?)\s+"
-            r"[\"'`“”]?([A-Z][a-zA-Z'\-]{1,20})[\"'`“”]?\b"
-        ),
-        True,
-    ),
-)
-
-# Explicit alias correction patterns: "bukan Cici, panggilannya Caca" / "panggilan Cinta bukan Cici tapi Caca"
-_PERSON_ALIAS_CORRECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"\b(?i:(?:nama\s+)?panggilan(?:nya|\s+[A-Z][a-zA-Z'\-]{1,22})?\s+bukan)\s+([A-Z][a-zA-Z'\-]{1,20})"
-        r"\s*(?:,?\s*(?i:tapi|tetapi|melainkan|sebenarnya)\s+)([A-Z][a-zA-Z'\-]{1,20})\b"
-    ),
-    re.compile(
-        r"\b(?i:bukan)\s+([A-Z][a-zA-Z'\-]{1,20})\s*,\s*(?i:(?:nama\s+)?panggilannya|(?:aku|saya|gue)\s+(?:biasa\s+)?(?:manggil|panggil)(?:nya|\s+dia))\s+"
-        r"([A-Z][a-zA-Z'\-]{1,20})\b"
-    ),
-)
-
 _STORY_CORRECTION_RE = re.compile(
     r"\b(?:bukan\s+(?:soal|tentang|karena)\s+([^,.!?]{2,60})\s*,?\s*(?:tapi|tetapi|melainkan|sebenarnya(?:\s+(?:soal|tentang|karena))?)\s+([^.!?\n]{3,140})"
     r"|sebenarnya\s+(?:itu\s+)?(?:soal|tentang)\s+([^.!?\n]{3,140}))",
@@ -935,6 +786,7 @@ class MemoryExtractor:
         self._policy = policy or manager.policy
         self._min_confidence = max(0.0, min(1.0, float(min_confidence)))
         self._llm_extract_fn = llm_extract_fn
+        self.people = PersonExtractor(manager)
 
     def extract_candidates(
         self,
@@ -1632,226 +1484,27 @@ class MemoryExtractor:
                             logger.info("Sensitive record skipped safely: %s", exc)
                     break
 
-        # 2. People & Relationship extraction (transitions, explicit introductions, aliases)
-        touched_people = []
-        touched_ids: set[str] = set()
-
-        def _valid_third_party_name(raw_name: str) -> bool:
-            cleaned = _clean_phrase(raw_name, max_len=50)
-            if len(cleaned) < 2:
-                return False
-            low_tokens = [t.lower() for t in cleaned.split()]
-            if not low_tokens or low_tokens[-1] in _NAME_BLACKLIST:
-                return False
-            if "cassandra" in low_tokens:
-                return False
-            return True
-
-        own_names = {n.lower() for n in self._manager.active_profile.known_names}
+        # 2. People: who they are to the user, and every name they go by
         now_dt = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
-
-        # Build synthetic recent-turn history for multi-turn pronoun & alias resolution
-        recent_history: list[dict[str, str]] = [
-            {"role": "user", "content": str(m)}
-            for m in (recent_user_messages or ())
-            if str(m or "").strip() and str(m).strip() != text
-        ]
-
-        # Extract any inline alias hints ("Aku biasa manggil dia Cici", "biasa dipanggil Din")
-        inline_aliases: list[tuple[str, bool]] = []
-        seen_inline_norms: set[str] = set()
-        for a_pat, sets_pref in _PERSON_ALIAS_PATTERNS:
-            for am in a_pat.finditer(text):
-                alias_cand = _clean_phrase(am.group(1), max_len=30)
-                if _valid_third_party_name(alias_cand) and alias_cand.lower() not in seen_inline_norms:
-                    seen_inline_norms.add(alias_cand.lower())
-                    inline_aliases.append((alias_cand, sets_pref))
-
-        # 2A-0. Explicit alias correction ("Panggilan X bukan Y, tapi Z" / "Bukan Y, panggilannya Z")
-        for corr_pat in _PERSON_ALIAS_CORRECTION_PATTERNS:
-            cm = corr_pat.search(text)
-            if cm:
-                wrong_alias = _clean_phrase(cm.group(1), max_len=30)
-                right_alias = _clean_phrase(cm.group(2), max_len=30)
-                if _valid_third_party_name(wrong_alias) and _valid_third_party_name(right_alias):
-                    res_corr = store.resolve_person_references(text, history=recent_history)
-                    target_corr = res_corr.matched_people[0] if len(res_corr.matched_people) == 1 else None
-                    if target_corr is None:
-                        # Try resolving directly by the wrong alias
-                        res_wrong = store.resolve_person_references(wrong_alias)
-                        if len(res_wrong.matched_people) == 1:
-                            target_corr = res_wrong.matched_people[0]
-                    if target_corr is not None:
-                        try:
-                            store.remove_person_alias(target_corr.person_id, wrong_alias)
-                            updated_p = store.add_person_alias(
-                                target_corr.person_id,
-                                right_alias,
-                                set_as_preferred=True,
-                                source="explicit_user_alias_correction",
-                                source_request_id=source_request_id,
-                            )
-                            if updated_p.person_id not in touched_ids:
-                                touched_ids.add(updated_p.person_id)
-                                touched_people.append(updated_p)
-                                people_count += 1
-                        except Exception as exc:
-                            logger.debug("Alias correction skipped: %s", exc)
-                break
-
-        # 2A. Relationship transitions ("aku sama Nabila sudah putus")
-        for pat, new_rel, new_status, note in _RELATIONSHIP_TRANSITION_PATTERNS:
-            for m in pat.finditer(text):
-                nm = _clean_phrase(m.group(1), max_len=50)
-                if _valid_third_party_name(nm):
-                    try:
-                        p, _act = store.upsert_person(
-                            canonical_name=nm,
-                            relationship_to_user=new_rel,
-                            relationship_status=new_status,
-                            context_note=note,
-                            source_request_id=source_request_id,
-                            confidence=0.92,
-                            now_utc=now_utc,
-                        )
-                        if p.person_id not in touched_ids:
-                            touched_ids.add(p.person_id)
-                            touched_people.append(p)
-                            people_count += 1
-                    except Exception as exc:
-                        logger.debug("Person transition skipped: %s", exc)
-
-        # 2B. Explicit role + name introductions
-        for pattern_group in (_PERSON_ROLE_BEFORE_NAME_PATTERNS, _PERSON_NAME_BEFORE_ROLE_PATTERNS):
-            for pat, rel, disamb in pattern_group:
-                for m in pat.finditer(text):
-                    nm = _clean_phrase(m.group(1), max_len=50)
-                    if not _valid_third_party_name(nm):
-                        continue
-                    # "Aku Cici pacarnya Aris": the active user is not a third party
-                    if pattern_group is _PERSON_NAME_BEFORE_ROLE_PATTERNS and nm.lower() in own_names:
-                        continue
-                    aliases_for_person = [
-                        a for a, _sp in inline_aliases if a.lower() != nm.lower()
-                    ]
-                    pref_ref = next(
-                        (a for a, sp in inline_aliases if sp and a.lower() != nm.lower()),
-                        None,
-                    )
-                    try:
-                        p, _act = store.upsert_person(
-                            canonical_name=nm,
-                            relationship_to_user=rel,
-                            aliases=aliases_for_person,
-                            preferred_reference=pref_ref,
-                            alias_source="explicit_user_alias",
-                            relationship_status="ended" if rel == "ex_partner" else "active",
-                            disambiguator=disamb,
-                            source_request_id=source_request_id,
-                            confidence=0.88,
-                            now_utc=now_utc,
-                        )
-                        if p.person_id not in touched_ids:
-                            touched_ids.add(p.person_id)
-                            touched_people.append(p)
-                            people_count += 1
-                    except Exception as exc:
-                        logger.debug("Person introduction skipped: %s", exc)
-
-        # 2B-2. Explicit pair-alias statements ("Cinta itu aku panggil Cici", "Cinta dan Cici itu orang yang sama")
-        for pair_pat, target_first, sets_pref in _PERSON_EXPLICIT_PAIR_ALIAS_PATTERNS:
-            for pm in pair_pat.finditer(text):
-                name_a = _clean_phrase(pm.group(1), max_len=40)
-                name_b = _clean_phrase(pm.group(2), max_len=40)
-                if not (_valid_third_party_name(name_a) and _valid_third_party_name(name_b)):
-                    continue
-                if name_a.lower() == name_b.lower() or own_names & {name_a.lower(), name_b.lower()}:
-                    continue
-                target_nm = name_a if target_first else name_b
-                alias_nm = name_b if target_first else name_a
-                res_t = store.resolve_person_references(target_nm)
-                res_a = store.resolve_person_references(alias_nm)
-                # If both already exist as separate active records, merge non-destructively!
-                if (
-                    len(res_t.matched_people) == 1
-                    and len(res_a.matched_people) == 1
-                    and res_t.matched_people[0].person_id != res_a.matched_people[0].person_id
-                ):
-                    try:
-                        merged = store.merge_people(
-                            res_t.matched_people[0].person_id,
-                            res_a.matched_people[0].person_id,
-                        )
-                        if sets_pref:
-                            merged = store.set_preferred_reference(
-                                merged.person_id,
-                                alias_nm,
-                                source="explicit_user_alias",
-                                source_request_id=source_request_id,
-                            )
-                        if merged.person_id not in touched_ids:
-                            touched_ids.add(merged.person_id)
-                            touched_people.append(merged)
-                            people_count += 1
-                    except Exception as exc:
-                        logger.debug("Pair alias merge skipped: %s", exc)
-                elif len(res_t.matched_people) == 1:
-                    try:
-                        updated_p = store.add_person_alias(
-                            res_t.matched_people[0].person_id,
-                            alias_nm,
-                            set_as_preferred=sets_pref,
-                            source="explicit_user_alias",
-                            source_request_id=source_request_id,
-                        )
-                        if updated_p.person_id not in touched_ids:
-                            touched_ids.add(updated_p.person_id)
-                            touched_people.append(updated_p)
-                            people_count += 1
-                    except Exception as exc:
-                        logger.debug("Pair alias link skipped: %s", exc)
-                elif len(res_a.matched_people) == 1:
-                    try:
-                        updated_p = store.add_person_alias(
-                            res_a.matched_people[0].person_id,
-                            target_nm,
-                            set_as_preferred=False,
-                            source="explicit_user_alias",
-                            source_request_id=source_request_id,
-                        )
-                        if updated_p.person_id not in touched_ids:
-                            touched_ids.add(updated_p.person_id)
-                            touched_people.append(updated_p)
-                            people_count += 1
-                    except Exception as exc:
-                        logger.debug("Reverse pair alias link skipped: %s", exc)
-
-        # 2C. If inline/anaphoric alias was stated ("Aku biasa manggil dia Cici") for a known person
-        if inline_aliases and not touched_people:
-            resolved = store.resolve_person_references(text, history=recent_history)
-            if len(resolved.matched_people) == 1 and not resolved.ambiguous:
-                target_p = resolved.matched_people[0]
-                for alias_val, sets_pref in inline_aliases:
-                    if alias_val.lower() != target_p.canonical_name.lower():
-                        try:
-                            target_p = store.add_person_alias(
-                                target_p.person_id,
-                                alias_val,
-                                set_as_preferred=sets_pref,
-                                source="explicit_user_alias",
-                                source_request_id=source_request_id,
-                            )
-                            if target_p.person_id not in touched_ids:
-                                touched_ids.add(target_p.person_id)
-                                touched_people.append(target_p)
-                                people_count += 1
-                        except Exception as exc:
-                            logger.debug("Inline alias update skipped: %s", exc)
+        touched_people = self.people.learn(
+            text,
+            recent_user_messages=recent_user_messages,
+            source_request_id=source_request_id,
+            now_utc=now_utc,
+        )
+        people_count = max(len(touched_people), len(self.people.last_written_ids))
 
         # Resolve existing people mentioned in this message (with multi-turn history!) for episode/thread linking
         linked_people = list(touched_people)
         if not linked_people:
-            resolved = store.resolve_person_references(text, history=recent_history)
+            resolved = store.resolve_person_references(
+                text,
+                history=[
+                    {"role": "user", "content": str(m)}
+                    for m in (recent_user_messages or ())
+                    if str(m or "").strip() and str(m).strip() != text
+                ],
+            )
             if resolved.matched_people and not resolved.ambiguous:
                 linked_people = list(resolved.matched_people)
         linked_pids = [p.person_id for p in linked_people]
@@ -1976,13 +1629,22 @@ class MemoryExtractor:
                         story_source_text = f"{story_source_text}. {meta_stripped}"
             meta["preceding_user_messages_recovered"] = recovered_count
             continuation_note = "Pengguna meminta menyimpan cerita ini untuk dilanjutkan pada sesi berikutnya."
-            # Also resolve people mentioned in recovered prior story context
+            # Also extract & link any people introduced in recovered prior story turns
+            if story_source_text != text:
+                touched_people = self.people.learn(
+                    story_source_text, source_request_id=source_request_id, now_utc=now_utc
+                )
+                people_count += len(touched_people)
+                if touched_people and not linked_people:
+                    linked_people = list(touched_people)
+                    linked_pids = [p.person_id for p in linked_people]
+                    linked_names = [p.effective_reference for p in linked_people]
             if not linked_people and story_source_text != text:
                 resolved_prev = store.resolve_person_references(story_source_text)
                 if resolved_prev.matched_people and not resolved_prev.ambiguous:
                     linked_people = list(resolved_prev.matched_people)
                     linked_pids = [p.person_id for p in linked_people]
-                    linked_names = [p.canonical_name for p in linked_people]
+                    linked_names = [p.effective_reference for p in linked_people]
 
         detected_topic: Optional[str] = None
         importance = "high" if explicit_story_save else "medium"
@@ -1995,12 +1657,16 @@ class MemoryExtractor:
                 sensitive_for_greeting = is_sens
                 break
 
+        # Who somebody is and what they are called belongs to their profile and makes no story
+        told_besides = self.people.without_attributes(story_source_text) if detected_topic is None else ""
+        tells_more = not self.people.is_only_about_attributes(story_source_text)
+
         # If a known person is discussed with substantial narrative (>= 8 words) even without keyword
-        if detected_topic is None and linked_people and len(story_source_text.split()) >= 8:
+        if detected_topic is None and linked_people and tells_more and len(story_source_text.split()) >= 8:
             has_story_verb = bool(
                 re.search(
                     r"\b(?:kemarin|tadi|barusan|minggu\s+lalu|chat|nelpon|ketemu|bilang|ngajak|minta|cerita|bikin|buat|kepikiran|kangen|kesel|kecewa|senang|bantu)\b",
-                    story_source_text,
+                    told_besides,
                     re.IGNORECASE,
                 )
             )
@@ -2012,8 +1678,9 @@ class MemoryExtractor:
         # Substantive first-person personal narrative (>= 14 words with experience/reflection cue)
         if (
             detected_topic is None
+            and tells_more
             and len(story_source_text.split()) >= 14
-            and _FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE.search(story_source_text)
+            and _FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE.search(told_besides)
         ):
             detected_topic = "personal_story"
 
@@ -2296,6 +1963,72 @@ class MemoryExtractor:
 
         return (people_count, episodes_count, threads_count, sensitive_count)
 
+    @staticmethod
+    def _is_rule_command(text: str) -> bool:
+        try:
+            from continual_learning.memory.interaction_rules import (
+                extract_interaction_rule_command,
+                extract_interaction_rule_delete_command,
+            )
+
+            return (
+                extract_interaction_rule_command(text) is not None
+                or extract_interaction_rule_delete_command(text) is not None
+            )
+        except Exception:
+            return False
+
+    def _speaker_is_unconfirmed(self, text: str) -> bool:
+        """The app settles who is talking before a message gets here. Other callers do not, so
+        a message that says "aku Cici" must not be stored as the active person's own.
+        """
+        from core.speaker_identity import names_someone_else
+
+        return self._manager.profile_context.speaker is None and names_someone_else(text, self._manager)
+
+    def learn_people(
+        self,
+        user_message: str,
+        *,
+        source_request_id: Optional[str] = None,
+        recent_user_messages: Sequence[str] = (),
+        keep: bool = True,
+        relationships_settled: bool = False,
+    ) -> PeopleTold:
+        """Take in what a message says about people, before it is answered.
+
+        The reply can then build on it, and nothing rests on the model remembering it.
+        ``process_turn`` reads the same message again afterwards, which changes nothing. With
+        ``keep=False``, or where this speaker's words are not stored, the result is the same
+        but only lasts for this reply.
+        """
+        text = (user_message or "").strip()
+        if (
+            self._is_rule_command(text)
+            or detect_explicit_story_forget_intent(text) is not None
+            or self._policy.contains_sensitive_or_prohibited_content(text) is not None
+        ):
+            return PeopleTold()
+        learned_ids: tuple[str, ...] = ()
+        if keep and self._manager.is_auto_memory_enabled() and not self._speaker_is_unconfirmed(text):
+            people = [
+                brief_of(p)
+                for p in self.people.learn(
+                    text,
+                    recent_user_messages=recent_user_messages,
+                    source_request_id=source_request_id,
+                    relationships_settled=relationships_settled,
+                )
+            ]
+            learned_ids = self.people.last_written_ids
+        else:
+            people = self.people.preview(text, recent_user_messages=recent_user_messages)
+        return PeopleTold(
+            tuple(people),
+            bool(people) and self.people.is_only_about_attributes(text),
+            learned_ids=learned_ids,
+        )
+
     def process_turn(
         self,
         *,
@@ -2315,25 +2048,13 @@ class MemoryExtractor:
         start_ts = time.perf_counter()
 
         # M5.3.4: Never misclassify explicit interaction-rule commands as personal_story!
-        try:
-            from continual_learning.memory.interaction_rules import (
-                extract_interaction_rule_command,
-                extract_interaction_rule_delete_command,
+        if self._is_rule_command(user_message):
+            return ExtractionBatchResult(
+                source_request_id=source_request_id,
+                status="no_candidates",
+                latency_ms=round((time.perf_counter() - start_ts) * 1000.0, 2),
+                write_state="committed",
             )
-
-            if (
-                extract_interaction_rule_command(user_message) is not None
-                or extract_interaction_rule_delete_command(user_message) is not None
-            ):
-                elapsed = (time.perf_counter() - start_ts) * 1000.0
-                return ExtractionBatchResult(
-                    source_request_id=source_request_id,
-                    status="no_candidates",
-                    latency_ms=round(elapsed, 2),
-                    write_state="committed",
-                )
-        except Exception:
-            pass
 
         # Speakers who did not agree to be remembered leave nothing behind.
         if not self._manager.persistence_allowed():
@@ -2346,13 +2067,7 @@ class MemoryExtractor:
                 explicit_save_reason="obrolan dengan pembicara ini tidak disimpan",
             )
 
-        # The app settles who is talking before a message gets here. Other callers do not, so
-        # a message that says "aku Cici" must not be stored as the active person's own.
-        from core.speaker_identity import names_someone_else
-
-        if self._manager.profile_context.speaker is None and names_someone_else(
-            user_message, self._manager
-        ):
+        if self._speaker_is_unconfirmed(user_message):
             return ExtractionBatchResult(
                 source_request_id=source_request_id,
                 status="skipped_identity_unconfirmed",

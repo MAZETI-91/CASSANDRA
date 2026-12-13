@@ -16,6 +16,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Sequence
 
 from core.backends.base_backend import (
@@ -59,6 +60,14 @@ from core.identity import (
     other_person_privacy_reply,
     sensitive_data_reply,
 )
+from core.person_briefing import (
+    PeopleTold,
+    PersonBrief,
+    acknowledge,
+    drop_answered_questions,
+    people_guidance,
+    spell_names,
+)
 from core.prompt_manager import PROMPT_VERSION, PromptManager
 from core.safety import SAFETY_POLICY_VERSION, RiskLevel, SafetyAction, SafetyGuard
 from core.social_profile import HOBBIES
@@ -67,6 +76,13 @@ from core.tool_orchestrator import ToolOrchestrator
 logger = logging.getLogger(__name__)
 
 _ECHO_TOK_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+
+def _recent_user_messages(history: Optional[Sequence[dict[str, str]]]) -> list[str]:
+    """What the user said last, as context for reading a message."""
+    return [
+        str(m.get("content", "")) for m in (history or []) if isinstance(m, dict) and m.get("role") == "user"
+    ][-4:]
 
 
 def _is_near_duplicate_of_last_assistant(
@@ -141,6 +157,7 @@ class InferenceResult:
     response_length_mode: Optional[str] = None
     interaction_style: Optional[str] = None
     question_strategy: Optional[str] = None
+    people_learned: int = 0  # only for replies without the model; the others are extracted later
 
 
 class InferenceEngine:
@@ -222,6 +239,8 @@ class InferenceEngine:
         self._max_memory_context_tokens = max(48, int(max_memory_context_tokens))
         self._conversation_state = ConversationStateTracker()
         self._drop_prompt_cache = False
+        # Request id and start of the last message that told something about people
+        self._learned_from: Optional[tuple[str, str]] = None
         self._inference_lock = threading.Lock()
 
     @property
@@ -703,12 +722,11 @@ class InferenceEngine:
         if manager is not None and hasattr(manager, "interaction_rule_engine"):
             manager.interaction_rule_engine.invalidate_cache()
 
-    def _read_user_preferences_and_familiarity(self) -> tuple[dict[str, str], bool]:
-        """The active person's own preferences, and whether CASSANDRA talked with them before."""
+    def _read_user_preferences(self) -> dict[str, str]:
+        """The active person's own preferences, and the names of the people they told about."""
         prefs: dict[str, str] = {}
-        has_known_history = False
         if self._memory_retriever is None or not hasattr(self._memory_retriever, "manager"):
-            return prefs, has_known_history
+            return prefs
         try:
             mgr = self._memory_retriever.manager
             for item in mgr.list_memories(category="preference", include_expired_sweep=False):
@@ -726,8 +744,19 @@ class InferenceEngine:
             if people:
                 names = [name for person in people for name in person.all_names]
                 prefs["_known_person_names"] = "|".join(dict.fromkeys(names))
-            has_known_history = bool(
-                people
+        except Exception as exc:
+            logger.debug("Could not read user conversation preferences safely: %s", exc)
+        return prefs
+
+    def _talked_before(self) -> bool:
+        """Whether CASSANDRA knows the active person from earlier conversations."""
+        if self._memory_retriever is None or not hasattr(self._memory_retriever, "manager"):
+            return False
+        try:
+            mgr = self._memory_retriever.manager
+            store = mgr.longitudinal
+            return bool(
+                store.list_people(status="active", limit=1)
                 or mgr.list_memories(include_expired_sweep=False, limit=1)
                 or store.list_episodes(status="non_deleted", limit=1)
                 or store.list_threads(status="all", limit=1)
@@ -737,8 +766,8 @@ class InferenceEngine:
                 )
             )
         except Exception as exc:
-            logger.debug("Could not read user conversation preferences safely: %s", exc)
-        return prefs, has_known_history
+            logger.debug("Could not read earlier conversations safely: %s", exc)
+            return False
 
     def _decide_conversation_strategy(
         self,
@@ -747,15 +776,113 @@ class InferenceEngine:
         history: Optional[Sequence[dict[str, str]]],
         retrieved_memories: Optional[Sequence[Any]] = None,
         may_ask: bool = True,
+        talked_before: Optional[bool] = None,
     ) -> ConversationStrategy:
-        user_prefs, has_known = self._read_user_preferences_and_familiarity()
         return self._conversation_controller.decide(
             cleaned_message,
             history=history,
-            user_preferences=user_prefs,
-            has_known_user_history=has_known,
+            user_preferences=self._read_user_preferences(),
+            has_known_user_history=self._talked_before() if talked_before is None else talked_before,
             retrieved_memories=retrieved_memories,
             may_ask=may_ask,
+        )
+
+    # ------------------------------------------------------------------
+    # People the user tells about
+    # ------------------------------------------------------------------
+
+    def _learn_about_people(
+        self,
+        message: str,
+        *,
+        history: Optional[Sequence[dict[str, str]]],
+        request_id: str,
+        keep: bool,
+    ) -> PeopleTold:
+        """Take in what the message says about people before it is answered."""
+        self._learned_from = None
+        manager = getattr(self._memory_retriever, "manager", None)
+        if manager is None:
+            return PeopleTold()
+        started_at = datetime.now(timezone.utc).isoformat()
+        try:
+            from continual_learning.memory.memory_extractor import MemoryExtractor
+
+            told = MemoryExtractor(manager).learn_people(
+                message,
+                source_request_id=request_id,
+                recent_user_messages=_recent_user_messages(history),
+                keep=keep,
+            )
+        except Exception as exc:
+            logger.warning("People in the message were not read: %s", type(exc).__name__)
+            return PeopleTold()
+        if (told.person_ids or told.learned_ids) and keep:
+            self._learned_from = (request_id, started_at)
+        return told
+
+    def take_back_unanswered(self) -> None:
+        """Undo what the last message told about people, because it never got a reply.
+
+        The chat drops such a message too: somebody else may have typed it, or it is sent again.
+        """
+        learned, self._learned_from = self._learned_from, None
+        if learned is not None and self._memory_retriever is not None:
+            request_id, started_at = learned
+            self._memory_retriever.manager.retract_turn(request_id, since=started_at)
+
+    def _people_in_talk(
+        self, told: PeopleTold, resolved_people: Sequence[Any]
+    ) -> tuple[list[PersonBrief], list[PersonBrief]]:
+        """Whom the reply is about, and who else it may name, with what is known about them."""
+        manager = getattr(self._memory_retriever, "manager", None)
+        if manager is None:
+            return list(told.people), []
+        try:
+            from continual_learning.memory.person_extractor import brief_of
+
+            known = {
+                p.person_id: brief_of(p) for p in manager.longitudinal.list_people(status="active", limit=50)
+            }
+        except Exception as exc:
+            logger.debug("Known people not read: %s", type(exc).__name__)
+            return list(told.people), []
+        meant = list(told.people)
+        if not meant:
+            ids = [getattr(p, "person_id", None) for p in resolved_people]
+            ids = ids or [self._conversation_state.active_third_party_id]
+            meant = [known[i] for i in ids if i in known]
+        meant_ids = {p.person_id for p in meant}
+        return meant, [p for i, p in known.items() if i not in meant_ids]
+
+    def _check_reply(
+        self,
+        raw_text: str,
+        *,
+        strategy: ConversationStrategy,
+        user_message: str,
+        resolved_people: Sequence[Any],
+        people: tuple[Sequence[PersonBrief], Sequence[PersonBrief]],
+        history: Optional[Sequence[dict[str, str]]],
+    ) -> str:
+        """The model's text after the checks that need no model.
+
+        Empty when it only asked about people for things the user told already.
+        """
+        text = sanitize_first_meeting_claims(
+            PromptManager.strip_markdown_markers(PromptManager.strip_residual_think_tags(raw_text)),
+            is_first_meeting=strategy.is_first_meeting,
+        )
+        meant, others = people
+        said = [user_message, *_recent_user_messages(history)]
+        text = spell_names(text, meant, said="\n".join([*said, *(n for p in others for n in p.names)]))
+        text = drop_answered_questions(text, meant, others)
+        return sanitize_assistant_experience_hallucinations(
+            enforce_singular_person_reference(
+                enforce_question_budget(text, max_questions=strategy.max_questions),
+                resolved_people=resolved_people,
+                user_message=user_message,
+            )
         )
 
     def generate_reply(
@@ -767,10 +894,12 @@ class InferenceEngine:
         max_new_tokens: Optional[int] = None,
         seed: Optional[int] = None,
         may_ask: bool = True,
+        keep_message: bool = True,
     ) -> InferenceResult:
         """Generate a safe local conversational response in Indonesian.
 
         ``may_ask=False`` keeps the reply free of questions, for when the app asks one next.
+        With ``keep_message=False`` nothing is stored from the message ("jangan bilang Aris").
         Must be called from a background thread (never directly on the Qt GUI thread).
         """
         cleaned_message = (user_message or "").strip()
@@ -916,6 +1045,14 @@ class InferenceEngine:
             if self._asks_for_locked_address(cleaned_message, identity):
                 return _local_result(sensitive_data_reply(identity.speaker), "speaker_privacy")
 
+        # 1.3 What the message says about people is stored before the reply, so that the model
+        # knows it and does not ask for it again
+        talked_before = self._talked_before()
+        told = self._learn_about_people(
+            cleaned_message, history=history, request_id=request_id, keep=keep_message
+        )
+        may_ask = may_ask and not told.needs_no_question
+
         # 1.5 Deterministic personal fact lookup from verified local SQLite memories
         if self._fact_resolver is not None:
             try:
@@ -976,6 +1113,7 @@ class InferenceEngine:
                     runtime_backend=runtime_backend,
                     runtime_version=runtime_version,
                     model_sha256=model_sha256,
+                    people_learned=len(told.learned_ids or told.person_ids) if keep_message else 0,
                 )
 
         # 1b. Priority 2 & 3 (M5.3.4 / M5.3.5): Persistent InteractionRuleEngine (Pre-Inference)
@@ -1219,6 +1357,8 @@ class InferenceEngine:
                     seed=seed,
                     identity=identity,
                     may_ask=may_ask,
+                    told=told,
+                    talked_before=talked_before,
                 )
                 if llama_result is not None:
                     return llama_result
@@ -1269,7 +1409,7 @@ class InferenceEngine:
 
             # 3. Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
             strategy = self._decide_conversation_strategy(
-                cleaned_message, history=history, may_ask=may_ask
+                cleaned_message, history=history, may_ask=may_ask, talked_before=talked_before
             )
             memory_context_block: Optional[str] = None
             retrieved_memory_ids: tuple[str, ...] = ()
@@ -1282,6 +1422,7 @@ class InferenceEngine:
                         max_context_tokens=self._max_memory_context_tokens,
                         tokenizer=tokenizer,
                         history=history,
+                        **({"people_told": told.person_ids} if told.person_ids else {}),
                     )
                     if retrieval.context_block:
                         memory_context_block = retrieval.context_block
@@ -1306,6 +1447,7 @@ class InferenceEngine:
                 allow_card=allow_state_card,
                 active_speaker=identity.speaker.name if identity else None,
             )
+            people_in_talk = self._people_in_talk(told, resolved_people_for_turn)
             effective_mem_tokens = (
                 max(self._max_memory_context_tokens, 500)
                 if (resolved_people_for_turn or (memory_context_block and "CONFIRMED_USER_FACTS:" in memory_context_block))
@@ -1318,7 +1460,9 @@ class InferenceEngine:
                 extra_safety_note=assessment.extra_system_instruction,
                 memory_context=memory_context_block,
                 max_memory_tokens=effective_mem_tokens,
-                conversation_guidance=strategy.instruction_block,
+                conversation_guidance="\n".join(
+                    filter(None, (strategy.instruction_block, people_guidance(told)))
+                ),
                 conversation_context=conv_context_card or None,
                 identity_block=identity.prompt_block if identity else None,
                 reply_language=strategy.reply_language,
@@ -1443,21 +1587,14 @@ class InferenceEngine:
                     new_tokens,
                     skip_special_tokens=True,
                 )
-                cleaned_reply = sanitize_assistant_experience_hallucinations(
-                    enforce_singular_person_reference(
-                        enforce_question_budget(
-                            sanitize_first_meeting_claims(
-                                PromptManager.strip_markdown_markers(
-                                    PromptManager.strip_residual_think_tags(str(raw_text))
-                                ),
-                                is_first_meeting=strategy.is_first_meeting,
-                            ),
-                            max_questions=strategy.max_questions,
-                        ),
-                        resolved_people=resolved_people_for_turn,
-                        user_message=cleaned_message,
-                    )
-                )
+                cleaned_reply = self._check_reply(
+                    str(raw_text),
+                    strategy=strategy,
+                    user_message=cleaned_message,
+                    resolved_people=resolved_people_for_turn,
+                    people=people_in_talk,
+                    history=history,
+                ) or acknowledge(people_in_talk[0])
 
                 # Guard against small-LLM in-context verbatim echoing of the prior assistant turn
                 if _is_near_duplicate_of_last_assistant(cleaned_reply, history):
@@ -1649,6 +1786,8 @@ class InferenceEngine:
         seed: Optional[int] = None,
         identity: Optional[ActiveIdentity] = None,
         may_ask: bool = True,
+        told: PeopleTold = PeopleTold(),
+        talked_before: Optional[bool] = None,
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
@@ -1744,7 +1883,7 @@ class InferenceEngine:
 
         # Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
         strategy = self._decide_conversation_strategy(
-            cleaned_message, history=history, may_ask=may_ask
+            cleaned_message, history=history, may_ask=may_ask, talked_before=talked_before
         )
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
@@ -1758,6 +1897,7 @@ class InferenceEngine:
                     max_context_tokens=self._max_memory_context_tokens,
                     tokenizer=None,
                     history=history,
+                    **({"people_told": told.person_ids} if told.person_ids else {}),
                 )
                 if retrieval.context_block:
                     memory_context_block = retrieval.context_block
@@ -1819,7 +1959,7 @@ class InferenceEngine:
                 ):
                     rp_list = getattr(retrieval, "resolved_people", ())
                     resolved_people_for_turn = rp_list
-                    if len(rp_list) == 1:
+                    if len(rp_list) == 1 and not told.people:
                         p0 = rp_list[0]
                         pref_ref = getattr(p0, "effective_reference", None) or getattr(p0, "canonical_name", "")
                         all_nms = getattr(p0, "all_names", (getattr(p0, "canonical_name", ""),))
@@ -1834,17 +1974,24 @@ class InferenceEngine:
                             "kata ganti tunggal \"dia\" bila sesuai, dan JANGAN PERNAH menyebut satu orang ini "
                             "sebagai \"mereka\". Jangan berulang kali mengumumkan bahwa kamu mengingat namanya."
                         )
-                    turn_guidance += (
-                        "\n- KONTINUITAS MEMORI LONGITUDINAL: Pesan pengguna terhubung dengan orang/cerita "
-                        "terverifikasi di REFERENSI DATA PENGGUNA. Tunjukkan bahwa kamu mengingat konteks "
-                        "sebelumnya secara natural (misalnya menyebut nama panggilan orang atau inti cerita sebelumnya "
-                        "secara singkat), jangan bertanya ulang siapa orang itu atau hal yang sudah dijelaskan. "
-                        "ATURAN AKURASI MEMORI: Pertahankan fakta PERSIS seperti yang tertulis di REFERENSI DATA PENGGUNA; "
-                        "JANGAN mengarang linimasa (seperti 'sejak lama' atau 'beberapa bulan'), "
-                        "JANGAN mengasumsikan perasaan yang tidak dinyatakan pengguna, "
-                        "JANGAN mengklaim masalah sudah selesai jika status masih aktif/belum selesai, "
-                        "dan JANGAN tertukar antara sudut pandang pengguna ('kamu/dirimu') dengan dirimu ('aku')."
-                    )
+                    # Somebody this very message introduced is nobody to remember yet
+                    known_before = [
+                        p for p in rp_list if getattr(p, "source_request_id", None) != request_id
+                    ]
+                    if not told.is_introduction and (
+                        known_before or getattr(retrieval, "retrieved_episodes", ())
+                    ):
+                        turn_guidance += (
+                            "\n- KONTINUITAS MEMORI LONGITUDINAL: Pesan pengguna terhubung dengan orang/cerita "
+                            "terverifikasi di REFERENSI DATA PENGGUNA. Tunjukkan bahwa kamu mengingat konteks "
+                            "sebelumnya secara natural (misalnya menyebut nama panggilan orang atau inti cerita sebelumnya "
+                            "secara singkat), jangan bertanya ulang siapa orang itu atau hal yang sudah dijelaskan. "
+                            "ATURAN AKURASI MEMORI: Pertahankan fakta PERSIS seperti yang tertulis di REFERENSI DATA PENGGUNA; "
+                            "JANGAN mengarang linimasa (seperti 'sejak lama' atau 'beberapa bulan'), "
+                            "JANGAN mengasumsikan perasaan yang tidak dinyatakan pengguna, "
+                            "JANGAN mengklaim masalah sudah selesai jika status masih aktif/belum selesai, "
+                            "dan JANGAN tertukar antara sudut pandang pengguna ('kamu/dirimu') dengan dirimu ('aku')."
+                        )
                 # Privacy-safe retrieval diagnostic trace (metadata only)
                 try:
                     from core.memory_diagnostics import emit_memory_trace_event
@@ -1869,6 +2016,9 @@ class InferenceEngine:
                     type(exc).__name__,
                     exc,
                 )
+
+        if told.people:
+            turn_guidance += f"\n{people_guidance(told)}"
 
         if re.search(r"\bpanggil\s+(?:aku|saya|gue)\b", cleaned_message, re.IGNORECASE):
             turn_guidance += (
@@ -1906,11 +2056,7 @@ class InferenceEngine:
                 is_story_dev = detect_story_development_intent(cleaned_message)
                 forget_target = detect_explicit_story_forget_intent(cleaned_message)
                 if is_explicit_save or is_story_dev or forget_target is not None:
-                    recent_user_msgs = [
-                        str(m.get("content", ""))
-                        for m in (history or [])
-                        if isinstance(m, dict) and m.get("role") == "user"
-                    ][-4:]
+                    recent_user_msgs = _recent_user_messages(history)
                     sync_extractor = MemoryExtractor(self._memory_retriever.manager)
                     sync_batch = sync_extractor.process_turn(
                         user_message=cleaned_message,
@@ -2012,11 +2158,12 @@ class InferenceEngine:
             allow_card=allow_state_card,
             active_speaker=identity.speaker.name if identity else None,
         )
-        if state_ambig_hint and "KLARIFIKASI AMBIGUITAS" not in turn_guidance:
+        if state_ambig_hint and "KLARIFIKASI AMBIGUITAS" not in turn_guidance and not told.people:
             turn_guidance += (
                 f"\n- PENTING (KLARIFIKASI AMBIGUITAS): {state_ambig_hint} "
                 "Tanyakan klarifikasi singkat tanpa menebak."
             )
+        people_in_talk = self._people_in_talk(told, resolved_people_for_turn)
 
         effective_mem_tokens = (
             max(self._max_memory_context_tokens, 500)
@@ -2117,26 +2264,27 @@ class InferenceEngine:
             else:
                 resp = llama.generate(req)
 
-            cleaned_reply = sanitize_assistant_experience_hallucinations(
-                enforce_singular_person_reference(
-                    enforce_question_budget(
-                        sanitize_first_meeting_claims(
-                            PromptManager.strip_markdown_markers(
-                                PromptManager.strip_residual_think_tags(resp.content)
-                            ),
-                            is_first_meeting=strategy.is_first_meeting,
-                        ),
-                        max_questions=strategy.max_questions,
-                    ),
-                    resolved_people=resolved_people_for_turn,
+            def _checked(text: str) -> str:
+                return self._check_reply(
+                    text,
+                    strategy=strategy,
                     user_message=cleaned_message,
+                    resolved_people=resolved_people_for_turn,
+                    people=people_in_talk,
+                    history=history,
                 )
-            )
 
-            # Guard against verbatim echo of the immediately preceding assistant turn
-            if _is_near_duplicate_of_last_assistant(cleaned_reply, history):
+            cleaned_reply = _checked(resp.content)
+
+            # Guard against verbatim echo of the immediately preceding assistant turn, and
+            # against a reply that only asked for what the user told already
+            only_asked_again = bool(people_in_talk[0] and resp.content.strip()) and not cleaned_reply
+            if only_asked_again or _is_near_duplicate_of_last_assistant(cleaned_reply, history):
                 logger.info(
-                    "Detected near-duplicate of prior assistant turn on llama.cpp (req=%s); regenerating.",
+                    "%s on llama.cpp (req=%s); regenerating.",
+                    "Reply only asked for known details"
+                    if only_asked_again
+                    else "Detected near-duplicate of prior assistant turn",
                     request_id[:8],
                 )
                 retry_built = self._prompt_manager.build_prompt(
@@ -2165,24 +2313,12 @@ class InferenceEngine:
                     thinking_disabled=not self._enable_thinking,
                 )
                 retry_resp = llama.generate(retry_req)
-                retry_text = sanitize_assistant_experience_hallucinations(
-                    enforce_singular_person_reference(
-                        enforce_question_budget(
-                            sanitize_first_meeting_claims(
-                                PromptManager.strip_markdown_markers(
-                                    PromptManager.strip_residual_think_tags(retry_resp.content)
-                                ),
-                                is_first_meeting=strategy.is_first_meeting,
-                            ),
-                            max_questions=strategy.max_questions,
-                        ),
-                        resolved_people=resolved_people_for_turn,
-                        user_message=cleaned_message,
-                    )
-                )
+                retry_text = _checked(retry_resp.content)
                 if retry_text:
                     cleaned_reply = retry_text
                     resp = retry_resp
+                elif only_asked_again:
+                    cleaned_reply = acknowledge(people_in_talk[0])
 
             if identity is not None:
                 cleaned_reply = identity.clean_reply(

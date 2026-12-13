@@ -140,7 +140,10 @@ class SpeakerSessionManager(QObject):
         if identified:
             self._profiles.prune_visits()
         speaker = self.speaker if identified else self._speakers.start_unidentified()
-        return self._switch_to(speaker)
+        session = self._switch_to(speaker)
+        if identified:
+            self._controller.connect_stories()
+        return session
 
     def _switch_to(
         self,
@@ -283,7 +286,9 @@ class SpeakerSessionManager(QObject):
         if isinstance(update, ExtractionBatchResult):
             if update.total_persisted > 0:
                 self._last_stored_request = update.source_request_id
-        elif isinstance(update, dict) and update.get("source") == "interaction_rule_saved":
+        elif isinstance(update, dict) and update.get("source") in (
+            "interaction_rule_saved", "people_learned",
+        ):
             self._last_stored_request = update.get("request_id")
         self._refresh_speaker()  # the owner may just have given their name
 
@@ -363,6 +368,7 @@ class SpeakerSessionManager(QObject):
         )
         if reply is not None:
             self._last_turn = None  # a correction after this is not about an older message
+            self._controller.learn_people(message)
         return reply
 
     # ------------------------------------------------------------------

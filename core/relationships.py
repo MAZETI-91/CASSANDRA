@@ -29,7 +29,7 @@ _WORDS: tuple[tuple[str, str], ...] = (
     (r"mentor|pembimbing", "mentor"),
     (r"kenalan|tetangga", "acquaintance"),
 )
-_RELATION = "|".join(pattern for pattern, _ in _WORDS)
+RELATION_WORDS = "|".join(pattern for pattern, _ in _WORDS)
 
 # "Aris itu kakakku" makes the speaker the other half of the pair
 _INVERSE = {
@@ -111,11 +111,11 @@ def read_claim(text: str, *, owner_names: Sequence[str]) -> Optional[Relationshi
     patterns = (
         # "aku (Cici,) pacarnya Aris", "aku dan Cici" must not match
         rf"\b{_ME}\s+(?:(?!(?:dan|sama|sayang|suka)\b)[\w'\-]+(?:\s+[\w'\-]+){{0,3}}?\s*,\s*|(?-i:[A-Z][\w'\-]+)\s+)?"
-        rf"{_FILLER}(?P<not>{_NOT}\s+)?{_FILLER}(?P<rel>{_RELATION})(?:nya|\s+dari)?\s+{owner}",
-        rf"^\s*(?P<not>{_NOT}\s+)?(?P<rel>{_RELATION})nya\s+{owner}\s*(?:$|[.,!])",
+        rf"{_FILLER}(?P<not>{_NOT}\s+)?{_FILLER}(?P<rel>{RELATION_WORDS})(?:nya|\s+dari)?\s+{owner}",
+        rf"^\s*(?P<not>{_NOT}\s+)?(?P<rel>{RELATION_WORDS})nya\s+{owner}\s*(?:$|[.,!])",
     )
     inverse = (
-        rf"\b{owner}\s+{_FILLER}(?P<not>{_NOT}\s+)?(?P<rel>{_RELATION})(?:ku|\s+{_ME})\b",
+        rf"\b{owner}\s+{_FILLER}(?P<not>{_NOT}\s+)?(?P<rel>{RELATION_WORDS})(?:ku|\s+{_ME})\b",
     )
     together = (
         rf"\b{_ME}\s+(?:sama|dan|dengan|ama)\s+{owner}\s+{_FILLER}(?P<not>{_NOT}\s+)?{_FILLER}"
@@ -163,7 +163,7 @@ class OwnerStatement:
     ended: bool = False
 
 
-_MINE = rf"(?P<rel>{_RELATION})(?:ku|\s+{_ME})\b"
+_MINE = rf"(?P<rel>{RELATION_WORDS})(?:ku|\s+{_ME})\b"
 _NO_LONGER_RE = re.compile(
     rf"\b(?:{_NOT}|udah\s+nggak|udah\s+bukan|sudah\s+bukan|sudah\s+tidak)\s+(?:jadi\s+)?{_MINE}(?P<lagi>\s+lagi)?",
     re.IGNORECASE,
@@ -181,7 +181,7 @@ _WE_ARE_RE = re.compile(
     re.IGNORECASE,
 )
 _ONLY_RE = re.compile(
-    rf"\b(?:hanya|cuma|cuman|sekadar|sekedar)\s+(?P<rel>{_RELATION})(?:an)?(?:ku|\s+{_ME})?(?:\s+(?:biasa|aja|saja|kok))*(?=\s*(?:$|[,.!]))",
+    rf"\b(?:hanya|cuma|cuman|sekadar|sekedar)\s+(?P<rel>{RELATION_WORDS})(?:an)?(?:ku|\s+{_ME})?(?:\s+(?:biasa|aja|saja|kok))*(?=\s*(?:$|[,.!]))",
     re.IGNORECASE,
 )
 
@@ -219,7 +219,7 @@ def read_owner_statement(
                 clause, re.IGNORECASE,
             )
             i_am = re.search(
-                rf"\b{_ME}\s+{_FILLER}(?P<rel>{_RELATION})(?:nya)?\s+(?:{_any_of(names)})\b",
+                rf"\b{_ME}\s+{_FILLER}(?P<rel>{RELATION_WORDS})(?:nya)?\s+(?:{_any_of(names)})\b",
                 clause, re.IGNORECASE,
             )
             only = _ONLY_RE.search(clause) if named or subject_is_clear else None
