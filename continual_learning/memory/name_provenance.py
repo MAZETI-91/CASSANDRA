@@ -21,6 +21,7 @@ class InfoSource(str, Enum):
     SELF_INTRODUCTION = "SELF_INTRODUCTION"
     SPEAKER_STATEMENT = "SPEAKER_STATEMENT"  # a visitor, or an owner known only by a typed name
     MERGED_PROFILE = "MERGED_PROFILE"
+    RECONCILED_MEMORY = "RECONCILED_MEMORY"  # reconciled from historical thread/episode without direct owner proof
     UNKNOWN = "UNKNOWN"  # stored before sources were kept
 
     @property
@@ -37,6 +38,8 @@ _SOURCE_OF_LABEL = {
     "user_correction": InfoSource.OWNER_STATEMENT,
     "introduced_themself": InfoSource.SELF_INTRODUCTION,
     "merged_from_person": InfoSource.MERGED_PROFILE,
+    "historical_reconciliation": InfoSource.RECONCILED_MEMORY,
+    "reconciled_memory": InfoSource.RECONCILED_MEMORY,
     "user_manual_edit": InfoSource.OWNER_EDIT,
     "user_manual_ui": InfoSource.OWNER_EDIT,
 }

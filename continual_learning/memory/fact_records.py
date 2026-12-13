@@ -38,6 +38,7 @@ class PersonFact:
     confidence: float = 0.85
     status: str = "active"
     history: tuple[Mapping[str, Any], ...] = ()
+    reconciled_from: Optional[Mapping[str, Any]] = None
 
     @classmethod
     def of(cls, stored: Any) -> Optional["PersonFact"]:
@@ -66,6 +67,8 @@ class PersonFact:
         status = str(stored.get("status") or "active").strip() or "active"
         raw_hist = stored.get("history")
         history = tuple(dict(h) for h in raw_hist if isinstance(h, Mapping)) if isinstance(raw_hist, list) else ()
+        raw_rec = stored.get("reconciled_from")
+        reconciled_from = dict(raw_rec) if isinstance(raw_rec, Mapping) else None
         return cls(
             text=text,
             topic=topic,
@@ -78,6 +81,7 @@ class PersonFact:
             confidence=round(max(0.0, min(1.0, confidence)), 4),
             status=status,
             history=history,
+            reconciled_from=reconciled_from,
         )
 
     def stored(self) -> Any:
@@ -97,6 +101,8 @@ class PersonFact:
             fact["fact_value"] = self.fact_value or self.text
         if self.history:
             fact["history"] = [dict(h) for h in self.history[-MAX_FACT_HISTORY:]]
+        if self.reconciled_from:
+            fact["reconciled_from"] = dict(self.reconciled_from)
         if self.replaced:
             fact["replaced"] = dict(self.replaced)
         return fact
@@ -149,6 +155,7 @@ class PersonFacts:
         fact_key: str = "",
         fact_value: str = "",
         confidence: Optional[float] = None,
+        reconciled_from: Optional[Mapping[str, Any]] = None,
     ) -> bool:
         """Add a fact, or update the active fact for the same topic/key while preserving history.
 
@@ -174,6 +181,7 @@ class PersonFacts:
             fact_value=eff_val,
             confidence=eff_conf,
             status="active",
+            reconciled_from=dict(reconciled_from) if reconciled_from else None,
         )
         for index, known in enumerate(self._facts):
             if _same_slot(known, topic, eff_key):
@@ -207,6 +215,7 @@ class PersonFacts:
                     confidence=eff_conf,
                     status="active",
                     history=new_history,
+                    reconciled_from=dict(reconciled_from) if reconciled_from else None,
                 )
                 return True
         self._facts = [*self._facts, new][-MAX_FACTS:]

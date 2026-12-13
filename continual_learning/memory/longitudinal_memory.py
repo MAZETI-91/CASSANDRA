@@ -1283,6 +1283,95 @@ class LongitudinalMemoryStore:
                 return True
             return False
 
+    def note_reconciled_fact(
+        self,
+        person_id: str,
+        *,
+        text: str,
+        topic: str,
+        fact_key: str,
+        fact_value: str,
+        source: InfoSource,
+        source_request_id: Optional[str] = None,
+        told_at: Optional[str] = None,
+        confidence: float = 0.90,
+        reconciled_from: Optional[dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> str:
+        """Persist a single reconciled structured PersonFact inside an isolated SAVEPOINT.
+
+        Returns ``"created"``, ``"updated"``, or ``"duplicate"``.
+        """
+        self._mm.require_persistence()
+        cleaned = self._clean_fact(text)
+        if cleaned is None:
+            raise ValueError("Fakta tidak lolos filter kebijakan keamanan.")
+        now_iso = _utc_now_iso(now_utc)
+        eff_told_at = told_at or now_iso
+        with self._mm._transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            sp = "sp_reconcile_person_fact"
+            conn.execute(f"SAVEPOINT {sp}")
+            try:
+                row = conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"Person {person_id!r} not found.")
+                existing_person = self._row_to_person(row)
+                had_key = existing_person.get_fact(fact_key) is not None if fact_key else False
+                facts = PersonFacts(existing_person.facts)
+                wrote = facts.tell(
+                    cleaned,
+                    topic,
+                    source,
+                    source_request_id=source_request_id,
+                    at=eff_told_at,
+                    fact_key=fact_key,
+                    fact_value=fact_value,
+                    confidence=confidence,
+                    reconciled_from=reconciled_from,
+                )
+                if not wrote:
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    return "duplicate"
+                self._write_facts(conn, person_id, facts, now_iso)
+                updated = self._row_to_person(conn.execute(_SELECT_PERSON, (person_id,)).fetchone())
+                self._index_person_row(conn, updated)
+                conn.execute(f"RELEASE SAVEPOINT {sp}")
+                return "updated" if had_key else "created"
+            except Exception:
+                try:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def normalize_person_facts(
+        self,
+        person_id: str,
+        *,
+        now_utc: Optional[datetime] = None,
+    ) -> bool:
+        """Upgrade legacy PersonFact JSON entries in-place so canonical keys/values are persisted."""
+        self._mm.require_persistence()
+        now_iso = _utc_now_iso(now_utc)
+        with self._mm._transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(_SELECT_PERSON, (person_id,)).fetchone()
+            if row is None:
+                return False
+            raw_json = str(row["relevant_context_json"] or "[]")
+            person = self._row_to_person(row)
+            normalized_json = PersonFacts(person.facts).to_json()
+            if normalized_json == raw_json:
+                return False
+            self._write_facts(conn, person_id, PersonFacts(person.facts), now_iso)
+            updated = self._row_to_person(conn.execute(_SELECT_PERSON, (person_id,)).fetchone())
+            self._index_person_row(conn, updated)
+            return True
+
     @staticmethod
     def _write_facts(conn: sqlite3.Connection, person_id: str, facts: PersonFacts, now_iso: str) -> None:
         conn.execute(

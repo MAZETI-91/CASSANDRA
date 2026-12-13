@@ -318,7 +318,7 @@ _EDUCATION_INSTITUTION_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:aku|saya)\s+(?:kuliah|studi)\s+di\s+"
         r"([A-Za-z0-9][A-Za-z0-9\s.\-&']{1,60}?)"
-        r"(?=$|[,!?.;]|\s+(?:dan|serta|dengan|mengambil|ambil|jurusan|prodi|program\s+studi|semester|untuk|karena)\b)",
+        r"(?=$|[,!?.;]|\s+(?:dan|serta|dengan|mengambil|ambil|jurusan|prodi|program\s+studi|semester|untuk|karena|ada\s+info|oh\s+iya|btw)\b)",
         re.IGNORECASE,
     ),
     # "aku mahasiswa UDINUS", "Aku mahasiswa Universitas Dian Nuswantoro"
@@ -407,7 +407,8 @@ def _capitalize_first(text: str) -> str:
 
 
 def _normalize_projek_spelling(text: str) -> str:
-    return re.sub(r"\bprojek\b", "proyek", text, flags=re.IGNORECASE)
+    out = re.sub(r"\b(?:projek|proyek)2\b", "proyek-proyek", text, flags=re.IGNORECASE)
+    return re.sub(r"\bprojek\b", "proyek", out, flags=re.IGNORECASE)
 
 
 _EDUCATION_SEMESTER_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -508,7 +509,7 @@ _EXPERIENCE_ORG_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _EXPERIENCE_ROLE_NOUN_RE = re.compile(
-    r"\b(?:asisten|assistant|mentor|tutor|pengajar|instruktur|ketua|wakil|sekretaris|bendahara"
+    r"\b(?:asisten|asistensi|assis+tensi|assistant|mentor|tutor|pengajar|instruktur|ketua|wakil|sekretaris|bendahara"
     r"|koordinator|coordinator|anggota|member|staff|staf|panitia|engineer|developer|programmer"
     r"|designer|desainer|analis|analyst|peneliti|researcher|intern|trainee|moderator|leader|lead"
     r"|manager|manajer|admin|administrator|operator|kontributor|contributor|volunteer|relawan"
@@ -536,7 +537,7 @@ _EXPERIENCE_ROLE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _EXPERIENCE_ASISTEN_VERB_RE = re.compile(
-    r"^asisten\s+(?P<verb>mengajar|membimbing|mendampingi|melatih|praktikum|penelitian|riset)\s+(?P<target>.+)$",
+    r"^(?:asisten|asistensi|assis+tensi)\s+(?P<verb>mengajar|membimbing|mendampingi|melatih|praktikum|penelitian|riset)\s+(?P<target>.+)$",
     re.IGNORECASE,
 )
 
@@ -1548,7 +1549,10 @@ class MemoryExtractor:
                             and _is_valid_declarative_value(role_raw)
                             and _EXPERIENCE_ROLE_NOUN_RE.search(role_raw)
                         ):
-                            role_extracted = _capitalize_first(role_raw)
+                            role_norm = re.sub(
+                                r"^(?:asistensi|assis+tensi)\b", "asisten", role_raw, flags=re.IGNORECASE
+                            )
+                            role_extracted = _capitalize_first(role_norm)
                             role_key = (
                                 "experience.internship.role"
                                 if has_internship_ctx

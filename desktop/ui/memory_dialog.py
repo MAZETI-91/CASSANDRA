@@ -247,6 +247,7 @@ _SOURCE_DISPLAY: dict[InfoSource, str] = {
     InfoSource.SELF_INTRODUCTION: "dari perkenalan dia sendiri",
     InfoSource.SPEAKER_STATEMENT: "dari obrolan yang belum pasti siapa pembicaranya",
     InfoSource.MERGED_PROFILE: "dari catatan yang digabungkan",
+    InfoSource.RECONCILED_MEMORY: "hasil rekonsiliasi histori",
     InfoSource.UNKNOWN: "sumbernya tidak tercatat",
 }
 

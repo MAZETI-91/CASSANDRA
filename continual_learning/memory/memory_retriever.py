@@ -121,6 +121,39 @@ _KEY_LABELS_ID: dict[str, str] = {
     "preference.avoid_topics": "Topik yang dihindari pengguna",
 }
 
+_KEY_INTENT_BOOSTS: tuple[tuple[re.Pattern[str], tuple[str, ...], float], ...] = (
+    (
+        re.compile(r"\b(?:jurusan|prodi|program\s+studi|major|bidang\s+studi)\b", re.IGNORECASE),
+        ("education.major",),
+        0.45,
+    ),
+    (
+        re.compile(r"\b(?:kampus|universitas|univ|institusi|kuliah\s+di\s*mana)\b", re.IGNORECASE),
+        ("education.institution",),
+        0.45,
+    ),
+    (
+        re.compile(r"\bsemester\b", re.IGNORECASE),
+        ("education.current_semester",),
+        0.45,
+    ),
+    (
+        re.compile(r"\b(?:magang|internship|intern|program\s+magang)\b", re.IGNORECASE),
+        ("experience.internship.program",),
+        0.35,
+    ),
+    (
+        re.compile(r"\b(?:peran|posisi|role|jabatan|sebagai)\b", re.IGNORECASE),
+        ("experience.internship.role", "experience.role"),
+        0.42,
+    ),
+    (
+        re.compile(r"\b(?:tugas|tanggung\s+jawab|ngapain|hibah|aktivitas|kegiatan)\b", re.IGNORECASE),
+        ("experience.internship.responsibilities", "experience.responsibilities"),
+        0.40,
+    ),
+)
+
 _FULL_NAME_QUERY_RE = re.compile(
     r"\b(?:nama\s+lengkap|full\s+name|nama\s+resmi)\b",
     re.IGNORECASE,
@@ -383,6 +416,20 @@ class SQLiteFTS5RetrievalBackend:
                     candidates[item.memory_id] = (candidates[item.memory_id][0], score)
                 elif score > 0.0:
                     candidates[item.memory_id] = (item, score)
+
+            # Apply lightweight Indonesian-to-canonical-key affinity boost so queries like
+            # "jurusan apa?" or "peran magang apa?" surface the exact structured key cleanly.
+            boosted_keys: dict[str, float] = {}
+            for pat, target_keys, bonus in _KEY_INTENT_BOOSTS:
+                if pat.search(query):
+                    for tk in target_keys:
+                        boosted_keys[tk] = max(boosted_keys.get(tk, 0.0), bonus)
+            if boosted_keys:
+                for item in active_items:
+                    bonus = boosted_keys.get(item.memory_key.strip().lower(), 0.0)
+                    if bonus > 0.0:
+                        base_score = candidates[item.memory_id][1] if item.memory_id in candidates else 0.35
+                        candidates[item.memory_id] = (item, min(1.0, base_score + bonus))
 
         return list(candidates.values())
 
@@ -763,6 +810,22 @@ class MemoryRetriever:
                 (item, score)
                 for item, score in raw_candidates
                 if item.memory_key.strip().lower() != "profile.full_name"
+            ]
+
+        # Avoid wasting two top_k slots when profile.preferred_name and profile.name hold identical values
+        pref_vals = {
+            item.memory_value.strip().lower()
+            for item, _ in raw_candidates
+            if item.memory_key.strip().lower() == "profile.preferred_name"
+        }
+        if pref_vals:
+            raw_candidates = [
+                (item, score)
+                for item, score in raw_candidates
+                if not (
+                    item.memory_key.strip().lower() == "profile.name"
+                    and item.memory_value.strip().lower() in pref_vals
+                )
             ]
 
         ranked = self._ranker.rank(raw_candidates, top_k=k, now_utc=now_dt)
