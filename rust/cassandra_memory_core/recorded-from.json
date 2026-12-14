@@ -1,0 +1,60 @@
+{
+  "unit": "continual_learning/memory/lexical_scorer.py",
+  "files": 1,
+  "fingerprint": "cbf1e300508f3485",
+  "file_sha256": {
+    "continual_learning/memory/lexical_scorer.py": "e64db601dd8aa9be9f96a303269d347b646f1ebaf867fd7b88908932da42c64f"
+  },
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": true
+  },
+  "time_zone": {
+    "TZ": null
+  },
+  "locale": {
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LC_MESSAGES": null,
+    "LANG": null
+  },
+  "cases": 1509,
+  "cases_hash": "ab619a7268838b3c",
+  "coverage": {
+    "lines": 57,
+    "reached": 57,
+    "files": [
+      {
+        "file": "continual_learning/memory/lexical_scorer.py",
+        "lines": 57,
+        "reached": 57,
+        "missed": ""
+      }
+    ]
+  },
+  "generated": 1509,
+  "dropped": 0,
+  "inapplicable": 0,
+  "explored": [],
+  "sources": true,
+  "runtime": {
+    "program": "python",
+    "version": "Python 3.13.17"
+  },
+  "invocation": {
+    "args": [
+      "record",
+      "rust/cassandra_memory_core",
+      "--messages",
+      "--from-tests",
+      "--",
+      ".\\.venv\\Scripts\\python.exe",
+      "-m",
+      "pytest",
+      "tests\\test_rust_memory_backend.py"
+    ],
+    "cwd": "../.."
+  }
+}

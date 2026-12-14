@@ -5,6 +5,9 @@ Usage:
     python -m desktop.main --start-compact
     python -m desktop.main --auto-close-ms 1500
     python -m desktop.main --smoke-prompt "Halo CASSANDRA, aku sedikit lelah hari ini."
+
+The app opens straight into the device owner's conversation. Who is talking is worked out
+from the conversation itself, see ``desktop.speaker_sessions``.
 """
 
 from __future__ import annotations
@@ -16,10 +19,12 @@ import queue
 import sys
 import threading
 import uuid
+from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ContextManager, Optional, Sequence
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -30,7 +35,14 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMenu,
+    QMessageBox,
+    QSystemTrayIcon,
+    QWidget,
+)
 
 from continual_learning.dataset_builder import DatasetBuilder
 from continual_learning.experience_store import ExperienceStore, ExperienceStoreError
@@ -43,7 +55,12 @@ from continual_learning.memory.memory_manager import MemoryManager
 from continual_learning.memory.memory_policy import MemoryPolicy
 from continual_learning.memory.memory_ranker import MemoryRanker
 from continual_learning.memory.memory_retriever import MemoryRetriever
+from continual_learning.user_profiles import (
+    ConversationSession,
+    ProfileContext,
+)
 from core.adaptive_greeting import AdaptiveGreetingEngine
+from core.backends.llama_cpp_backend import LlamaCppBackend
 from core.inference import (
     InferenceCancelledError,
     InferenceEngine,
@@ -63,11 +80,23 @@ from core.model_loader import (
 )
 from core.model_monitor import ModelMonitor
 from core.model_registry import ModelRegistry, ModelVersion
-from desktop.ui.chat_panel import ChatPanel
+from core.startup_manager import StartupManager, StartupResult
+from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
+from core.vision_client import PriorityGpuGate, QwenVisionService
+from desktop.speaker_sessions import SpeakerSessionManager
+from desktop.ui.chat_panel import LOCAL_REPLY_META_ID, ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
+from desktop.ui.knowledge_dialog import KnowledgeRagDialog
 from desktop.ui.memory_dialog import MemoryManagementDialog
 from desktop.ui.monitoring_dialog import ModelMonitoringDialog
+from rag.agentic_orchestrator import AgenticRagOrchestrator
+from rag.embedding_client import EmbeddingServerConfig, LlamaCppEmbeddingClient
+from rag.exa_provider import ExaConfig, ExaSearchProvider
+from rag.exa_security import ExaApiKeyVault
+from rag.exa_tools import ExaTurnBudget, build_exa_tool_definitions
+from rag.multimodal_ingestor import MultimodalKnowledgeIngestor
+from rag.vector_store import RagIndexStore
 
 logger = logging.getLogger("cassandra.desktop")
 
@@ -94,15 +123,55 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "opacity": 0.98,
     },
     "model": {
-        "model_id": "Qwen/Qwen3-0.6B",
-        "dtype": "float16",
+        "model_id": "qwen35-4b-q4-k-m",
+        "base_model": "Qwen/Qwen3.5-4B",
+        "runtime_backend": "llama.cpp",
+        "quantization": "Q4_K_M",
+        "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
         "enable_thinking": False,
-        "local_files_only": False,
-        "lazy_load": True,
+        "lazy_load": False,
+    },
+    "startup": {
+        "preload_on_launch": True,
+        "warmup_max_tokens": 8,
+        "dynamic_greeting_enabled": True,
+        "stale_thread_retire_days": 21,
+    },
+    "llama_cpp": {
+        "binary_path": "tools/llama.cpp/llama-server.exe",
+        "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+        "model_alias": "qwen35-4b-q4-k-m",
+        "base_model": "Qwen/Qwen3.5-4B",
+        "quantization": "Q4_K_M",
+        "expected_architecture": "qwen35",
+        "expected_sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
+        "host": "127.0.0.1",
+        "port": 12345,
+        "n_gpu_layers": 99,
+        "context_length": 4096,
+        "parallel_slots": 1,
+        "jinja": True,
+        "reasoning_mode": "off",
+        "reasoning_format": "deepseek",
+        "spec_type": "none",
+        "cache_ram_mib": 512,
+        "flash_attn": "auto",
+        "no_webui": True,
+        "no_mmproj": False,
+        "mmproj_path": "models/gguf/qwen35-4b/mmproj-Qwen3.5-4B-Q8_0.gguf",
+        "mmproj_sha256": "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654",
+        "mmproj_offload": True,
+        "image_max_tokens": 512,
+        "log_verbosity": 4,
+        "startup_timeout_s": 90,
+        "shutdown_timeout_s": 10,
+        "request_timeout_s": 120,
+        "tool_calling_enabled": False,
+        "max_tool_rounds": 3,
     },
     "model_registry": {
-        "default_active_model_id": "base-qwen3-0.6b",
-        "fallback_model_id": "base-qwen3-0.6b",
+        "default_active_model_id": "qwen35-4b-q4-k-m",
+        "fallback_model_id": None,
         "min_free_ram_mb": 512,
         "min_free_vram_mb": 1600,
         "registered_models": [],
@@ -114,6 +183,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "memory": {
         "auto_memory_enabled": True,
+        "rust_backend_mode": "auto",
         "min_confidence": 0.65,
         "top_k_retrieval": 4,
         "max_context_tokens": 220,
@@ -142,15 +212,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "top_k": 20,
         "repetition_penalty": 1.08,
     },
+    "conversation": {
+        "adaptive_depth_enabled": True,
+        "deep_max_new_tokens": 448,
+    },
     "paths": {
         "data_dir": "data",
         "journal_dir": "data/journal",
         "feedback_dir": "data/feedback",
         "evaluations_dir": "data/evaluations",
+        "monitoring_dir": "data/monitoring",
         "models_dir": "models",
-        "base_model_dir": "models/base",
-        "adapters_dir": "models/adapters",
-        "hf_cache_dir": r"D:\Experiment Area\cache\huggingface",
+        "gguf_dir": "models/gguf/qwen35-4b",
     },
 }
 
@@ -211,8 +284,32 @@ class _PythonWorkerThread:
             try:
                 kind = task[0]
                 if kind == "generate":
-                    _, user_message, history = task
-                    self._worker.run_generation(user_message, history)
+                    if len(task) >= 7:
+                        _, user_message, history, session, may_ask, keep_message, image_paths = task
+                    else:
+                        _, user_message, history, session, may_ask, keep_message = task
+                        image_paths = ()
+                    self._worker.run_generation(
+                        user_message,
+                        history,
+                        session,
+                        may_ask,
+                        keep_message,
+                        image_paths=image_paths,
+                    )
+                elif kind == "close_session":
+                    self._worker.run_close_session()
+                elif kind == "reset_context":
+                    self._worker.run_reset_context()
+                elif kind == "retract_turn":
+                    _, request_id, since, session = task
+                    self._worker.run_retract_turn(request_id, since, session)
+                elif kind == "learn_people":
+                    _, user_message, recent, session = task
+                    self._worker.run_learn_people(user_message, recent, session)
+                elif kind == "connect_stories":
+                    _, session = task
+                    self._worker.run_connect_stories(session)
                 elif kind == "preload":
                     self._worker.run_preload()
                 elif kind == "unload":
@@ -221,11 +318,13 @@ class _PythonWorkerThread:
                     _, target_version, fallback_version = task
                     self._worker.run_switch_model(target_version, fallback_version)
                 elif kind == "extract_memory":
-                    _, user_message, assistant_response, request_id = task
+                    _, user_message, assistant_response, request_id, recent, session = task
                     self._worker.run_memory_extraction(
                         user_message=user_message,
                         assistant_response=assistant_response,
                         request_id=request_id,
+                        recent_user_messages=recent,
+                        session=session,
                     )
             except Exception:
                 logger.exception("Unhandled error in background worker loop.")
@@ -247,95 +346,226 @@ class InferenceWorker(QObject):
     preload_finished = Signal(bool, str)
     unload_finished = Signal()
     switch_finished = Signal(object)
-    memory_extracted = Signal(object)
+    memory_extracted = Signal(object, object)  # ExtractionBatchResult, its ConversationSession
+    stories_connected = Signal(int)
+    session_closed = Signal()
 
     def __init__(
         self,
         engine: InferenceEngine,
         cancel_event: threading.Event,
+        shutdown_event: threading.Event,
         memory_extractor: Optional[MemoryExtractor] = None,
         min_free_ram_for_extraction_mb: float = 256.0,
         on_extraction_done: Optional[Any] = None,
+        profile_context: Optional[ProfileContext] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._engine = engine
         self._cancel_event = cancel_event
+        self._shutdown_event = shutdown_event
+        self._profile_context = profile_context
         self._memory_extractor = memory_extractor
         self._min_free_ram_for_extraction_mb = max(0.0, float(min_free_ram_for_extraction_mb))
         self._on_extraction_done = on_extraction_done
 
+    def _engine_is_loaded(self) -> bool:
+        if hasattr(self._engine, "is_model_loaded"):
+            return bool(self._engine.is_model_loaded)
+        return bool(self._engine.model_loader.is_loaded)
+
+    def _engine_active_model_id(self) -> str:
+        if hasattr(self._engine, "active_model_id"):
+            return str(self._engine.active_model_id)
+        return str(
+            getattr(
+                self._engine.model_loader,
+                "active_model_id",
+                self._engine.model_loader.model_id,
+            )
+        )
+
+    def _engine_backend_name(self) -> str:
+        return str(getattr(self._engine, "active_backend_name", "llama.cpp"))
+
+    def _as_speaker_of(self, session: Optional[ConversationSession]) -> ContextManager[None]:
+        """Read and write as the person who sent the message, whoever is talking now."""
+        if session is None or self._profile_context is None:
+            return nullcontext()
+        return self._profile_context.bound(session.profile_id, session.speaker)
+
+    def run_close_session(self) -> None:
+        """Clear speaker-specific engine state once every earlier task is finished.
+
+        Tasks run in order and queued signals arrive in order, so when the GUI receives
+        ``session_closed`` nothing from the old session can still reach it.
+        """
+        try:
+            self.run_reset_context()
+        finally:
+            self.session_closed.emit()
+
+    def run_reset_context(self) -> None:
+        """Forget what the engine derived from the previous speaker."""
+        if hasattr(self._engine, "reset_session_context"):
+            self._engine.reset_session_context()
+
+    def run_retract_turn(
+        self, request_id: str, since: str, session: ConversationSession
+    ) -> None:
+        """Take back what one message stored for a person who did not write it."""
+        if self._memory_extractor is None:
+            return
+        with self._as_speaker_of(session):
+            undone = self._memory_extractor._manager.retract_turn(request_id, since=since)
+        logger.info("Retracted %d records after a speaker correction.", undone)
+
+    def run_learn_people(
+        self, user_message: str, recent_user_messages: Sequence[str], session: ConversationSession
+    ) -> None:
+        """Keep what a message says about people when the app answered it without the model.
+
+        The answer already took in what the owner said about a relationship.
+        """
+        if self._memory_extractor is None or self._shutdown_event.is_set():
+            return
+        request_id = f"req-{uuid.uuid4()}"
+        with self._as_speaker_of(session):
+            told = self._memory_extractor.learn_people(
+                user_message,
+                source_request_id=request_id,
+                recent_user_messages=recent_user_messages,
+                relationships_settled=True,
+            )
+        learned_count = len(told.learned_ids or told.person_ids)
+        if learned_count:
+            self.memory_extracted.emit(
+                ExtractionBatchResult(
+                    source_request_id=request_id, status="completed", people_saved=learned_count
+                ),
+                session,
+            )
+
+    def run_connect_stories(self, session: ConversationSession) -> None:
+        """Link stories that were saved before the person in them was known."""
+        if self._memory_extractor is None or self._shutdown_event.is_set():
+            return
+        with self._as_speaker_of(session):
+            if not self._memory_extractor._manager.is_auto_memory_enabled():
+                return
+            linked = self._memory_extractor.people.connect_stories()
+        if linked:
+            logger.info("Linked %d earlier stories to known people.", linked)
+            self.stories_connected.emit(linked)
+
     def run_generation(
-        self, user_message: str, history: list[dict[str, str]]
+        self,
+        user_message: str,
+        history: list[dict[str, str]],
+        session: Optional[ConversationSession] = None,
+        may_ask: bool = True,
+        keep_message: bool = True,
+        image_paths: Sequence[str] = (),
     ) -> None:
         """Execute local inference off the GUI thread."""
         if self._cancel_event.is_set():
             return
 
-        was_loaded = self._engine.model_loader.is_loaded
+        was_loaded = self._engine_is_loaded()
+        prev_model_id = self._engine_active_model_id()
+        prev_backend = self._engine_backend_name()
         try:
-            result = self._engine.generate_reply(
-                user_message=user_message,
-                history=history,
-                status_callback=self._emit_status,
-                cancel_event=self._cancel_event,
-            )
+            with self._as_speaker_of(session):
+                result = self._engine.generate_reply(
+                    user_message=user_message,
+                    history=history,
+                    status_callback=self._emit_status,
+                    cancel_event=self._cancel_event,
+                    **({} if may_ask else {"may_ask": False}),
+                    **({} if keep_message else {"keep_message": False}),
+                    **({"image_paths": tuple(image_paths)} if image_paths else {}),
+                )
             if self._cancel_event.is_set():
+                self._take_back_unanswered(session)
                 return
 
-            if not was_loaded and self._engine.model_loader.is_loaded:
-                active_id = getattr(
-                    self._engine.model_loader,
-                    "active_model_id",
-                    self._engine.model_loader.model_id,
+            now_loaded = self._engine_is_loaded()
+            now_model_id = self._engine_active_model_id()
+            now_backend = self._engine_backend_name()
+            if now_loaded and (
+                not was_loaded
+                or now_model_id != prev_model_id
+                or now_backend != prev_backend
+            ):
+                backend_label = (
+                    "llama.cpp" if now_backend == "llama.cpp" else "CUDA"
                 )
                 self.model_state_changed.emit(
                     True,
-                    f"Siap · {active_id} aktif (CUDA)",
+                    f"Siap · {now_model_id} aktif ({backend_label})",
                 )
             self.generation_finished.emit(result)
 
         except InferenceCancelledError:
             logger.info("Background inference cancelled cleanly.")
+            self._take_back_unanswered(session)
         except (
             CudaUnavailableError,
             ModelOOMError,
             AdapterLoadError,
             InferenceOOMError,
         ) as exc:
+            self._take_back_unanswered(session)
             self.generation_failed.emit(str(exc))
         except (ModelLoaderError, InferenceError, ValueError) as exc:
+            self._take_back_unanswered(session)
             self.generation_failed.emit(str(exc))
         except Exception as exc:
             logger.exception("Unexpected error during background inference.")
+            self._take_back_unanswered(session)
             self.generation_failed.emit(
                 f"Terjadi kesalahan tak terduga saat inferensi lokal: {exc}"
             )
 
+    def _take_back_unanswered(self, session: Optional[ConversationSession]) -> None:
+        """Forget what a message told when the chat drops it. Closing the app does not drop it."""
+        if self._shutdown_event.is_set() or not hasattr(self._engine, "take_back_unanswered"):
+            return
+        try:
+            with self._as_speaker_of(session):
+                self._engine.take_back_unanswered()
+        except Exception as exc:
+            logger.warning("Unanswered message not taken back: %s", type(exc).__name__)
+
     def run_preload(self) -> None:
-        """Explicitly pre-load the local model off the GUI thread."""
+        """Explicitly pre-load the active local model off the GUI thread."""
         if self._cancel_event.is_set():
             return
         try:
-            active_id = getattr(
-                self._engine.model_loader,
-                "active_model_id",
-                self._engine.model_loader.model_id,
-            )
-            self._emit_status(f"Memuat model lokal {active_id}...")
-            self._engine.model_loader.load()
+            active_id = self._engine_active_model_id()
+            backend = self._engine_backend_name()
+            self._emit_status(f"Memuat model lokal {active_id} ({backend})...")
+            if hasattr(self._engine, "load_active_model"):
+                self._engine.load_active_model()
+            else:
+                self._engine.model_loader.load()
             if self._cancel_event.is_set():
                 return
-            detail = f"Siap · {active_id} aktif (CUDA)"
+            backend_label = "llama.cpp" if backend == "llama.cpp" else "CUDA"
+            detail = f"Siap · {active_id} aktif ({backend_label})"
             self.model_state_changed.emit(True, detail)
             self.preload_finished.emit(True, detail)
         except Exception as exc:
             self.preload_finished.emit(False, str(exc))
 
     def run_unload(self) -> None:
-        """Explicitly unload the local model and free GPU VRAM."""
+        """Explicitly unload the active local model / stop llama-server and free VRAM."""
         try:
-            self._engine.model_loader.unload()
+            if hasattr(self._engine, "unload_active_model"):
+                self._engine.unload_active_model()
+            else:
+                self._engine.model_loader.unload()
         finally:
             self.model_state_changed.emit(False, "Siap · Model dilepas (lazy)")
             self.unload_finished.emit()
@@ -351,21 +581,33 @@ class InferenceWorker(QObject):
         if not isinstance(target_version, ModelVersion):
             return
         fb = fallback_version if isinstance(fallback_version, ModelVersion) else None
-        self._emit_status(f"Melepas model lama & memuat {target_version.model_id}...")
-        result = self._engine.model_loader.switch_model(
-            target_model_id=target_version.model_id,
-            target_base_model=target_version.base_model,
-            target_adapter_path=target_version.adapter_path,
-            target_adapter_sha256=target_version.adapter_sha256,
-            fallback_model_id=fb.model_id if fb else None,
-            fallback_base_model=fb.base_model if fb else None,
-            fallback_adapter_path=fb.adapter_path if fb else None,
-            fallback_adapter_sha256=fb.adapter_sha256 if fb else None,
-            load_now=True,
+        self._emit_status(
+            f"Melepas model lama & memuat {target_version.model_id} ({target_version.runtime_backend})..."
+        )
+        if hasattr(self._engine, "switch_model"):
+            result = self._engine.switch_model(
+                target_version=target_version,
+                fallback_version=fb,
+                load_now=True,
+            )
+        else:
+            result = self._engine.model_loader.switch_model(
+                target_model_id=target_version.model_id,
+                target_base_model=target_version.base_model,
+                target_adapter_path=target_version.adapter_path,
+                target_adapter_sha256=target_version.adapter_sha256,
+                fallback_model_id=fb.model_id if fb else None,
+                fallback_base_model=fb.base_model if fb else None,
+                fallback_adapter_path=fb.adapter_path if fb else None,
+                fallback_adapter_sha256=fb.adapter_sha256 if fb else None,
+                load_now=True,
+            )
+        backend_label = (
+            "llama.cpp" if self._engine_backend_name() == "llama.cpp" else "CUDA"
         )
         if result.loaded_now:
             self.model_state_changed.emit(
-                True, f"Siap · {result.active_model_id} aktif (CUDA)"
+                True, f"Siap · {result.active_model_id} aktif ({backend_label})"
             )
         else:
             self.model_state_changed.emit(
@@ -379,16 +621,42 @@ class InferenceWorker(QObject):
         user_message: str,
         assistant_response: str,
         request_id: str,
+        recent_user_messages: Sequence[str] = (),
+        session: Optional[ConversationSession] = None,
+    ) -> None:
+        with self._as_speaker_of(session):
+            self._extract_memory(
+                user_message=user_message,
+                assistant_response=assistant_response,
+                request_id=request_id,
+                recent_user_messages=recent_user_messages,
+                session=session,
+            )
+
+    def _extract_memory(
+        self,
+        *,
+        user_message: str,
+        assistant_response: str,
+        request_id: str,
+        recent_user_messages: Sequence[str],
+        session: Optional[ConversationSession],
     ) -> None:
         """Process low-priority local memory extraction safely after chat inference.
 
-        Never raises errors into the chat UI and gracefully defers when system RAM
-        is below the configured extraction headroom.
+        Never raises errors into the chat UI and gracefully defers passive
+        extraction when system RAM is below headroom (explicit story saves
+        bypass the RAM defer check since they are lightweight SQLite writes).
         """
         try:
-            if self._cancel_event.is_set() or self._memory_extractor is None:
+            if self._shutdown_event.is_set() or self._memory_extractor is None:
                 return
-            if self._min_free_ram_for_extraction_mb > 0.0:
+            from continual_learning.memory.memory_extractor import (
+                detect_explicit_story_save_intent,
+            )
+
+            is_explicit_save = detect_explicit_story_save_intent(user_message)
+            if self._min_free_ram_for_extraction_mb > 0.0 and not is_explicit_save:
                 snap = measure_memory_snapshot(allow_import=False)
                 if (
                     snap.ram_available_mb is not None
@@ -407,21 +675,23 @@ class InferenceWorker(QObject):
                         )
                     except Exception:
                         pass
-                    if not self._cancel_event.is_set():
+                    if not self._shutdown_event.is_set():
                         self.memory_extracted.emit(
                             ExtractionBatchResult(
                                 source_request_id=request_id or None,
                                 status="skipped_low_resource",
-                            )
+                            ),
+                            session,
                         )
                     return
             batch = self._memory_extractor.process_turn(
                 user_message=user_message,
                 assistant_response=assistant_response,
                 source_request_id=request_id or None,
+                recent_user_messages=recent_user_messages,
             )
-            if not self._cancel_event.is_set():
-                self.memory_extracted.emit(batch)
+            if not self._shutdown_event.is_set():
+                self.memory_extracted.emit(batch, session)
         except Exception as exc:
             logger.warning(
                 "Background memory extraction isolated safely (%s): %s",
@@ -444,6 +714,7 @@ class ChatSessionController(QObject):
     turn_failed = Signal(str)
     model_switched = Signal(object)
     memory_updated = Signal(object)
+    session_closed = Signal()
 
     def __init__(
         self,
@@ -452,6 +723,7 @@ class ChatSessionController(QObject):
         registry: Optional[ModelRegistry] = None,
         config: Optional[dict[str, Any]] = None,
         memory_extractor: Optional[MemoryExtractor] = None,
+        profile_context: Optional[ProfileContext] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -461,8 +733,14 @@ class ChatSessionController(QObject):
         self._config = config or {}
         self._memory_extractor = memory_extractor
         self._cancel_event = threading.Event()
+        self._shutdown_event = threading.Event()
         self._shutting_down = False
         self._busy = False
+        self._generating = False
+        self._closing_session = False
+        self._session: Optional[ConversationSession] = None
+        self.next_reply_may_ask = True  # False when the app asks something right after it
+        self.keeps_next_turn = True  # False after "jangan bilang Aris": nothing is learned from it
         self._pending_switch_target: Optional[str] = None
         self._last_submitted_user_message: str = ""
         self._task_queue: queue.Queue[Any] = queue.Queue()
@@ -476,7 +754,9 @@ class ChatSessionController(QObject):
         self._worker = InferenceWorker(
             engine=self._engine,
             cancel_event=self._cancel_event,
+            shutdown_event=self._shutdown_event,
             memory_extractor=self._memory_extractor,
+            profile_context=profile_context,
             min_free_ram_for_extraction_mb=float(
                 mem_cfg.get("min_free_ram_for_extraction_mb", 64.0)
             ),
@@ -514,6 +794,12 @@ class ChatSessionController(QObject):
         self._worker.memory_extracted.connect(
             self._on_memory_extracted, Qt.ConnectionType.QueuedConnection
         )
+        self._worker.stories_connected.connect(
+            self._on_stories_connected, Qt.ConnectionType.QueuedConnection
+        )
+        self._worker.session_closed.connect(
+            self._on_session_closed, Qt.ConnectionType.QueuedConnection
+        )
 
         # Bind UI submissions
         self._chat_panel.message_submitted.connect(self._on_message_submitted)
@@ -526,6 +812,80 @@ class ChatSessionController(QObject):
     @property
     def worker_thread(self) -> _PythonWorkerThread:
         return self._thread
+
+    def begin_session(self, session: ConversationSession) -> None:
+        """Attribute every following message to ``session``."""
+        self._session = session
+
+    def request_context_reset(self) -> None:
+        """Clear the engine's working context before the next speaker's first message."""
+        if not self._shutting_down:
+            self._task_queue.put(("reset_context",))
+
+    def retract_turn(self, request_id: str, *, since: str, session: ConversationSession) -> None:
+        """Take back what a message stored, on the worker and after pending extractions."""
+        if not self._shutting_down:
+            self._task_queue.put(("retract_turn", request_id, since, session))
+
+    def learn_people(self, user_message: str) -> None:
+        """Keep what a message says about people that the app answers without the model."""
+        if self._shutting_down or self._memory_extractor is None or self._session is None:
+            return
+        recent = [m["content"] for m in self._chat_panel.get_history() if m["role"] == "user"]
+        self._task_queue.put(("learn_people", user_message, tuple(recent[-4:]), self._session))
+
+    def connect_stories(self) -> None:
+        """Link earlier stories to the people in them, after the app was opened."""
+        if not self._shutting_down and self._memory_extractor is not None and self._session is not None:
+            self._task_queue.put(("connect_stories", self._session))
+
+    def extract_earlier_turns(self, history: Sequence[dict[str, str]]) -> None:
+        """Learn from turns that were not stored for this speaker when they were said."""
+        if self._shutting_down or self._memory_extractor is None or self._session is None:
+            return
+        said: list[str] = []
+        for message, reply in zip(history, history[1:]):
+            if message.get("role") != "user" or reply.get("role") != "assistant":
+                continue
+            with self._extraction_lock:
+                self._pending_extractions += 1
+            self._task_queue.put(
+                (
+                    "extract_memory",
+                    message["content"],
+                    reply["content"],
+                    f"req-{uuid.uuid4()}",
+                    tuple(said[-4:]),
+                    self._session,
+                )
+            )
+            said.append(message["content"])
+
+    def close_session(self) -> None:
+        """Stop the running reply and report ``session_closed`` once nothing is pending.
+
+        Memories of replies that already finished are still saved for their own speaker.
+        """
+        if self._shutting_down or self._closing_session:
+            return
+        self._closing_session = True
+        if self._generating:
+            self._cancel_event.set()
+        self._chat_panel.set_loading(True, "Menyiapkan obrolan...")
+        self._task_queue.put(("close_session",))
+
+    @Slot()
+    def _on_session_closed(self) -> None:
+        self._session = None
+        self._busy = self._generating = self._closing_session = False
+        self._cancel_event.clear()
+        self._last_submitted_user_message = ""
+        self._last_submitted_user_history = []
+        if self._shutting_down:
+            return
+        self._chat_panel.rollback_last_unanswered_user_turn()
+        self._chat_panel.set_loading(False)
+        self.session_closed.emit()
 
     @property
     def pending_extraction_count(self) -> int:
@@ -547,6 +907,7 @@ class ChatSessionController(QObject):
         user_message: str,
         assistant_response: str,
         request_id: str,
+        recent_user_messages: Sequence[str] = (),
     ) -> bool:
         """Queue a bounded low-priority memory extraction job on the same sequential worker."""
         if self._shutting_down or self._memory_extractor is None:
@@ -570,7 +931,14 @@ class ChatSessionController(QObject):
                 return False
             self._pending_extractions += 1
         self._task_queue.put(
-            ("extract_memory", user_message, assistant_response, request_id)
+            (
+                "extract_memory",
+                user_message,
+                assistant_response,
+                request_id,
+                tuple(recent_user_messages),
+                self._session,
+            )
         )
         return True
 
@@ -578,13 +946,33 @@ class ChatSessionController(QObject):
     def _on_message_submitted(
         self, user_message: str, history: list[dict[str, str]]
     ) -> None:
-        if self._shutting_down or self._busy:
+        if self._shutting_down or self._busy or self._closing_session:
             return
-        self._busy = True
+        self._busy = self._generating = True
         self._last_submitted_user_message = user_message
+        self._last_submitted_user_history = [
+            str(m.get("content", ""))
+            for m in (history or [])
+            if isinstance(m, dict) and m.get("role") == "user"
+        ][-4:]
         self._cancel_event.clear()
         history_copy = [dict(item) for item in history]
-        self._task_queue.put(("generate", user_message, history_copy))
+        pending_imgs = (
+            tuple(self._chat_panel.consume_pending_images())
+            if hasattr(self._chat_panel, "consume_pending_images")
+            else ()
+        )
+        self._task_queue.put(
+            (
+                "generate",
+                user_message,
+                history_copy,
+                self._session,
+                self.next_reply_may_ask,
+                self.keeps_next_turn,
+                pending_imgs,
+            )
+        )
 
     def request_preload(self) -> None:
         """Trigger explicit background model loading."""
@@ -593,7 +981,15 @@ class ChatSessionController(QObject):
         self._busy = True
         self._cancel_event.clear()
         self._chat_panel.set_error(None)
-        self._chat_panel.set_loading(True, "Memuat model lokal Qwen3-0.6B...")
+        active_id = getattr(
+            self._engine,
+            "active_model_id",
+            getattr(self._engine.model_loader, "active_model_id", self._engine.model_loader.model_id),
+        )
+        self._chat_panel.set_loading(
+            True,
+            f"Memuat model lokal {active_id}...",
+        )
         self._task_queue.put(("preload",))
 
     def request_unload(self) -> None:
@@ -639,33 +1035,83 @@ class ChatSessionController(QObject):
 
     @Slot(object)
     def _on_generation_finished(self, result: object) -> None:
-        if self._shutting_down:
+        self._generating = False
+        if self._shutting_down or self._closing_session:
             self._busy = False
             return
 
         if isinstance(result, InferenceResult):
+            pre_batch = getattr(result, "precommitted_memory_batch", None)
             # Enqueue post-turn local memory extraction BEFORE releasing _busy or
             # re-enabling chat input so the single FIFO worker thread ALWAYS executes
             # and commits Turn N extraction before Turn N+1 generation/recall starts.
+            # Skip redundant post-turn extraction when sync pre-commit already processed this turn.
             if (
-                self._memory_extractor is not None
+                pre_batch is None
+                and self._memory_extractor is not None
                 and result.used_model
+                and self.keeps_next_turn
                 and self._last_submitted_user_message
             ):
                 self.enqueue_memory_extraction(
                     user_message=self._last_submitted_user_message,
                     assistant_response=result.response_text,
                     request_id=result.request_id,
+                    recent_user_messages=getattr(self, "_last_submitted_user_history", ()),
                 )
 
             self._busy = False
-            if getattr(result, "resolution_source", "model") == "personal_memory":
+            res_source = getattr(result, "resolution_source", "model")
+            if isinstance(pre_batch, ExtractionBatchResult):
+                failed_total = pre_batch.total_failed_or_rejected
+                if pre_batch.total_persisted > 0 or failed_total > 0:
+                    self._chat_panel.show_memory_saved_notice(
+                        pre_batch.total_persisted,
+                        pre_batch.persisted_categories,
+                        failed_count=failed_total,
+                    )
+                self.memory_updated.emit(pre_batch)
+            elif res_source in ("interaction_rule_saved", "interaction_rule_deleted", "interaction_rule"):
+                # Immediately notify any open MemoryManagementDialog to refresh Tab 7!
+                self.memory_updated.emit(
+                    {"source": res_source, "request_id": result.request_id}
+                )
+            elif getattr(result, "people_learned", 0):
+                self.memory_updated.emit(
+                    {"source": "people_learned", "request_id": result.request_id}
+                )
+            if res_source == "personal_memory":
                 meta = f"Memori pribadi lokal · {result.model_id}"
+            elif res_source.startswith("interaction_rule"):
+                meta = f"Aturan interaksi lokal · {result.model_id}"
+            elif res_source == "speaker_privacy":
+                meta = LOCAL_REPLY_META_ID
             elif result.used_model:
+                backend_tag = (
+                    f" ({result.runtime_backend})"
+                    if getattr(result, "runtime_backend", "transformers") == "llama.cpp"
+                    else ""
+                )
                 meta = (
-                    f"{result.model_id} · {result.latency_ms / 1000.0:.2f} dtk · "
+                    f"{result.model_id}{backend_tag} · {result.latency_ms / 1000.0:.2f} dtk · "
                     f"{result.generated_tokens} token"
                 )
+                cits = getattr(result, "rag_citations", ()) or ()
+                if cits:
+                    cit_labels: list[str] = []
+                    for c in cits[:2]:
+                        if c.get("domain") == "external_web":
+                            cit_labels.append(f"Web Exa: {c.get('title', 'web')}")
+                        else:
+                            lbl = str(c.get("source_path") or c.get("title") or "dokumen")
+                            if c.get("page_number"):
+                                lbl += f" (Hal. {c['page_number']})"
+                            if c.get("timestamp_label"):
+                                lbl += f" [{c['timestamp_label']}]"
+                            cit_labels.append(lbl)
+                    if getattr(result, "rag_used_visual_reinspection", False):
+                        meta += " · Vision"
+                    meta += " · Sumber: " + "; ".join(cit_labels)
             else:
                 meta = f"Dukungan keamanan lokal · {result.model_id}"
             self._chat_panel.add_assistant_message(
@@ -680,22 +1126,35 @@ class ChatSessionController(QObject):
             self._busy = False
             self._chat_panel.set_loading(False)
 
-    @Slot(object)
-    def _on_memory_extracted(self, batch: object) -> None:
+    @Slot(object, object)
+    def _on_memory_extracted(
+        self, batch: object, session: Optional[ConversationSession] = None
+    ) -> None:
         if self._shutting_down:
             return
         if isinstance(batch, ExtractionBatchResult):
-            if batch.total_persisted > 0:
+            # What was kept for one person is not announced to the next one
+            same_person = session is None or self._session is None or (
+                session.profile_id == self._session.profile_id
+            )
+            failed_total = batch.total_failed_or_rejected
+            if (batch.total_persisted > 0 or failed_total > 0) and same_person:
                 self._chat_panel.show_memory_saved_notice(
                     batch.total_persisted,
                     batch.persisted_categories,
+                    failed_count=failed_total,
                 )
             self.memory_updated.emit(batch)
 
+    @Slot(int)
+    def _on_stories_connected(self, linked: int) -> None:
+        if not self._shutting_down:
+            self.memory_updated.emit({"source": "stories_connected", "linked": linked})
+
     @Slot(str)
     def _on_generation_failed(self, error_text: str) -> None:
-        self._busy = False
-        if self._shutting_down:
+        self._busy = self._generating = False
+        if self._shutting_down or self._closing_session:
             return
         self._chat_panel.rollback_last_unanswered_user_turn()
         self._chat_panel.set_loading(False)
@@ -760,6 +1219,7 @@ class ChatSessionController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._shutdown_event.set()
         self._cancel_event.set()
 
         if self._thread.isRunning():
@@ -772,9 +1232,12 @@ class ChatSessionController(QObject):
 
         if unload_model:
             try:
-                self._engine.model_loader.unload()
+                if hasattr(self._engine, "unload_active_model"):
+                    self._engine.unload_active_model()
+                else:
+                    self._engine.model_loader.unload()
             except Exception as exc:
-                logger.warning("Error unloading model on shutdown: %s", exc)
+                logger.warning("Error unloading active model/server on shutdown: %s", exc)
 
 
 class FeedbackUIController(QObject):
@@ -932,12 +1395,14 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
         **DEFAULT_CONFIG,
         "window": dict(DEFAULT_CONFIG["window"]),
         "model": dict(DEFAULT_CONFIG["model"]),
+        "llama_cpp": dict(DEFAULT_CONFIG["llama_cpp"]),
         "model_registry": dict(DEFAULT_CONFIG["model_registry"]),
         "monitoring": dict(DEFAULT_CONFIG["monitoring"]),
         "memory": dict(DEFAULT_CONFIG["memory"]),
         "adaptive_greeting": dict(DEFAULT_CONFIG["adaptive_greeting"]),
         "hybrid_rag": dict(DEFAULT_CONFIG["hybrid_rag"]),
         "inference": dict(DEFAULT_CONFIG["inference"]),
+        "conversation": dict(DEFAULT_CONFIG["conversation"]),
         "paths": dict(DEFAULT_CONFIG["paths"]),
     }
     if not path.exists():
@@ -950,12 +1415,14 @@ def load_app_config(config_path: Optional[Path] = None) -> dict[str, Any]:
             nested_keys = (
                 "window",
                 "model",
+                "llama_cpp",
                 "model_registry",
                 "monitoring",
                 "memory",
                 "adaptive_greeting",
                 "hybrid_rag",
                 "inference",
+                "conversation",
                 "paths",
             )
             merged.update({k: v for k, v in raw.items() if k not in nested_keys})
@@ -1005,6 +1472,8 @@ def create_tray_icon(
     feedback_controller: Optional[FeedbackUIController] = None,
     open_monitoring_cb: Optional[Any] = None,
     open_memory_cb: Optional[Any] = None,
+    open_knowledge_cb: Optional[Any] = None,
+    sessions: Optional[SpeakerSessionManager] = None,
 ) -> Optional[QSystemTrayIcon]:
     """Create and wire Windows system tray controls if tray is available."""
     if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -1030,31 +1499,52 @@ def create_tray_icon(
     widget.always_on_top_changed.connect(pin_action.setChecked)
     menu.addAction(pin_action)
 
+    owner_actions: list[QAction] = []
     if controller is not None:
         menu.addSeparator()
-        preload_action = QAction("Muat Model Lokal (Qwen3-0.6B)", menu)
+        preload_action = QAction("Muat Model Lokal Aktif", menu)
         preload_action.triggered.connect(controller.request_preload)
         menu.addAction(preload_action)
 
         unload_action = QAction("Lepas Model (Bebaskan VRAM)", menu)
         unload_action.triggered.connect(controller.request_unload)
         menu.addAction(unload_action)
+        owner_actions += [preload_action, unload_action]
 
+    personal_actions: list[QAction] = []
     if feedback_controller is not None:
         menu.addSeparator()
         review_action = QAction("Tinjau & Ekspor Feedback", menu)
         review_action.triggered.connect(feedback_controller.open_review_dialog)
         menu.addAction(review_action)
+        personal_actions.append(review_action)
 
     if open_memory_cb is not None:
         memory_action = QAction("Memori Pribadi Lokal", menu)
         memory_action.triggered.connect(open_memory_cb)
         menu.addAction(memory_action)
+        personal_actions.append(memory_action)
+
+    if open_knowledge_cb is not None:
+        knowledge_action = QAction("Pengetahuan & Hybrid RAG", menu)
+        knowledge_action.triggered.connect(open_knowledge_cb)
+        menu.addAction(knowledge_action)
+        owner_actions.append(knowledge_action)
 
     if open_monitoring_cb is not None:
         monitoring_action = QAction("Model Monitoring", menu)
         monitoring_action.triggered.connect(open_monitoring_cb)
         menu.addAction(monitoring_action)
+        owner_actions.append(monitoring_action)
+
+    if sessions is not None:
+        def _apply_permissions() -> None:
+            for action in personal_actions:
+                action.setEnabled(sessions.can_open_personal_data)
+            for action in owner_actions:
+                action.setEnabled(sessions.can_administer)
+
+        menu.aboutToShow.connect(_apply_permissions)
 
     menu.addSeparator()
 
@@ -1113,9 +1603,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         type=str,
         default="",
         help=(
-            "Optional synthetic prompt for end-to-end live GUI smoke testing: "
-            "sends one message, waits for local response, and closes cleanly."
+            "Optional synthetic prompt for end-to-end live GUI smoke testing: sends one "
+            "message as an unknown speaker, so no memory is read or stored, waits for the "
+            "local response, and closes cleanly."
         ),
+    )
+    parser.add_argument(
+        "--db-path",
+        type=str,
+        default="",
+        help=(
+            "Optional custom SQLite database path (defaults to data/cassandra.db; "
+            "useful for isolated smoke tests without touching personal data)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-preload",
+        action="store_true",
+        help="Skip eager startup model preloading and start in lazy mode (testing/fallback).",
     )
     parser.add_argument(
         "--verbose",
@@ -1155,11 +1660,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             config.get("paths", {}).get("monitoring_dir", "data/monitoring"),
         )
     )
-    db_path = data_dir / "cassandra.db"
+    db_path = (
+        Path(args.db_path.strip())
+        if args.db_path and args.db_path.strip()
+        else (data_dir / "cassandra.db")
+    )
 
-    experience_store = ExperienceStore(db_path=db_path)
+    # Empty until the first session starts. Personal queries fail while it is empty.
+    profile_context = ProfileContext()
+    experience_store = ExperienceStore(db_path=db_path, profile_context=profile_context)
     model_registry = ModelRegistry(db_path=db_path, project_root=PROJECT_ROOT)
-    model_registry.sync_from_config(config)
+    model_registry.sync_from_config(config, prune_unlisted=True)
     model_monitor = ModelMonitor(
         db_path=db_path,
         privacy_mode=bool(config.get("monitoring", {}).get("privacy_mode", True)),
@@ -1180,6 +1691,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         auto_memory_enabled_default=bool(mem_cfg.get("auto_memory_enabled", True)),
         adaptive_greeting_enabled_default=bool(greet_cfg.get("enabled", True)),
         greeting_cooldown_minutes_default=int(greet_cfg.get("cooldown_minutes", 180)),
+        profile_context=profile_context,
     )
     memory_extractor = MemoryExtractor(
         manager=memory_manager,
@@ -1198,34 +1710,196 @@ def main(argv: Optional[list[str]] = None) -> int:
             config.get("welcome_message", DEFAULT_CONFIG["welcome_message"])
         ),
     )
-    session_id = str(uuid.uuid4())
-    opening_greeting = greeting_engine.generate_greeting(session_id=session_id)
-    if opening_greeting.should_display and opening_greeting.message:
-        widget.chat_panel.set_adaptive_greeting(opening_greeting.message)
+    startup_cfg = (
+        config.get("startup", {})
+        if isinstance(config.get("startup"), dict)
+        else {}
+    )
+    preload_on_launch = bool(startup_cfg.get("preload_on_launch", True)) and (
+        not bool(args.skip_preload)
+    )
 
     # Lazy local inference controller bound to active registered model (no eager GPU load)
     model_loader = get_shared_model_loader(config)
+    llama_backend = LlamaCppBackend.from_app_config(config, project_root=PROJECT_ROOT)
     active_model = model_registry.get_active_model()
-    if active_model is not None:
-        model_loader.configure_version(
-            registry_model_id=active_model.model_id,
-            base_model=active_model.base_model,
-            adapter_path=active_model.adapter_path,
-            adapter_sha256=active_model.adapter_sha256,
-        )
+    fallback_model = model_registry.get_fallback_model(config)
+
+    # Safe read-only local tool orchestrator (policy-gated, bounded <= 3 rounds)
+    lc_cfg = config.get("llama_cpp", {})
+    default_tools = [
+        ToolDefinition(
+            name="get_local_datetime",
+            description="Mengambil tanggal, hari, dan waktu lokal saat ini di komputer pengguna.",
+            parameters_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            handler=lambda _args: {
+                "local_iso": datetime.now().isoformat(timespec="seconds"),
+                "date": datetime.now().strftime("%Y-%m-%d"),
+                "time": datetime.now().strftime("%H:%M"),
+            },
+            read_only=True,
+        ),
+    ]
+    tool_orchestrator = ToolOrchestrator(
+        tools=default_tools,
+        policy=ToolPolicy(
+            allowed_tool_names=("get_local_datetime",),
+            max_rounds=int(lc_cfg.get("max_tool_rounds", 3)),
+            allow_parallel_tool_calls=False,
+        ),
+    )
 
     engine = InferenceEngine.from_config(
         model_loader=model_loader,
         config=config,
         monitor=model_monitor,
         memory_retriever=memory_retriever,
+        llama_backend=llama_backend,
+        registry=model_registry,
+        fallback_version=fallback_model,
+        tool_orchestrator=tool_orchestrator,
     )
+
+    # M6 Local Multimodal Knowledge RAG + Hybrid Personal Memory Vector Index + Opt-In Exa
+    gpu_gate = PriorityGpuGate()
+    vision_service = QwenVisionService(llama_backend, gpu_gate=gpu_gate)
+    rag_db_path = data_dir / "rag_index.db"
+    rag_store = RagIndexStore(db_path=rag_db_path, backend_mode="auto")
+
+    emb_gguf = PROJECT_ROOT / "models" / "gguf" / "embeddings" / "embeddinggemma-300M-Q8_0.gguf"
+    embedding_client: Optional[LlamaCppEmbeddingClient] = None
+    if emb_gguf.is_file():
+        embedding_client = LlamaCppEmbeddingClient(
+            EmbeddingServerConfig(
+                model_path=str(emb_gguf),
+                model_key="embeddinggemma-300m",
+                binary_path=str(lc_cfg.get("binary_path", "tools/llama.cpp/llama-server.exe")),
+                host="127.0.0.1",
+                port=12346,
+                threads=6,
+                min_free_ram_mb=384.0,
+                idle_unload_seconds=180.0,
+            ),
+            project_root=PROJECT_ROOT,
+        )
+        memory_retriever.attach_hybrid_vector_index(
+            rag_store=rag_store,
+            embedding_backend=embedding_client,
+        )
+
+    knowledge_dir = data_dir / "knowledge"
+    knowledge_dir.mkdir(parents=True, exist_ok=True)
+    multimodal_ingestor = MultimodalKnowledgeIngestor(
+        rag_store,
+        embedding_backend=embedding_client,
+        vision_service=vision_service,
+        knowledge_root=knowledge_dir,
+        assets_cache_root=data_dir / "rag_assets",
+    )
+    exa_vault = ExaApiKeyVault(secrets_path=data_dir / "rag_secrets.json")
+    exa_provider = ExaSearchProvider(
+        config=ExaConfig.from_app_config(config),
+        key_vault=exa_vault,
+        vision_service=vision_service,
+    )
+
+    class _ExaConfirmBridge(QObject):
+        """Thread-safe GUI confirmation bridge for Exa ask-every-time mode."""
+
+        _ask_signal = Signal(str, str, object)
+
+        def __init__(self, parent_widget: QWidget) -> None:
+            super().__init__(parent_widget)
+            self._parent_widget = parent_widget
+            self._ask_signal.connect(
+                self._show_prompt_on_gui_thread,
+                Qt.ConnectionType.QueuedConnection,
+            )
+
+        def _show_prompt_on_gui_thread(
+            self, tool_name: str, preview: str, state: dict[str, Any]
+        ) -> None:
+            try:
+                res = QMessageBox.question(
+                    self._parent_widget,
+                    "Konfirmasi Pencarian Web Eksternal (Exa)",
+                    f"Izinkan CASSANDRA menjalankan {tool_name} ke https://api.exa.ai?\n\n"
+                    f"Query/URL tersanitasi (tanpa data pribadi):\n{preview[:260]}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                state["approved"] = res == QMessageBox.StandardButton.Yes
+            except Exception:
+                state["approved"] = False
+            finally:
+                state["event"].set()
+
+        def confirm(self, tool_name: str, preview: str) -> bool:
+            if QThread.currentThread() == app.thread():
+                state: dict[str, Any] = {"event": threading.Event(), "approved": False}
+                self._show_prompt_on_gui_thread(tool_name, preview, state)
+                return bool(state["approved"])
+            state = {"event": threading.Event(), "approved": False}
+            self._ask_signal.emit(tool_name, preview, state)
+            state["event"].wait(timeout=60.0)
+            return bool(state["approved"])
+
+    exa_confirm_bridge = _ExaConfirmBridge(widget)
+
+    rag_orchestrator = AgenticRagOrchestrator(
+        rag_store=rag_store,
+        embedding_backend=embedding_client,
+        memory_manager=memory_manager,
+        exa_provider=exa_provider,
+        confirmation_callback=exa_confirm_bridge.confirm,
+    )
+    # Register structured EXA-TOOLS-1 (`exa_search`, `exa_get_contents`) on ToolOrchestrator via ToolPolicy
+    exa_tool_budget = ExaTurnBudget()
+    exa_search_tool, exa_contents_tool = build_exa_tool_definitions(
+        exa_provider,
+        private_terms_supplier=rag_orchestrator._collect_private_terms,
+        turn_budget=exa_tool_budget,
+        confirmation_callback=exa_confirm_bridge.confirm,
+    )
+    tool_orchestrator.register_tool(exa_search_tool)
+    tool_orchestrator.register_tool(exa_contents_tool)
+    tool_orchestrator.add_turn_reset_hook(exa_tool_budget.reset)
+    tool_orchestrator._policy = ToolPolicy(
+        allowed_tool_names=("get_local_datetime", "exa_search", "exa_get_contents"),
+        max_rounds=int(lc_cfg.get("max_tool_rounds", 3)),
+        allow_parallel_tool_calls=False,
+    )
+    engine.attach_rag_orchestrator(rag_orchestrator, gpu_gate=gpu_gate)
+    widget.chat_panel.set_external_search_active(exa_provider.is_configured)
+    if active_model is not None:
+        try:
+            engine.configure_active_version(active_model)
+        except Exception as exc:
+            logger.warning(
+                "Could not configure active model '%s' (%s); keeping fallback.",
+                active_model.model_id,
+                exc,
+            )
+            if fallback_model is not None:
+                engine.configure_active_version(fallback_model)
+        widget.chat_panel.set_model_loaded(
+            False,
+            detail=(
+                f"Siap · {engine.active_model_id} "
+                f"({engine.active_backend_name}, belum dimuat)"
+            ),
+        )
     controller = ChatSessionController(
         chat_panel=widget.chat_panel,
         engine=engine,
         registry=model_registry,
         config=config,
         memory_extractor=memory_extractor,
+        profile_context=profile_context,
         parent=widget,
     )
 
@@ -1240,10 +1914,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         builder=dataset_builder,
         parent=widget,
     )
+    sessions = SpeakerSessionManager(
+        widget=widget,
+        memory_manager=memory_manager,
+        controller=controller,
+        feedback_collector=feedback_collector,
+        parent=widget,
+    )
 
     active_monitor_dlg: list[Optional[ModelMonitoringDialog]] = [None]
 
     def _open_monitoring_dialog() -> None:
+        if not sessions.can_administer:
+            return
         if active_monitor_dlg[0] is not None and active_monitor_dlg[0].isVisible():
             active_monitor_dlg[0].refresh_dashboard()
             active_monitor_dlg[0].raise_()
@@ -1253,6 +1936,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             monitor=model_monitor,
             registry=model_registry,
             model_loader=model_loader,
+            engine=engine,
             on_switch_requested=controller.request_switch_model,
             on_unload_requested=controller.request_unload,
             parent=widget,
@@ -1276,6 +1960,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     active_memory_dlg: list[Optional[MemoryManagementDialog]] = [None]
 
     def _open_memory_dialog() -> None:
+        if not sessions.can_open_personal_data:
+            return
         if active_memory_dlg[0] is not None and active_memory_dlg[0].isVisible():
             active_memory_dlg[0].refresh_memories()
             active_memory_dlg[0].raise_()
@@ -1285,7 +1971,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             memory_manager=memory_manager,
             export_dir=memory_export_dir,
             parent=widget,
+            memory_retriever=memory_retriever,
         )
+        dlg.people_requested.connect(sessions.open_people)
+        dlg.people_requested.connect(dlg.refresh_memories)
+        dlg.own_data_erased.connect(sessions.restart)
         active_memory_dlg[0] = dlg
         try:
             dlg.exec()
@@ -1293,6 +1983,62 @@ def main(argv: Optional[list[str]] = None) -> int:
             active_memory_dlg[0] = None
 
     widget.chat_panel.memory_requested.connect(_open_memory_dialog)
+
+    active_knowledge_dlg: list[Optional[KnowledgeRagDialog]] = [None]
+
+    def _save_exa_toggle_to_config(enabled_flag: bool, ask_flag: bool) -> None:
+        config.setdefault("hybrid_rag", {})["external_search_enabled"] = bool(enabled_flag)
+        config["hybrid_rag"]["ask_every_time"] = bool(ask_flag)
+        config["hybrid_rag"]["provider"] = "exa" if enabled_flag else "none"
+        try:
+            if DEFAULT_CONFIG_PATH.is_file():
+                disk_cfg = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+                disk_cfg.setdefault("hybrid_rag", {})["external_search_enabled"] = bool(enabled_flag)
+                disk_cfg["hybrid_rag"]["ask_every_time"] = bool(ask_flag)
+                disk_cfg["hybrid_rag"]["provider"] = "exa" if enabled_flag else "none"
+                DEFAULT_CONFIG_PATH.write_text(
+                    json.dumps(disk_cfg, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+        except Exception as exc:
+            logger.warning("Could not persist hybrid_rag toggle to app_config.json: %s", exc)
+
+    def _open_knowledge_dialog() -> None:
+        if not sessions.can_administer:
+            return
+        if active_knowledge_dlg[0] is not None and active_knowledge_dlg[0].isVisible():
+            active_knowledge_dlg[0].refresh_all()
+            active_knowledge_dlg[0].raise_()
+            active_knowledge_dlg[0].activateWindow()
+            return
+        dlg = KnowledgeRagDialog(
+            rag_store=rag_store,
+            ingestor=multimodal_ingestor,
+            memory_manager=memory_manager,
+            embedding_backend=embedding_client,
+            vision_service=vision_service,
+            exa_provider=exa_provider,
+            rag_orchestrator=rag_orchestrator,
+            on_save_exa_config=_save_exa_toggle_to_config,
+            profile_context=profile_context,
+            parent=widget,
+        )
+        dlg.external_search_state_changed.connect(widget.chat_panel.set_external_search_active)
+        active_knowledge_dlg[0] = dlg
+        try:
+            dlg.exec()
+        finally:
+            active_knowledge_dlg[0] = None
+
+    widget.chat_panel.knowledge_requested.connect(_open_knowledge_dialog)
+
+    def _on_memory_updated_refresh_dialog(_batch: object) -> None:
+        if active_memory_dlg[0] is not None and active_memory_dlg[0].isVisible():
+            try:
+                active_memory_dlg[0].refresh_memories()
+            except Exception:
+                pass
+
+    controller.memory_updated.connect(_on_memory_updated_refresh_dialog)
 
     tray: Optional[QSystemTrayIcon] = None
     if not args.no_tray:
@@ -1304,31 +2050,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             feedback_controller=feedback_controller,
             open_monitoring_cb=_open_monitoring_dialog,
             open_memory_cb=_open_memory_dialog,
+            open_knowledge_cb=_open_knowledge_dialog,
+            sessions=sessions,
         )
 
     smoke_exit_code = [0]
+    startup_manager: Optional[StartupManager] = None
 
-    def _shutdown() -> None:
-        should_unload = model_loader.is_loaded
-        controller.shutdown(timeout_ms=8000, unload_model=should_unload)
-        if should_unload:
-            reset_shared_model_loader()
-        if tray is not None:
-            tray.hide()
-        app.quit()
-
-    widget.close_requested.connect(_shutdown)
-    widget.show()
-    logger.info(
-        "CASSANDRA launched (mode=%s, always_on_top=%s, model_loaded=%s).",
-        widget.mode.value,
-        widget.is_always_on_top,
-        model_loader.is_loaded,
-    )
+    def _schedule_smoke_prompt() -> None:
+        if not args.smoke_prompt.strip():
+            return
+        smoke_prompt = args.smoke_prompt.strip()
+        QTimer.singleShot(250, lambda: widget.chat_panel.submit_text(smoke_prompt))
 
     if args.smoke_prompt.strip():
-        smoke_prompt = args.smoke_prompt.strip()
-
         def _on_smoke_done(result: object) -> None:
             if isinstance(result, InferenceResult):
                 logger.info(
@@ -1348,9 +2083,118 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         controller.turn_completed.connect(_on_smoke_done)
         controller.turn_failed.connect(_on_smoke_failed)
-        QTimer.singleShot(
-            400, lambda: widget.chat_panel.submit_text(smoke_prompt)
+
+    # CASSANDRA belongs to one person, so the app opens as its owner without asking
+    session = sessions.start(identified=not args.smoke_prompt.strip())
+
+    if preload_on_launch:
+        widget.show_startup_screen()
+        startup_manager = StartupManager(
+            engine=engine,
+            memory_manager=memory_manager,
+            greeting_engine=greeting_engine,
+            session=session,
+            config=config,
+            project_root=PROJECT_ROOT,
+            parent=widget,
         )
+
+        def _on_startup_stage(idx: int, total: int, code: str, msg: str) -> None:
+            widget.startup_screen.set_stage(idx, total, code, msg)
+
+        def _on_startup_ready(result: object) -> None:
+            if isinstance(result, StartupResult):
+                backend_lbl = (
+                    "llama.cpp CUDA"
+                    if result.runtime_backend == "llama.cpp"
+                    else result.runtime_backend
+                )
+                active_mv = model_registry.get_active_model()
+                model_lbl = (
+                    f"{active_mv.display_name} ({result.model_id})"
+                    if active_mv is not None and active_mv.model_id == result.model_id
+                    else result.model_id
+                )
+                widget.chat_panel.set_model_loaded(
+                    True,
+                    detail=f"Siap · {model_lbl} aktif ({backend_lbl})",
+                )
+                if (
+                    result.greeting_result is not None
+                    and result.greeting_result.should_display
+                    and result.greeting_result.message
+                ):
+                    widget.chat_panel.set_adaptive_greeting(
+                        result.greeting_result.message
+                    )
+                    print(f"[STARTUP_GREETING] {result.greeting_result.message}")
+                print(
+                    f"[STARTUP_READY] total_ms={result.total_startup_ms:.1f} "
+                    f"warmup_ms={result.warmup_latency_ms:.1f} "
+                    f"offload={result.offloaded_layers}/{result.total_layers}"
+                )
+            widget.startup_screen.set_ready("CASSANDRA siap menemanimu.")
+            widget.show_chat_panel()
+            _schedule_smoke_prompt()
+
+        def _on_startup_failed(user_msg: str, category: str, diag: str) -> None:
+            widget.startup_screen.set_error(user_msg, category, diag)
+            if args.smoke_prompt.strip():
+                logger.error("Startup preload failed during smoke test: %s", user_msg)
+                smoke_exit_code[0] = 2
+                QTimer.singleShot(300, widget.close)
+
+        startup_manager.stage_changed.connect(
+            _on_startup_stage, Qt.ConnectionType.QueuedConnection
+        )
+        startup_manager.startup_succeeded.connect(
+            _on_startup_ready, Qt.ConnectionType.QueuedConnection
+        )
+        startup_manager.startup_failed.connect(
+            _on_startup_failed, Qt.ConnectionType.QueuedConnection
+        )
+        widget.startup_screen.retry_requested.connect(startup_manager.retry)
+    else:
+        greeting = greeting_engine.generate_greeting(session_id=session.session_id)
+        if greeting.should_display:
+            widget.chat_panel.set_adaptive_greeting(greeting.message)
+        _schedule_smoke_prompt()
+
+    def _shutdown() -> None:
+        if startup_manager is not None:
+            startup_manager.cancel_and_cleanup(stop_runtime=False, timeout_s=5.0)
+        should_unload = (
+            engine.is_model_loaded
+            or model_loader.is_loaded
+            or llama_backend.server_manager.is_process_alive
+        )
+        controller.shutdown(timeout_ms=8000, unload_model=should_unload)
+        if embedding_client is not None:
+            try:
+                embedding_client.unload()
+            except Exception:
+                pass
+        sessions.shutdown()
+        if should_unload:
+            reset_shared_model_loader()
+        if tray is not None:
+            tray.hide()
+        app.quit()
+
+    widget.close_requested.connect(_shutdown)
+    widget.show()
+    logger.info(
+        "CASSANDRA launched (mode=%s, always_on_top=%s, active_model=%s, backend=%s, preload=%s).",
+        widget.mode.value,
+        widget.is_always_on_top,
+        engine.active_model_id,
+        engine.active_backend_name,
+        preload_on_launch,
+    )
+
+    if startup_manager is not None:
+        # Start preload immediately after the first GUI paint frame renders
+        QTimer.singleShot(40, startup_manager.start)
 
     if args.auto_close_ms and args.auto_close_ms > 0:
         logger.info("Scheduled auto-close smoke timer: %d ms.", args.auto_close_ms)

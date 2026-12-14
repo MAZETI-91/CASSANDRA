@@ -1,0 +1,178 @@
+{
+  "benchmark": "M6.1.1-Benchmark-C-Memory-Performance-CoResidency",
+  "host": {
+    "ram_total_gb": 11.71,
+    "cpu_physical": 14,
+    "cpu_logical": 20,
+    "gpu_total_mb": 6144.0
+  },
+  "stage1_cpu_only_all_modalities": {
+    "stage": "stage1_cpu_only_740m_bf16_all_modalities",
+    "device": "cpu",
+    "dtype": "bfloat16",
+    "all_4_modalities_succeeded": true,
+    "load_time_s": 16.059,
+    "rss_idle_mb": 2380.0,
+    "rss_peak_mb": 2398.61,
+    "sys_ram_before_avail_mb": 2613.66,
+    "sys_ram_during_avail_mb": 1190.79,
+    "vram_before_mb": 77.0,
+    "vram_during_mb": 77.0,
+    "vram_delta_mb": 0.0,
+    "process_cpu_percent_avg": 614.8,
+    "latency_ms": {
+      "text_cold_ms": 1114.91,
+      "text_warm_ms": 700.04,
+      "image_single_ms": 83171.53,
+      "audio_single_8s_ms": 48897.43,
+      "video_single_4frames_ms": 159359.47
+    },
+    "cosine_sanity": {
+      "text_cook_vs_img_cook": 0.6736,
+      "text_cook_vs_vid_cook": 0.6782,
+      "text_cook_vs_aud_keyboard": 0.5944
+    }
+  },
+  "stage2_gpu_standalone": {
+    "stage": "stage2_gpu_cuda_bf16_740m",
+    "device": "cuda",
+    "dtype": "bfloat16",
+    "load_time_s": 18.835,
+    "rss_idle_mb": 1057.17,
+    "rss_peak_mb": 2117.82,
+    "sys_ram_before_avail_mb": 2793.46,
+    "sys_ram_during_avail_mb": 1413.41,
+    "vram_before_mb": 77.0,
+    "vram_idle_mb": 1595.0,
+    "vram_peak_mb": 2039.0,
+    "vram_after_unload_mb": 209.0,
+    "torch_vram_max_alloc_mb": 1689.23,
+    "latency_ms": {
+      "text_cold_ms": 2615.8,
+      "text_warm_p50_ms": 440.11,
+      "text_warm_p95_ms": 598.29,
+      "image_warm_p50_ms": 759.89,
+      "audio_warm_8s_p50_ms": 795.79,
+      "video_warm_7frames_p50_ms": 1209.6
+    },
+    "batch_32_texts_ms": 1860.77,
+    "batch_32_throughput_docs_per_s": 17.2
+  },
+  "stage3_qwen35_4b_coresidency": {
+    "existing_llama_server_processes_detected": 0,
+    "qwen_model": "D:\\Experiment Area\\Project\\CASSANDRA\\models\\gguf\\qwen35-4b\\Qwen3.5-4B-Q4_K_M.gguf",
+    "tests": [
+      {
+        "mode": "co_270m_cpu_bf16",
+        "status": "aborted_safety_guard",
+        "reason": "free_ram 900.11 MiB < guard 1000.0 MiB",
+        "gpu_pre": {
+          "total_mb": 6144.0,
+          "used_mb": 3265.0,
+          "free_mb": 2738.0
+        },
+        "ram_pre_avail_mb": 900.11
+      },
+      {
+        "mode": "co_270m_cuda_bf16",
+        "status": "passed",
+        "device": "cuda",
+        "load_time_s": 6.903,
+        "embed_op_ms": 1749.77,
+        "worker_rss_peak_mb": 1493.89,
+        "gpu_pre": {
+          "total_mb": 6144.0,
+          "used_mb": 3265.0,
+          "free_mb": 2738.0
+        },
+        "gpu_peak": {
+          "total_mb": 6144.0,
+          "used_mb": 3915.0,
+          "free_mb": 2088.0
+        },
+        "gpu_after_qwen": {
+          "total_mb": 6144.0,
+          "used_mb": 3915.0,
+          "free_mb": 2088.0
+        },
+        "ram_pre_avail_mb": 1085.86,
+        "ram_min_avail_mb": 654.07,
+        "qwen_concurrent_check": {
+          "ok": true,
+          "status": 200,
+          "latency_ms": 1127.65,
+          "response_preview": "Pencarian hybrid lokal menggabungkan keunggulan pencarian lokal dan global untuk memberikan hasil yang lebih relevan dan akurat dengan mempe"
+        }
+      },
+      {
+        "mode": "co_740m_cuda_bf16",
+        "status": "passed",
+        "device": "cuda",
+        "load_time_s": 10.81,
+        "embed_op_ms": 2262.41,
+        "worker_rss_peak_mb": 1910.8,
+        "gpu_pre": {
+          "total_mb": 6144.0,
+          "used_mb": 3265.0,
+          "free_mb": 2738.0
+        },
+        "gpu_peak": {
+          "total_mb": 6144.0,
+          "used_mb": 4931.0,
+          "free_mb": 1072.0
+        },
+        "gpu_after_qwen": {
+          "total_mb": 6144.0,
+          "used_mb": 4931.0,
+          "free_mb": 1072.0
+        },
+        "ram_pre_avail_mb": 948.8,
+        "ram_min_avail_mb": 1009.8,
+        "qwen_concurrent_check": {
+          "ok": true,
+          "status": 200,
+          "latency_ms": 804.48,
+          "response_preview": "Pencarian hybrid lokal menggabungkan keunggulan pencarian lokal dan global untuk memberikan hasil yang lebih relevan dan akurat dengan memah"
+        }
+      },
+      {
+        "mode": "co_740m_cpu_bf16",
+        "status": "aborted_safety_guard",
+        "reason": "free_ram 2221.35 MiB < guard 2400.0 MiB",
+        "gpu_pre": {
+          "total_mb": 6144.0,
+          "used_mb": 3265.0,
+          "free_mb": 2738.0
+        },
+        "ram_pre_avail_mb": 2221.35
+      }
+    ],
+    "qwen_baseline": {
+      "ready": true,
+      "qwen_warmup_check": {
+        "ok": true,
+        "status": 200,
+        "latency_ms": 559.35,
+        "response_preview": "Saya siap membantu Anda dengan segala pertanyaan atau tugas yang Anda butuhkan."
+      },
+      "qwen_rss_mb": 3466.21,
+      "gpu_before_qwen": {
+        "total_mb": 6144.0,
+        "used_mb": 24.0,
+        "free_mb": 5979.0
+      },
+      "gpu_with_qwen_loaded": {
+        "total_mb": 6144.0,
+        "used_mb": 3265.0,
+        "free_mb": 2738.0
+      },
+      "ram_before_qwen_avail_mb": 4256.05,
+      "ram_with_qwen_avail_mb": 1078.98
+    },
+    "gpu_after_qwen_cleanup": {
+      "total_mb": 6144.0,
+      "used_mb": 24.0,
+      "free_mb": 5979.0
+    }
+  }
+}

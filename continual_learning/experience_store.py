@@ -18,19 +18,24 @@ import logging
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Iterator, Optional, Sequence
+from typing import Any, Optional, Sequence
+
+from continual_learning.user_profiles import (
+    ProfileContext,
+    UserProfileStore,
+    profile_transaction,
+)
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "cassandra.db"
 CURRENT_SCHEMA_VERSION = 1
-CURRENT_MONITORING_SCHEMA_VERSION = 1
+CURRENT_MONITORING_SCHEMA_VERSION = 2
 
 
 class FeedbackType(str, Enum):
@@ -214,34 +219,38 @@ def _validate_training_eligibility(
 class ExperienceStore:
     """SQLite-backed local store for explicit feedback, preferences, and exports."""
 
-    def __init__(self, db_path: Optional[Path | str] = None) -> None:
+    def __init__(
+        self,
+        db_path: Optional[Path | str] = None,
+        profile_context: Optional[ProfileContext] = None,
+    ) -> None:
         self._db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._profiles = UserProfileStore(self._db_path)
         self._initialize_database()
+        # Without an explicit context the store serves the owner, as it did before M5.5.
+        self._profile_context = profile_context or ProfileContext(
+            self._profiles.get_owner().profile_id
+        )
 
     @property
     def db_path(self) -> Path:
         """Return resolved local SQLite database path."""
         return self._db_path
 
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """Open a SQLite connection inside an explicit atomic transaction."""
-        conn = sqlite3.connect(str(self._db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA foreign_keys = ON;")
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+    def _transaction(self) -> Any:
+        """Atomic transaction scoped to the active profile via ``active_profile()``."""
+        return profile_transaction(self._db_path, self._profile_context)
 
     def _initialize_database(self) -> None:
         """Create schema tables and apply versioned migrations idempotently."""
-        with self._transaction() as conn:
+        from continual_learning.memory.memory_manager import (
+            apply_memory_migrations,
+            backup_before_migration,
+        )
+
+        backup_before_migration(self._db_path)
+        with profile_transaction(self._db_path, None) as conn:
             conn.execute("PRAGMA journal_mode = WAL;")
             conn.execute(
                 """
@@ -271,8 +280,6 @@ class ExperienceStore:
             self._apply_monitoring_migrations(conn)
 
             # Non-destructive Milestone 4.2 personal memory migration
-            from continual_learning.memory.memory_manager import apply_memory_migrations
-
             apply_memory_migrations(conn)
 
     @staticmethod
@@ -293,99 +300,144 @@ class ExperienceStore:
         if mon_ver >= CURRENT_MONITORING_SCHEMA_VERSION:
             return
 
-        # Non-destructively link feedback_records to request_id and model_id
-        existing_cols = {
-            str(r["name"])
-            for r in conn.execute("PRAGMA table_info(feedback_records)").fetchall()
-        }
-        if "request_id" not in existing_cols:
-            conn.execute("ALTER TABLE feedback_records ADD COLUMN request_id TEXT")
-        if "model_id" not in existing_cols:
-            conn.execute("ALTER TABLE feedback_records ADD COLUMN model_id TEXT")
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_feedback_request_model
-            ON feedback_records (model_id, request_id)
-            """
-        )
-
-        # Model registry table (base + LoRA adapter versions)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS model_registry (
-                model_id TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL,
-                base_model TEXT NOT NULL,
-                base_model_revision TEXT,
-                adapter_path TEXT,
-                adapter_sha256 TEXT,
-                training_stage TEXT NOT NULL DEFAULT 'base',
-                parent_model_id TEXT,
-                registration_timestamp TEXT NOT NULL,
-                evaluation_report_path TEXT,
-                active_status INTEGER NOT NULL DEFAULT 0
-                    CHECK(active_status IN (0, 1)),
-                notes TEXT NOT NULL DEFAULT ''
+        if mon_ver < 1:
+            # Non-destructively link feedback_records to request_id and model_id
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(feedback_records)").fetchall()
+            }
+            if "request_id" not in existing_cols:
+                conn.execute("ALTER TABLE feedback_records ADD COLUMN request_id TEXT")
+            if "model_id" not in existing_cols:
+                conn.execute("ALTER TABLE feedback_records ADD COLUMN model_id TEXT")
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_feedback_request_model
+                ON feedback_records (model_id, request_id)
+                """
             )
-            """
-        )
 
-        # Metadata-only inference logs (NO raw prompt, response, or journal columns)
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS inference_logs (
-                request_id TEXT PRIMARY KEY,
-                timestamp TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                adapter_sha256 TEXT,
-                prompt_version TEXT NOT NULL,
-                safety_policy_version TEXT NOT NULL,
-                device TEXT NOT NULL,
-                inference_status TEXT NOT NULL
-                    CHECK(inference_status IN ('success', 'safety_intercepted', 'error', 'cancelled')),
-                latency_ms REAL NOT NULL DEFAULT 0.0,
-                input_tokens INTEGER NOT NULL DEFAULT 0,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                tokens_per_second REAL,
-                peak_vram_mb REAL,
-                available_system_ram_mb REAL,
-                error_type TEXT
+            # Model registry table (base + LoRA adapter versions)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_registry (
+                    model_id TEXT PRIMARY KEY,
+                    display_name TEXT NOT NULL,
+                    base_model TEXT NOT NULL,
+                    base_model_revision TEXT,
+                    adapter_path TEXT,
+                    adapter_sha256 TEXT,
+                    training_stage TEXT NOT NULL DEFAULT 'base',
+                    parent_model_id TEXT,
+                    registration_timestamp TEXT NOT NULL,
+                    evaluation_report_path TEXT,
+                    active_status INTEGER NOT NULL DEFAULT 0
+                        CHECK(active_status IN (0, 1)),
+                    notes TEXT NOT NULL DEFAULT ''
+                )
+                """
             )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_inference_logs_timestamp
-            ON inference_logs (timestamp)
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_inference_logs_model_ts
-            ON inference_logs (model_id, timestamp)
-            """
-        )
 
-        # Audit trail for model switches and fallback recovery
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS model_switch_events (
-                event_id TEXT PRIMARY KEY,
-                timestamp TEXT NOT NULL,
-                from_model_id TEXT,
-                to_model_id TEXT NOT NULL,
-                status TEXT NOT NULL
-                    CHECK(status IN ('switched', 'fallback', 'failed')),
-                reason TEXT NOT NULL DEFAULT ''
+            # Metadata-only inference logs (NO raw prompt, response, or journal columns)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inference_logs (
+                    request_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    adapter_sha256 TEXT,
+                    prompt_version TEXT NOT NULL,
+                    safety_policy_version TEXT NOT NULL,
+                    device TEXT NOT NULL,
+                    inference_status TEXT NOT NULL
+                        CHECK(inference_status IN ('success', 'safety_intercepted', 'error', 'cancelled')),
+                    latency_ms REAL NOT NULL DEFAULT 0.0,
+                    input_tokens INTEGER NOT NULL DEFAULT 0,
+                    output_tokens INTEGER NOT NULL DEFAULT 0,
+                    tokens_per_second REAL,
+                    peak_vram_mb REAL,
+                    available_system_ram_mb REAL,
+                    error_type TEXT
+                )
+                """
             )
-            """
-        )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inference_logs_timestamp
+                ON inference_logs (timestamp)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_inference_logs_model_ts
+                ON inference_logs (model_id, timestamp)
+                """
+            )
 
-        conn.execute(
-            "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
-            (CURRENT_MONITORING_SCHEMA_VERSION, utc_now_iso()),
-        )
-        logger.info("Applied non-destructive M4 monitoring SQLite migration v1.")
+            # Audit trail for model switches and fallback recovery
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_switch_events (
+                    event_id TEXT PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    from_model_id TEXT,
+                    to_model_id TEXT NOT NULL,
+                    status TEXT NOT NULL
+                        CHECK(status IN ('switched', 'fallback', 'failed')),
+                    reason TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+
+            conn.execute(
+                "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
+                (1, utc_now_iso()),
+            )
+            logger.info("Applied non-destructive M4 monitoring SQLite migration v1.")
+
+        if mon_ver < 2:
+            # Non-destructive v2 migration: multi-backend runtime metadata (llama.cpp / transformers)
+            reg_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(model_registry)").fetchall()
+            }
+            reg_additions = (
+                ("runtime_backend", "TEXT NOT NULL DEFAULT 'transformers'"),
+                ("quantization", "TEXT"),
+                ("model_path", "TEXT"),
+                ("model_sha256", "TEXT"),
+                ("context_length", "INTEGER"),
+                ("runtime_version", "TEXT"),
+                ("model_status", "TEXT NOT NULL DEFAULT 'stable'"),
+            )
+            for col_name, col_ddl in reg_additions:
+                if col_name not in reg_cols:
+                    conn.execute(
+                        f"ALTER TABLE model_registry ADD COLUMN {col_name} {col_ddl}"
+                    )
+
+            log_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(inference_logs)").fetchall()
+            }
+            log_additions = (
+                ("runtime_backend", "TEXT NOT NULL DEFAULT 'transformers'"),
+                ("runtime_version", "TEXT"),
+                ("model_sha256", "TEXT"),
+            )
+            for col_name, col_ddl in log_additions:
+                if col_name not in log_cols:
+                    conn.execute(
+                        f"ALTER TABLE inference_logs ADD COLUMN {col_name} {col_ddl}"
+                    )
+
+            conn.execute(
+                "INSERT INTO monitoring_schema_migrations (version, applied_at) VALUES (?, ?)",
+                (2, utc_now_iso()),
+            )
+            logger.info(
+                "Applied non-destructive monitoring SQLite migration v2 (multi-backend metadata)."
+            )
 
     @staticmethod
     def _apply_migration_v1(conn: sqlite3.Connection) -> None:
@@ -457,7 +509,7 @@ class ExperienceStore:
 
     def get_schema_version(self) -> int:
         """Return currently applied SQLite schema migration version."""
-        with self._transaction() as conn:
+        with profile_transaction(self._db_path, None) as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
             ).fetchone()
@@ -465,7 +517,7 @@ class ExperienceStore:
 
     def get_monitoring_schema_version(self) -> int:
         """Return currently applied M4 monitoring migration version."""
-        with self._transaction() as conn:
+        with profile_transaction(self._db_path, None) as conn:
             row = conn.execute(
                 "SELECT COALESCE(MAX(version), 0) AS v FROM monitoring_schema_migrations"
             ).fetchone()
@@ -554,6 +606,8 @@ class ExperienceStore:
         model_id: Optional[str] = None,
     ) -> FeedbackRecord:
         """Insert a validated explicit feedback record into SQLite."""
+        if not self._profiles.get(self._profile_context.require()).has_memory_space:
+            raise ValidationError("Feedback dari obrolan yang tidak disimpan ikut tidak disimpan.")
         clean_session = (session_id or "").strip()
         clean_user = (user_message or "").strip()
         clean_assistant = (assistant_response or "").strip()
@@ -623,7 +677,7 @@ class ExperienceStore:
                 conn.execute(
                     """
                     INSERT INTO feedback_records (
-                        feedback_id,
+                        profile_id, feedback_id,
                         timestamp,
                         session_id,
                         user_message,
@@ -639,7 +693,7 @@ class ExperienceStore:
                         submission_hash,
                         request_id,
                         model_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         rec_id,
@@ -679,7 +733,7 @@ class ExperienceStore:
         """Retrieve a single feedback record by its primary key."""
         with self._transaction() as conn:
             row = conn.execute(
-                "SELECT * FROM feedback_records WHERE feedback_id = ?",
+                "SELECT * FROM feedback_records WHERE profile_id = active_profile() AND feedback_id = ?",
                 (feedback_id,),
             ).fetchone()
             return self._row_to_feedback(row) if row is not None else None
@@ -698,7 +752,7 @@ class ExperienceStore:
             row = conn.execute(
                 """
                 SELECT * FROM feedback_records
-                WHERE interaction_hash = ?
+                WHERE profile_id = active_profile() AND interaction_hash = ?
                 ORDER BY timestamp DESC, rowid DESC
                 LIMIT 1
                 """,
@@ -715,7 +769,7 @@ class ExperienceStore:
         limit: Optional[int] = None,
     ) -> list[FeedbackRecord]:
         """List stored feedback records with optional parameterized filters."""
-        clauses: list[str] = []
+        clauses: list[str] = ["profile_id = active_profile()"]
         params: list[object] = []
 
         if approved_only:
@@ -739,9 +793,7 @@ class ExperienceStore:
             clauses.append("exported_status = ?")
             params.append(exp_status)
 
-        sql = "SELECT * FROM feedback_records"
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
+        sql = "SELECT * FROM feedback_records WHERE " + " AND ".join(clauses)
         sql += " ORDER BY timestamp DESC, rowid DESC"
         if limit is not None and limit > 0:
             sql += " LIMIT ?"
@@ -867,7 +919,7 @@ class ExperienceStore:
                         submission_hash = ?,
                         request_id = ?,
                         model_id = ?
-                    WHERE feedback_id = ?
+                    WHERE profile_id = active_profile() AND feedback_id = ?
                     """,
                     (
                         new_type,
@@ -907,7 +959,8 @@ class ExperienceStore:
         placeholders = ", ".join("?" for _ in ids)
         with self._transaction() as conn:
             cur = conn.execute(
-                f"UPDATE feedback_records SET exported_status = ? WHERE feedback_id IN ({placeholders})",
+                f"UPDATE feedback_records SET exported_status = ? "
+                f"WHERE profile_id = active_profile() AND feedback_id IN ({placeholders})",
                 (ExportStatus.EXPORTED.value, *ids),
             )
             return int(cur.rowcount)
@@ -916,7 +969,7 @@ class ExperienceStore:
         """Delete a single feedback record by ID."""
         with self._transaction() as conn:
             cur = conn.execute(
-                "DELETE FROM feedback_records WHERE feedback_id = ?",
+                "DELETE FROM feedback_records WHERE profile_id = active_profile() AND feedback_id = ?",
                 (feedback_id,),
             )
             deleted = cur.rowcount > 0
@@ -927,7 +980,7 @@ class ExperienceStore:
     def delete_all_feedback(self) -> int:
         """Delete all stored personal feedback records in one atomic transaction."""
         with self._transaction() as conn:
-            cur = conn.execute("DELETE FROM feedback_records")
+            cur = conn.execute("DELETE FROM feedback_records WHERE profile_id = active_profile()")
             count = int(cur.rowcount)
         logger.info("Deleted all feedback records (count=%d)", count)
         return count
@@ -964,7 +1017,8 @@ class ExperienceStore:
         now = utc_now_iso()
         with self._transaction() as conn:
             existing = conn.execute(
-                "SELECT * FROM user_preferences WHERE preference_category = ?",
+                "SELECT * FROM user_preferences "
+                "WHERE profile_id = active_profile() AND preference_category = ?",
                 (cat,),
             ).fetchone()
             if existing is not None:
@@ -975,7 +1029,7 @@ class ExperienceStore:
                     SET preference_value = ?,
                         updated_at = ?,
                         active_status = ?
-                    WHERE preference_id = ?
+                    WHERE profile_id = active_profile() AND preference_id = ?
                     """,
                     (clean_val, now, 1 if active_status else 0, pref_id),
                 )
@@ -984,19 +1038,19 @@ class ExperienceStore:
                 conn.execute(
                     """
                     INSERT INTO user_preferences (
-                        preference_id,
+                        profile_id, preference_id,
                         preference_category,
                         preference_value,
                         created_at,
                         updated_at,
                         active_status
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?)
                     """,
                     (pref_id, cat, clean_val, now, now, 1 if active_status else 0),
                 )
 
             row = conn.execute(
-                "SELECT * FROM user_preferences WHERE preference_id = ?",
+                "SELECT * FROM user_preferences WHERE profile_id = active_profile() AND preference_id = ?",
                 (pref_id,),
             ).fetchone()
             assert row is not None
@@ -1006,9 +1060,9 @@ class ExperienceStore:
         self, *, active_only: bool = False
     ) -> list[UserPreferenceRecord]:
         """List explicit user preferences."""
-        sql = "SELECT * FROM user_preferences"
+        sql = "SELECT * FROM user_preferences WHERE profile_id = active_profile()"
         if active_only:
-            sql += " WHERE active_status = 1"
+            sql += " AND active_status = 1"
         sql += " ORDER BY preference_category ASC"
         with self._transaction() as conn:
             rows = conn.execute(sql).fetchall()
@@ -1018,7 +1072,7 @@ class ExperienceStore:
         """Delete a single user preference record."""
         with self._transaction() as conn:
             cur = conn.execute(
-                "DELETE FROM user_preferences WHERE preference_id = ?",
+                "DELETE FROM user_preferences WHERE profile_id = active_profile() AND preference_id = ?",
                 (preference_id,),
             )
             return cur.rowcount > 0
@@ -1026,7 +1080,7 @@ class ExperienceStore:
     def delete_all_preferences(self) -> int:
         """Delete all saved user preferences."""
         with self._transaction() as conn:
-            cur = conn.execute("DELETE FROM user_preferences")
+            cur = conn.execute("DELETE FROM user_preferences WHERE profile_id = active_profile()")
             return int(cur.rowcount)
 
     # ------------------------------------------------------------------
@@ -1063,18 +1117,18 @@ class ExperienceStore:
             conn.execute(
                 """
                 INSERT INTO dataset_exports (
-                    export_id,
+                    profile_id, export_id,
                     timestamp,
                     record_count,
                     dataset_hash,
                     output_path,
                     approval_status
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                ) VALUES (active_profile(), ?, ?, ?, ?, ?, ?)
                 """,
                 (exp_id, ts, int(record_count), clean_hash, clean_path, status),
             )
             row = conn.execute(
-                "SELECT * FROM dataset_exports WHERE export_id = ?",
+                "SELECT * FROM dataset_exports WHERE profile_id = active_profile() AND export_id = ?",
                 (exp_id,),
             ).fetchone()
             assert row is not None
@@ -1084,16 +1138,18 @@ class ExperienceStore:
         """Return export history ordered newest first."""
         with self._transaction() as conn:
             rows = conn.execute(
-                "SELECT * FROM dataset_exports ORDER BY timestamp DESC, rowid DESC"
+                "SELECT * FROM dataset_exports WHERE profile_id = active_profile() "
+                "ORDER BY timestamp DESC, rowid DESC"
             ).fetchall()
             return [self._row_to_export(r) for r in rows]
 
     def delete_all_personal_data(self) -> dict[str, int]:
-        """Wipe all local feedback, preferences, and export history atomically."""
+        """Wipe the active profile's feedback, preferences, and export history atomically."""
         with self._transaction() as conn:
-            fb_deleted = int(conn.execute("DELETE FROM feedback_records").rowcount)
-            pref_deleted = int(conn.execute("DELETE FROM user_preferences").rowcount)
-            exp_deleted = int(conn.execute("DELETE FROM dataset_exports").rowcount)
+            fb_deleted, pref_deleted, exp_deleted = (
+                int(conn.execute(f"DELETE FROM {table} WHERE profile_id = active_profile()").rowcount)
+                for table in ("feedback_records", "user_preferences", "dataset_exports")
+            )
         logger.info(
             "Wiped all local experience data (feedback=%d, preferences=%d, exports=%d)",
             fb_deleted,

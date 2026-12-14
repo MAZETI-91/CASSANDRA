@@ -51,6 +51,10 @@ class FeedbackCollector:
         """Return the active conversation session identifier."""
         return self._session_id
 
+    def begin_session(self, session_id: str) -> None:
+        """Attribute further feedback to a newly started conversation."""
+        self._session_id = session_id
+
     def _upsert_interaction_feedback(
         self,
         *,

@@ -573,7 +573,7 @@ def test_sqlite_backward_compatible_migration_and_zero_raw_monitor_leak(
     monitor = ModelMonitor(db_path=db_path, privacy_mode=True)
     manager = MemoryManager(db_path=db_path)
 
-    assert manager.get_memory_schema_version() == 1
+    assert manager.get_memory_schema_version() >= 2
     # Legacy M3 feedback record is 100% preserved
     legacy_rows = store.list_feedback()
     assert len(legacy_rows) == 1

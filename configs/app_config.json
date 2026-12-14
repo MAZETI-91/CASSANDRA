@@ -14,61 +14,75 @@
     "opacity": 0.98
   },
   "model": {
-    "model_id": "Qwen/Qwen3-0.6B",
-    "dtype": "float16",
+    "model_id": "qwen35-4b-q4-k-m",
+    "base_model": "Qwen/Qwen3.5-4B",
+    "runtime_backend": "llama.cpp",
+    "quantization": "Q4_K_M",
+    "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
     "enable_thinking": false,
-    "local_files_only": false,
-    "lazy_load": true
+    "lazy_load": false
+  },
+  "startup": {
+    "preload_on_launch": true,
+    "warmup_max_tokens": 8,
+    "dynamic_greeting_enabled": true,
+    "stale_thread_retire_days": 21
+  },
+  "llama_cpp": {
+    "binary_path": "tools/llama.cpp/llama-server.exe",
+    "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+    "model_alias": "qwen35-4b-q4-k-m",
+    "base_model": "Qwen/Qwen3.5-4B",
+    "quantization": "Q4_K_M",
+    "expected_architecture": "qwen35",
+    "expected_sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
+    "host": "127.0.0.1",
+    "port": 12345,
+    "n_gpu_layers": 99,
+    "context_length": 4096,
+    "parallel_slots": 1,
+    "jinja": true,
+    "reasoning_mode": "off",
+    "reasoning_format": "deepseek",
+    "spec_type": "none",
+    "cache_ram_mib": 512,
+    "flash_attn": "auto",
+    "no_webui": true,
+    "no_mmproj": false,
+    "mmproj_path": "models/gguf/qwen35-4b/mmproj-Qwen3.5-4B-Q8_0.gguf",
+    "mmproj_sha256": "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654",
+    "mmproj_offload": true,
+    "image_max_tokens": 512,
+    "log_verbosity": 4,
+    "startup_timeout_s": 90,
+    "shutdown_timeout_s": 10,
+    "request_timeout_s": 120,
+    "tool_calling_enabled": false,
+    "max_tool_rounds": 3
   },
   "model_registry": {
-    "default_active_model_id": "base-qwen3-0.6b",
-    "fallback_model_id": "base-qwen3-0.6b",
+    "default_active_model_id": "qwen35-4b-q4-k-m",
+    "fallback_model_id": null,
     "min_free_ram_mb": 512,
     "min_free_vram_mb": 1600,
     "registered_models": [
       {
-        "model_id": "base-qwen3-0.6b",
-        "display_name": "Base — Qwen3-0.6B (FP16 Stable)",
-        "base_model": "Qwen/Qwen3-0.6B",
-        "base_model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+        "model_id": "qwen35-4b-q4-k-m",
+        "display_name": "Qwen3.5-4B Q4_K_M",
+        "base_model": "Qwen/Qwen3.5-4B",
+        "base_model_revision": "ggml-org/Qwen3.5-4B-GGUF",
+        "runtime_backend": "llama.cpp",
+        "quantization": "Q4_K_M",
+        "model_path": "models/gguf/qwen35-4b/Qwen3.5-4B-Q4_K_M.gguf",
+        "model_sha256": "217002fa8008ef4fc6d548353a3aebef055a96e6ff8e0e2c0953ef8254a89c14",
+        "context_length": 4096,
+        "runtime_version": "1.1.0-dev (build 1, commit 59b716523)",
         "adapter_path": null,
         "training_stage": "base",
         "parent_model_id": null,
-        "evaluation_report_path": "data/evaluations/milestone2_baseline_report.md",
-        "notes": "Baseline lokal yang sudah terbukti berjalan pada RTX 3050 6 GB; digunakan sebagai model stabil dan fallback default."
-      },
-      {
-        "model_id": "m1-bootstrap-lora",
-        "display_name": "M1 — Bootstrap LoRA (Experimental)",
-        "base_model": "Qwen/Qwen3-0.6B",
-        "base_model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
-        "adapter_path": "models/adapters/m1_bootstrap",
-        "training_stage": "bootstrap_lora",
-        "parent_model_id": "base-qwen3-0.6b",
-        "evaluation_report_path": null,
-        "notes": "Kandidat eksperimental M1 (Bootstrap LoRA). Memerlukan file adapter lokal & paket peft; belum tervalidasi klinis."
-      },
-      {
-        "model_id": "m2a-naive-lora",
-        "display_name": "M2-A — Naive LoRA (Experimental Candidate)",
-        "base_model": "Qwen/Qwen3-0.6B",
-        "base_model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
-        "adapter_path": "models/adapters/m2a_naive",
-        "training_stage": "naive_lora",
-        "parent_model_id": "m1-bootstrap-lora",
-        "evaluation_report_path": null,
-        "notes": "Kandidat eksperimental dengan penilaian personal sementara terbaik; kualitas respons masih perlu ditingkatkan dan bukan untuk penggunaan klinis."
-      },
-      {
-        "model_id": "m2b-replay-lora",
-        "display_name": "M2-B — Replay LoRA (Experimental)",
-        "base_model": "Qwen/Qwen3-0.6B",
-        "base_model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
-        "adapter_path": "models/adapters/m2b_replay",
-        "training_stage": "replay_lora",
-        "parent_model_id": "m1-bootstrap-lora",
-        "evaluation_report_path": null,
-        "notes": "Kandidat eksperimental M2-B (Replay LoRA). Memerlukan file adapter lokal & paket peft; belum tervalidasi klinis."
+        "status": "stable",
+        "evaluation_report_path": "docs/M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md",
+        "notes": "Satu-satunya model produksi utama lokal CASSANDRA (Qwen3.5-4B Q4_K_M via llama.cpp CUDA, 33/33 GPU layer offload pada RTX 3050 6 GB, default ctx=4096)."
       }
     ]
   },
@@ -79,9 +93,10 @@
   },
   "memory": {
     "auto_memory_enabled": true,
+    "rust_backend_mode": "auto",
     "min_confidence": 0.65,
     "top_k_retrieval": 4,
-    "max_context_tokens": 220,
+    "max_context_tokens": 320,
     "temp_memory_expiry_days": 7,
     "max_extraction_queue": 4,
     "min_free_ram_for_extraction_mb": 64,
@@ -107,6 +122,10 @@
     "top_k": 20,
     "repetition_penalty": 1.08
   },
+  "conversation": {
+    "adaptive_depth_enabled": true,
+    "deep_max_new_tokens": 448
+  },
   "paths": {
     "data_dir": "data",
     "journal_dir": "data/journal",
@@ -114,8 +133,6 @@
     "evaluations_dir": "data/evaluations",
     "monitoring_dir": "data/monitoring",
     "models_dir": "models",
-    "base_model_dir": "models/base",
-    "adapters_dir": "models/adapters",
-    "hf_cache_dir": "D:\\Experiment Area\\cache\\huggingface"
+    "gguf_dir": "models/gguf/qwen35-4b"
   }
 }
