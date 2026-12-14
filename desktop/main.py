@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, ContextManager, Optional, Sequence
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -35,7 +35,14 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMenu,
+    QMessageBox,
+    QSystemTrayIcon,
+    QWidget,
+)
 
 from continual_learning.dataset_builder import DatasetBuilder
 from continual_learning.experience_store import ExperienceStore, ExperienceStoreError
@@ -87,6 +94,7 @@ from rag.agentic_orchestrator import AgenticRagOrchestrator
 from rag.embedding_client import EmbeddingServerConfig, LlamaCppEmbeddingClient
 from rag.exa_provider import ExaConfig, ExaSearchProvider
 from rag.exa_security import ExaApiKeyVault
+from rag.exa_tools import ExaTurnBudget, build_exa_tool_definitions
 from rag.multimodal_ingestor import MultimodalKnowledgeIngestor
 from rag.vector_store import RagIndexStore
 
@@ -1798,11 +1806,72 @@ def main(argv: Optional[list[str]] = None) -> int:
         key_vault=exa_vault,
         vision_service=vision_service,
     )
+
+    class _ExaConfirmBridge(QObject):
+        """Thread-safe GUI confirmation bridge for Exa ask-every-time mode."""
+
+        _ask_signal = Signal(str, str, object)
+
+        def __init__(self, parent_widget: QWidget) -> None:
+            super().__init__(parent_widget)
+            self._parent_widget = parent_widget
+            self._ask_signal.connect(
+                self._show_prompt_on_gui_thread,
+                Qt.ConnectionType.QueuedConnection,
+            )
+
+        def _show_prompt_on_gui_thread(
+            self, tool_name: str, preview: str, state: dict[str, Any]
+        ) -> None:
+            try:
+                res = QMessageBox.question(
+                    self._parent_widget,
+                    "Konfirmasi Pencarian Web Eksternal (Exa)",
+                    f"Izinkan CASSANDRA menjalankan {tool_name} ke https://api.exa.ai?\n\n"
+                    f"Query/URL tersanitasi (tanpa data pribadi):\n{preview[:260]}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                state["approved"] = res == QMessageBox.StandardButton.Yes
+            except Exception:
+                state["approved"] = False
+            finally:
+                state["event"].set()
+
+        def confirm(self, tool_name: str, preview: str) -> bool:
+            if QThread.currentThread() == app.thread():
+                state: dict[str, Any] = {"event": threading.Event(), "approved": False}
+                self._show_prompt_on_gui_thread(tool_name, preview, state)
+                return bool(state["approved"])
+            state = {"event": threading.Event(), "approved": False}
+            self._ask_signal.emit(tool_name, preview, state)
+            state["event"].wait(timeout=60.0)
+            return bool(state["approved"])
+
+    exa_confirm_bridge = _ExaConfirmBridge(widget)
+
     rag_orchestrator = AgenticRagOrchestrator(
         rag_store=rag_store,
         embedding_backend=embedding_client,
         memory_manager=memory_manager,
         exa_provider=exa_provider,
+        confirmation_callback=exa_confirm_bridge.confirm,
+    )
+    # Register structured EXA-TOOLS-1 (`exa_search`, `exa_get_contents`) on ToolOrchestrator via ToolPolicy
+    exa_tool_budget = ExaTurnBudget()
+    exa_search_tool, exa_contents_tool = build_exa_tool_definitions(
+        exa_provider,
+        private_terms_supplier=rag_orchestrator._collect_private_terms,
+        turn_budget=exa_tool_budget,
+        confirmation_callback=exa_confirm_bridge.confirm,
+    )
+    tool_orchestrator.register_tool(exa_search_tool)
+    tool_orchestrator.register_tool(exa_contents_tool)
+    tool_orchestrator.add_turn_reset_hook(exa_tool_budget.reset)
+    tool_orchestrator._policy = ToolPolicy(
+        allowed_tool_names=("get_local_datetime", "exa_search", "exa_get_contents"),
+        max_rounds=int(lc_cfg.get("max_tool_rounds", 3)),
+        allow_parallel_tool_calls=False,
     )
     engine.attach_rag_orchestrator(rag_orchestrator, gpu_gate=gpu_gate)
     widget.chat_panel.set_external_search_active(exa_provider.is_configured)
@@ -1948,6 +2017,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             embedding_backend=embedding_client,
             vision_service=vision_service,
             exa_provider=exa_provider,
+            rag_orchestrator=rag_orchestrator,
             on_save_exa_config=_save_exa_toggle_to_config,
             profile_context=profile_context,
             parent=widget,

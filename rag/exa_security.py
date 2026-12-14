@@ -38,6 +38,41 @@ from continual_learning.memory.sensitive_crypto import (
 logger = logging.getLogger(__name__)
 
 EXA_API_KEY_CONTEXT = "exa_external_web_rag_api_key_v1"
+MAX_EXA_API_KEY_CHARS = 256
+
+
+def validate_exa_api_key_format(raw_key: str) -> tuple[bool, str, str]:
+    """Validate and normalize an Exa API key string without ever logging its value.
+
+    Strips surrounding whitespace and matching quotes (e.g., if pasted as ``"uuid"``),
+    and rejects multi-line text, whitespace, control characters, non-ASCII characters,
+    or overly long clipboard pastes so HTTP headers never fail with ``UnicodeEncodeError``.
+    """
+    text = (raw_key or "").strip().strip("\ufeff\u200b\u200c\u200d")
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip().strip("\ufeff\u200b\u200c\u200d")
+    if len(text) < 8:
+        return False, "", "Exa API key terlalu pendek (minimal 8 karakter)."
+    if len(text) > MAX_EXA_API_KEY_CHARS:
+        return (
+            False,
+            "",
+            f"Exa API key terlalu panjang ({len(text)} karakter; maks {MAX_EXA_API_KEY_CHARS}). "
+            "Pastikan Anda hanya menempelkan API key Exa, bukan teks panjang/dokumen.",
+        )
+    if any(ch.isspace() for ch in text):
+        return (
+            False,
+            "",
+            "Exa API key tidak boleh mengandung spasi atau baris baru.",
+        )
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in text):
+        return (
+            False,
+            "",
+            "Exa API key mengandung karakter non-ASCII atau karakter kontrol yang tidak valid untuk header HTTP.",
+        )
+    return True, text, ""
 
 MODALITY_MAX_BYTES: dict[str, int] = {
     "image": 8 * 1024 * 1024,      # 8 MiB
@@ -182,10 +217,10 @@ class ExaApiKeyVault:
         os.replace(tmp, self._path)
 
     def save_api_key(self, api_key: str) -> None:
-        """Encrypt and save Exa API key using Windows DPAPI (fails closed if unavailable)."""
-        clean = (api_key or "").strip()
-        if len(clean) < 8:
-            raise ValueError("Exa API key terlalu pendek atau tidak valid.")
+        """Validate, encrypt, and save Exa API key using Windows DPAPI (fails closed if invalid)."""
+        ok, clean, reason = validate_exa_api_key_format(api_key)
+        if not ok:
+            raise ValueError(reason)
         cipher_b64, scheme = self._vault.encrypt_text(
             clean, associated_context=EXA_API_KEY_CONTEXT
         )
@@ -197,6 +232,18 @@ class ExaApiKeyVault:
             "key_fingerprint": hashlib.sha256(clean.encode("utf-8")).hexdigest()[:10],
         }
         self._write_store(data)
+
+    def inspect_key_health(self) -> tuple[bool, str]:
+        """Verify stored key exists, decrypts via DPAPI, and passes ASCII HTTP-header validation."""
+        if not self.has_api_key():
+            return False, "API key belum dikonfigurasi."
+        raw = self.load_api_key()
+        if not raw:
+            return False, "Gagal mendekripsi API key melalui Windows DPAPI."
+        ok, _clean, reason = validate_exa_api_key_format(raw)
+        if not ok:
+            return False, f"Format API key tersimpan tidak valid: {reason}"
+        return True, "ok"
 
     def has_api_key(self) -> bool:
         entry = self._read_store().get("exa_api_key")

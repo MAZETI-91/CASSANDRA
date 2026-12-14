@@ -9,6 +9,7 @@ PRIVACY: Never logs raw user messages or assistant responses in standard logs.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -2598,6 +2599,11 @@ class InferenceEngine:
         rag_res: Optional[Any] = None
         rag_context_block: Optional[str] = None
         rag_attach_images: list[str] = []
+        exa_provider = getattr(self._rag_orchestrator, "exa_provider", None) if self._rag_orchestrator is not None else None
+        exa_enabled = bool(exa_provider is not None and exa_provider.is_enabled)
+        exa_configured = bool(exa_provider is not None and exa_provider.is_configured)
+        exa_search_calls_before = int(getattr(exa_provider, "_session_search_calls", 0) or 0) if exa_provider is not None else 0
+        exa_contents_calls_before = int(getattr(exa_provider, "_session_contents_calls", 0) or 0) if exa_provider is not None else 0
         if self._rag_orchestrator is not None:
             try:
                 rag_res = self._rag_orchestrator.orchestrate(
@@ -2612,6 +2618,21 @@ class InferenceEngine:
                 logger.warning("Agentic RAG orchestration skipped safely: %s", exc)
         elif image_paths:
             rag_attach_images = [str(p) for p in image_paths if p]
+
+        # Inject concise truthful 1-line Exa capability note when user asks about internet/web capability
+        if (
+            not rag_context_block
+            and self._rag_orchestrator is not None
+            and hasattr(self._rag_orchestrator, "external_capability_note")
+            and re.search(
+                r"\b(?:internet|online|offline|browsing|browse|web|google|exa|akses\s+web|terhubung)\b",
+                cleaned_message,
+                re.IGNORECASE,
+            )
+        ):
+            cap_note = self._rag_orchestrator.external_capability_note()
+            if cap_note:
+                rag_context_block = cap_note
 
         built = self._prompt_manager.build_prompt(
             user_message=cleaned_message,
@@ -2757,6 +2778,34 @@ class InferenceEngine:
 
         tool_rounds = 0
         tool_names_executed: tuple[str, ...] = ()
+        llm_tool_traces: tuple[Any, ...] = ()
+        registered_tool_names: list[str] = (
+            [
+                str(t.get("function", {}).get("name", ""))
+                for t in self._tool_orchestrator.list_allowed_openai_tools()
+                if isinstance(t, dict)
+            ]
+            if self._tool_orchestrator is not None
+            else []
+        )
+        # Allow Qwen3.5-4B to invoke policy-gated Exa tools directly on open-world turns
+        # when Exa is explicitly enabled and deterministic pre-retrieval did not already handle it.
+        allow_dynamic_exa_tools = bool(
+            exa_configured
+            and self._tool_orchestrator is not None
+            and ("exa_search" in registered_tool_names or "exa_get_contents" in registered_tool_names)
+            and (
+                rag_res is None
+                or (
+                    not getattr(rag_res, "used_external_web", False)
+                    and not getattr(rag_res, "external_search_blocked_reason", None)
+                    and getattr(rag_res, "route", "none") == "none"
+                )
+            )
+            and strategy.response_scope not in (ResponseScope.SIMPLE_SOCIAL,)
+            and trace_scope not in ("specific_attribute", "person_profile_recall", "person_fact_lookup")
+            and not retrieved_memory_ids
+        )
         try:
             gpu_slot = (
                 self._gpu_gate.interactive_slot()
@@ -2765,13 +2814,14 @@ class InferenceEngine:
             )
             with gpu_slot:
                 if (
-                    self._tool_calling_enabled
+                    (self._tool_calling_enabled or allow_dynamic_exa_tools)
                     and self._tool_orchestrator is not None
-                    and self._tool_orchestrator.list_allowed_openai_tools()
+                    and registered_tool_names
                 ):
                     orch = self._tool_orchestrator.run(llama, req, enable_tools=True)
                     resp = orch.response
                     tool_rounds = orch.tool_rounds
+                    llm_tool_traces = tuple(orch.traces)
                     tool_names_executed = tuple(
                         t.tool_name for t in orch.traces if t.status == "executed"
                     )
@@ -2901,8 +2951,122 @@ class InferenceEngine:
                 log_model_sha256=resp.model_sha256,
             )
 
+            # EXA-TOOLS-1.1 Sanitized Per-Turn Agentic Tool Diagnostics (zero personal data / API keys)
+            rag_tool_calls = tuple(getattr(rag_res, "tool_calls", ()) or ()) if rag_res is not None else ()
+            exa_rag_calls = [
+                t for t in rag_tool_calls if getattr(t, "tool_name", "") in ("exa_search", "exa_get_contents", "search_external_web_exa")
+            ]
+            llm_selected_tools = [getattr(t, "tool_name", "") for t in llm_tool_traces if getattr(t, "tool_name", "")]
+            exa_llm_traces = [t for t in llm_tool_traces if getattr(t, "tool_name", "") in ("exa_search", "exa_get_contents")]
+            exa_search_calls_after = int(getattr(exa_provider, "_session_search_calls", 0) or 0) if exa_provider is not None else 0
+            exa_contents_calls_after = int(getattr(exa_provider, "_session_contents_calls", 0) or 0) if exa_provider is not None else 0
+            provider_delta = (exa_search_calls_after - exa_search_calls_before) + (exa_contents_calls_after - exa_contents_calls_before)
+
+            blocked_reason = getattr(rag_res, "external_search_blocked_reason", None) if rag_res is not None else None
+            provider_error_code: Optional[str] = None
+            if blocked_reason:
+                br_low = str(blocked_reason).lower()
+                if "awaiting_explicit_user_confirmation" in br_low or "awaiting_confirmation" in br_low:
+                    provider_error_code = "awaiting_confirmation"
+                else:
+                    for code_candidate in (
+                        "invalid_api_key",
+                        "disabled",
+                        "missing_api_key",
+                        "rate_limited",
+                        "timeout",
+                        "network_failure",
+                        "service_unavailable",
+                        "budget_exceeded",
+                        "privacy_blocked",
+                        "bad_request",
+                    ):
+                        if code_candidate in br_low:
+                            provider_error_code = code_candidate
+                            break
+                if provider_error_code is None:
+                    provider_error_code = str(blocked_reason)[:64]
+
+            used_ext_web_final = bool(
+                (rag_res is not None and getattr(rag_res, "used_external_web", False))
+                or any(t.status == "executed" for t in exa_llm_traces)
+            )
+            evidence_count = len(getattr(rag_res, "citations", ()) or ()) if rag_res is not None else 0
+            if exa_rag_calls or exa_llm_traces:
+                all_statuses = [getattr(t, "status", "") for t in exa_rag_calls] + [getattr(t, "status", "") for t in exa_llm_traces]
+                if any(s == "rejected_policy" for s in all_statuses):
+                    tool_policy_result = "rejected_policy"
+                elif any(s == "rejected_malformed" for s in all_statuses):
+                    tool_policy_result = "rejected_malformed"
+                elif provider_error_code == "disabled":
+                    tool_policy_result = "blocked_disabled"
+                elif provider_error_code == "awaiting_confirmation":
+                    tool_policy_result = "blocked_permission"
+                elif any(s == "executed" for s in all_statuses):
+                    tool_policy_result = "executed"
+                else:
+                    tool_policy_result = all_statuses[-1] or "not_invoked"
+            else:
+                tool_policy_result = "allowed_standby" if allow_dynamic_exa_tools else "not_invoked"
+
+            permission_granted = bool(
+                exa_configured
+                and provider_error_code not in ("disabled", "awaiting_confirmation", "missing_api_key")
+            )
+            provider_call_started = bool(
+                provider_delta > 0
+                or (
+                    bool(exa_rag_calls)
+                    and provider_error_code not in ("disabled", "awaiting_confirmation", "missing_api_key")
+                )
+                or bool(exa_llm_traces)
+            )
+            provider_call_completed = bool(used_ext_web_final or (provider_delta > 0 and provider_error_code is None))
+
+            exa_turn_diagnostics = {
+                "external_search_enabled": exa_enabled,
+                "permission_granted": permission_granted,
+                "tool_definitions_registered": list(registered_tool_names),
+                "tool_selected_by_llm": llm_selected_tools,
+                "tool_policy_result": tool_policy_result,
+                "provider_call_started": provider_call_started,
+                "provider_call_completed": provider_call_completed,
+                "provider_error_code": provider_error_code,
+                "evidence_count": evidence_count,
+            }
+            logger.info(
+                "EXA_TURN_DIAGNOSTICS %s",
+                json.dumps(exa_turn_diagnostics, ensure_ascii=False),
+            )
+            if self._rag_orchestrator is not None and hasattr(self._rag_orchestrator, "record_turn_diagnostics"):
+                try:
+                    self._rag_orchestrator.record_turn_diagnostics(exa_turn_diagnostics)
+                except Exception:
+                    pass
+
+            final_rag_diag: Optional[dict[str, Any]] = (
+                rag_res.to_diagnostics_dict()
+                if rag_res is not None and hasattr(rag_res, "to_diagnostics_dict")
+                else {}
+            )
+            if isinstance(final_rag_diag, dict):
+                final_rag_diag["exa_turn_diagnostics"] = exa_turn_diagnostics
+
+            final_response_text = post_check.final_text
+            if used_ext_web_final and rag_res is not None:
+                ext_cits = [
+                    c for c in (getattr(rag_res, "citations", ()) or ())
+                    if isinstance(c, dict) and c.get("domain") == "external_web" and c.get("url")
+                ]
+                if ext_cits and not any(str(c["url"]) in final_response_text for c in ext_cits):
+                    src_lines = [
+                        f"- {str(c.get('title') or c.get('source_domain') or 'Sumber web')[:90]}: {c['url']}"
+                        for c in ext_cits[:3]
+                    ]
+                    final_response_text = f"{final_response_text.rstrip()}\n\nSumber web (Exa):\n" + "\n".join(src_lines)
+
             return InferenceResult(
-                response_text=post_check.final_text,
+                response_text=final_response_text,
                 latency_ms=resp.latency_ms,
                 prompt_tokens=resp.prompt_tokens,
                 generated_tokens=resp.generated_tokens,
@@ -2936,8 +3100,8 @@ class InferenceEngine:
                 rag_used_local_knowledge=bool(getattr(rag_res, "used_local_knowledge", False)) if rag_res is not None else False,
                 rag_used_visual_reinspection=bool(attached_visual_count > 0 or (rag_res is not None and getattr(rag_res, "used_visual_reinspection", False))),
                 rag_used_video_frames=bool(getattr(rag_res, "used_video_frames", False)) if rag_res is not None else False,
-                rag_used_external_web=bool(getattr(rag_res, "used_external_web", False)) if rag_res is not None else False,
-                rag_diagnostics=rag_res.to_diagnostics_dict() if rag_res is not None and hasattr(rag_res, "to_diagnostics_dict") else None,
+                rag_used_external_web=used_ext_web_final,
+                rag_diagnostics=final_rag_diag,
             )
         except BackendCancelledError as exc:
             err_elapsed = (time.perf_counter() - start_ts) * 1000.0

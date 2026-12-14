@@ -180,6 +180,67 @@ class ToolPolicy:
                         f"Argument '{key}' must be {expected_type}, got {type(value).__name__}.",
                     )
 
+            # Enforce enum constraints when declared
+            allowed_enum = prop_schema.get("enum")
+            if isinstance(allowed_enum, list) and value not in allowed_enum:
+                return (
+                    False,
+                    "rejected_malformed",
+                    f"Argument '{key}' must be one of {allowed_enum}, got {value!r}.",
+                )
+
+            # Enforce numeric bounds when declared
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                min_val = prop_schema.get("minimum")
+                max_val = prop_schema.get("maximum")
+                if min_val is not None and value < min_val:
+                    return (
+                        False,
+                        "rejected_malformed",
+                        f"Argument '{key}' must be >= {min_val}, got {value}.",
+                    )
+                if max_val is not None and value > max_val:
+                    return (
+                        False,
+                        "rejected_malformed",
+                        f"Argument '{key}' must be <= {max_val}, got {value}.",
+                    )
+
+            # Enforce array bounds and element types when declared
+            if isinstance(value, list):
+                min_items = prop_schema.get("minItems")
+                max_items = prop_schema.get("maxItems")
+                if min_items is not None and len(value) < int(min_items):
+                    return (
+                        False,
+                        "rejected_malformed",
+                        f"Argument '{key}' requires at least {min_items} item(s).",
+                    )
+                if max_items is not None and len(value) > int(max_items):
+                    return (
+                        False,
+                        "rejected_malformed",
+                        f"Argument '{key}' allows at most {max_items} item(s), got {len(value)}.",
+                    )
+                items_schema = prop_schema.get("items")
+                if isinstance(items_schema, dict):
+                    item_type = items_schema.get("type")
+                    if isinstance(item_type, str) and item_type in _JSON_TYPE_VALIDATORS:
+                        item_py_types = _JSON_TYPE_VALIDATORS[item_type]
+                        for idx, elem in enumerate(value):
+                            if item_type in ("integer", "number") and isinstance(elem, bool):
+                                return (
+                                    False,
+                                    "rejected_malformed",
+                                    f"Argument '{key}[{idx}]' must be {item_type}, got boolean.",
+                                )
+                            if not isinstance(elem, item_py_types):
+                                return (
+                                    False,
+                                    "rejected_malformed",
+                                    f"Argument '{key}[{idx}]' must be {item_type}, got {type(elem).__name__}.",
+                                )
+
         return True, "ok", ""
 
 
@@ -195,6 +256,10 @@ class ToolOrchestrator:
         for tool in tools or ():
             self.register_tool(tool)
         self._policy = policy or ToolPolicy(max_rounds=MAX_TOOL_ROUNDS)
+        self._turn_reset_hooks: list[Callable[[], None]] = []
+
+    def add_turn_reset_hook(self, hook: Callable[[], None]) -> None:
+        self._turn_reset_hooks.append(hook)
 
     @property
     def policy(self) -> ToolPolicy:
@@ -221,6 +286,11 @@ class ToolOrchestrator:
         enable_tools: bool = True,
     ) -> ToolOrchestrationResult:
         """Execute up to ``policy.max_rounds`` (<= 3) policy-gated tool rounds."""
+        for hook in self._turn_reset_hooks:
+            try:
+                hook()
+            except Exception:
+                pass
         openai_tools = self.list_allowed_openai_tools() if enable_tools else []
         working_messages: list[dict[str, Any]] = [dict(m) for m in request.messages]
 

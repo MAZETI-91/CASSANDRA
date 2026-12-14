@@ -55,6 +55,7 @@ class KnowledgeRagDialog(QDialog):
     external_search_state_changed = Signal(bool)
     _job_progress = Signal(str)
     _job_finished = Signal(bool, str)
+    _exa_test_finished = Signal(object)
 
     def __init__(
         self,
@@ -65,6 +66,7 @@ class KnowledgeRagDialog(QDialog):
         embedding_backend: Optional[Any] = None,
         vision_service: Optional[Any] = None,
         exa_provider: Optional[ExaSearchProvider] = None,
+        rag_orchestrator: Optional[Any] = None,
         on_save_exa_config: Optional[Callable[[bool, bool], None]] = None,
         profile_context: Optional[Any] = None,
         parent: Optional[QWidget] = None,
@@ -76,6 +78,7 @@ class KnowledgeRagDialog(QDialog):
         self._embedding = embedding_backend
         self._vision = vision_service
         self._exa = exa_provider
+        self._rag_orchestrator = rag_orchestrator
         self._on_save_exa_config = on_save_exa_config
         self._profile_context = profile_context
 
@@ -88,6 +91,7 @@ class KnowledgeRagDialog(QDialog):
 
         self._job_progress.connect(self._on_job_progress, Qt.ConnectionType.QueuedConnection)
         self._job_finished.connect(self._on_job_finished, Qt.ConnectionType.QueuedConnection)
+        self._exa_test_finished.connect(self._on_exa_test_finished, Qt.ConnectionType.QueuedConnection)
 
         self._build_ui()
         self._apply_styles()
@@ -250,6 +254,22 @@ class KnowledgeRagDialog(QDialog):
         clear_key_btn.clicked.connect(self._on_clear_exa_key)
         key_row.addWidget(clear_key_btn)
         lay.addLayout(key_row)
+
+        conn_row = QHBoxLayout()
+        conn_row.setSpacing(8)
+        self._test_exa_btn = QPushButton("Test Exa Connection", tab)
+        self._test_exa_btn.setObjectName("secondaryButton")
+        self._test_exa_btn.setToolTip(
+            "Uji validitas API key & konektivitas ke https://api.exa.ai dengan permintaan minimal."
+        )
+        self._test_exa_btn.clicked.connect(self._on_test_exa_connection)
+        conn_row.addWidget(self._test_exa_btn)
+
+        self._exa_conn_result_lbl = QLabel("Belum diuji.", tab)
+        self._exa_conn_result_lbl.setObjectName("statusHint")
+        self._exa_conn_result_lbl.setWordWrap(True)
+        conn_row.addWidget(self._exa_conn_result_lbl, 1)
+        lay.addLayout(conn_row)
 
         self._exa_status_lbl = QLabel("", tab)
         self._exa_status_lbl.setObjectName("dialogSubtitle")
@@ -458,6 +478,8 @@ class KnowledgeRagDialog(QDialog):
             self._status_lbl.setText("Exa API Key berhasil dienkripsi dan disimpan lewat Windows DPAPI.")
             self.external_search_state_changed.emit(self._exa.is_configured)
             self._refresh_exa_view()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Format Exa API Key Tidak Valid", str(exc))
         except Exception as exc:
             QMessageBox.critical(self, "DPAPI Error", f"Gagal mengenkripsi Exa API Key: {exc}")
 
@@ -466,13 +488,51 @@ class KnowledgeRagDialog(QDialog):
             return
         self._exa.key_vault.clear_api_key()
         self._status_lbl.setText("Exa API Key dihapus dari vault DPAPI lokal.")
+        if hasattr(self, "_exa_conn_result_lbl"):
+            self._exa_conn_result_lbl.setText("Belum diuji.")
         self.external_search_state_changed.emit(self._exa.is_configured)
+        self._refresh_exa_view()
+
+    def _on_test_exa_connection(self) -> None:
+        if self._exa is None:
+            return
+        if not self._exa.key_vault.has_api_key():
+            self._exa_conn_result_lbl.setText("API key belum diatur — simpan key terlebih dahulu.")
+            return
+        self._test_exa_btn.setEnabled(False)
+        self._exa_conn_result_lbl.setText("Menguji koneksi ke https://api.exa.ai...")
+
+        def _worker() -> None:
+            try:
+                res = self._exa.test_connection(timeout_s=8.0)
+            except Exception as exc:
+                from rag.exa_provider import ExaConnectionTestResult
+
+                res = ExaConnectionTestResult(
+                    ok=False,
+                    status_code="network_failure",
+                    status_label="Network failure",
+                    message=f"Gagal menguji koneksi ({type(exc).__name__}).",
+                    latency_ms=0.0,
+                )
+            self._exa_test_finished.emit(res)
+
+        threading.Thread(target=_worker, name="CassandraExaConnTest", daemon=True).start()
+
+    def _on_exa_test_finished(self, res: object) -> None:
+        self._test_exa_btn.setEnabled(True)
+        label = getattr(res, "status_label", "Error")
+        msg = getattr(res, "message", "")
+        self._exa_conn_result_lbl.setText(f"[{label}] {msg}")
+        self._status_lbl.setText(f"Test Exa Connection: {label}")
         self._refresh_exa_view()
 
     def _refresh_exa_view(self) -> None:
         if self._exa is None:
             self._exa_enable_chk.setEnabled(False)
             self._exa_ask_chk.setEnabled(False)
+            if hasattr(self, "_test_exa_btn"):
+                self._test_exa_btn.setEnabled(False)
             self._exa_status_lbl.setText("ExaSearchProvider belum terpasang.")
             return
         st = self._exa.status_summary()
@@ -482,11 +542,19 @@ class KnowledgeRagDialog(QDialog):
         self._exa_ask_chk.blockSignals(True)
         self._exa_ask_chk.setChecked(bool(st["ask_every_time"]))
         self._exa_ask_chk.blockSignals(False)
-        active_str = "AKTIF (siap dipakai)" if st["is_active"] else "NONAKTIF (100% lokal)"
+        active_str = "AKTIF (Web Exa siap dipakai)" if st["is_active"] else "NONAKTIF (100% lokal · zero outbound)"
+        key_health_ok, key_health_msg = self._exa.key_vault.inspect_key_health()
+        key_line = st["key_status"]
+        if st["has_api_key"] and not key_health_ok:
+            key_line = f"⚠ {st['key_status']} — {key_health_msg}"
+        cost_val = st.get("session_estimated_cost_usd")
+        cost_str = f"${cost_val:.4f}" if cost_val is not None else "Belum ada / tidak dilaporkan"
         self._exa_status_lbl.setText(
             f"Status: {active_str}\n"
-            f"Status API Key: {st['key_status']}\n"
-            f"Kuota sesi: {st['session_requests_used']} / {st['session_requests_limit']} permintaan"
+            f"Status API Key: {key_line}\n"
+            f"Penggunaan sesi: {st['session_requests_used']} / {st['session_requests_limit']} permintaan "
+            f"(search: {st.get('session_search_calls', 0)}, contents: {st.get('session_contents_calls', 0)})\n"
+            f"Estimasi biaya sesi (dari Exa): {cost_str}"
         )
 
     def refresh_all(self) -> None:
@@ -510,6 +578,16 @@ class KnowledgeRagDialog(QDialog):
         vis_diag = self._vision.status_summary() if self._vision is not None else {"vision_configured": False}
         emb_diag = self._embedding.diagnostics() if self._embedding is not None else {"status": "disabled"}
         exa_diag = self._exa.status_summary() if self._exa is not None else {"enabled": False}
+        key_health = (
+            self._exa.key_vault.inspect_key_health()
+            if self._exa is not None
+            else (False, "provider_not_attached")
+        )
+        last_turn_diag = (
+            self._rag_orchestrator.last_turn_diagnostics
+            if self._rag_orchestrator is not None and hasattr(self._rag_orchestrator, "last_turn_diagnostics")
+            else {}
+        )
         lines = [
             "=== VECTOR & KNOWLEDGE STORE (data/rag_index.db) ===",
             f"Backend Aktif       : {vdiag['active_backend']} (sqlite-vec={vdiag['sqlite_vec_version']})",
@@ -531,8 +609,9 @@ class KnowledgeRagDialog(QDialog):
             f"Diagnostics         : {emb_diag}",
             "",
             "=== EXTERNAL WEB SEARCH (EXA — OPT-IN DEFAULT OFF) ===",
-            f"Status              : enabled={exa_diag.get('enabled')} active={exa_diag.get('is_active')}",
-            f"API Key Vault       : {exa_diag.get('key_status', 'N/A')}",
+            f"Status              : enabled={exa_diag.get('enabled')} active={exa_diag.get('is_active')} ask_every_time={exa_diag.get('ask_every_time')}",
+            f"API Key Vault       : {exa_diag.get('key_status', 'N/A')} (health={key_health[0]}: {key_health[1]})",
+            f"Last Turn Exa Diag  : {last_turn_diag or 'Belum ada turn di sesi ini'}",
         ]
         self._diag_view.setPlainText("\n".join(lines))
 
