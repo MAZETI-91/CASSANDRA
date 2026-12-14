@@ -1799,6 +1799,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             memory_manager=memory_manager,
             export_dir=memory_export_dir,
             parent=widget,
+            memory_retriever=memory_retriever,
         )
         dlg.people_requested.connect(sessions.open_people)
         dlg.people_requested.connect(dlg.refresh_memories)

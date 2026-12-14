@@ -36,25 +36,45 @@ def build_response_relevance_guidance(
     response_length: str,
     interaction_style: str,
     max_questions: int,
+    response_scope: str = "",
+    explicit_user_override: str | None = None,
 ) -> str:
-    """Build concise zero-LLM proportionality guidance from the active M5.1 strategy."""
+    """Build concise zero-LLM proportionality guidance from the active M5.1/M5.7.5 strategy."""
     lvl = (conversation_level or "casual").strip().lower()
     length = (response_length or "short").strip().lower()
     style = (interaction_style or "").strip().lower()
+    scope = (response_scope or "").strip().upper()
+    override = (explicit_user_override or "").strip().lower()
 
+    if override == "concise" or scope == "DIRECT_FACT":
+        return (
+            "PROPORSIONALITAS (SINGKAT): Jawab langsung 1 kalimat (<=25 kata) hanya dengan fakta diminta; "
+            "tanpa info tambahan atau penutup generik."
+        )
+    if override == "detailed" or override.startswith("explanatory_persona") or scope in ("ANALYSIS", "ACTION_PLANNING", "EXPLANATION"):
+        if length in ("medium", "deep"):
+            return (
+                f"PROPORSIONALITAS ({scope or 'TERSTRUKTUR'}): "
+                "Uraikan komprehensif & terstruktur sesuai permintaan, hubungkan fakta memori relevan, hindari penutup generik."
+            )
+    if scope == "SIMPLE_SOCIAL" and (length == "very_short" or "casual" in lvl):
+        q_hint = (
+            "JANGAN tutup dengan pertanyaan/penutup generik."
+            if int(max_questions) == 0
+            else "Pertanyaan opsional (maks 1 bila natural; tanpa penutup generik)."
+        )
+        return f"PROPORSIONALITAS (SIMPLE_SOCIAL): 1 kalimat singkat & hangat (<=25 kata), jangan rangkum memori. {q_hint}"
+    if scope == "REFLECTIVE" or "reflective" in lvl:
+        return (
+            "PROPORSIONALITAS (REFLECTIVE): 1–3 paragraf pendek (40–120 kata), dengarkan dulu sebelum solusi, maks 1 pertanyaan bermakna."
+        )
     if "casual" in lvl or length in ("very_short", "short"):
         q_hint = (
-            "Tidak perlu bertanya balik jika tanggapan langsung sudah cukup."
+            "Tanpa pertanyaan balik."
             if int(max_questions) == 0
-            else "Boleh maksimal 1 pertanyaan ringan hanya jika benar-benar natural."
+            else "Maks 1 pertanyaan ringan bila natural."
         )
-        return (
-            "PROPORSIONALITAS RESPONS (RINGAN/LANGSUNG): "
-            "Jawab langsung dan singkat (1–2 kalimat) sesuai pesan pengguna saja. "
-            "Jangan buat paragraf panjang, jangan tambahkan validasi emosional berlebihan, "
-            "jangan pakai penutup generik, dan jangan sebut memori lama yang tidak relevan. "
-            f"{q_hint}"
-        )
+        return f"PROPORSIONALITAS (RINGAN/LANGSUNG): 1–2 kalimat langsung sesuai pesan, tanpa paragraf panjang/penutup generik. {q_hint}"
     if style == "structured_technical":
         return (
             "PROPORSIONALITAS RESPONS (TEKNIS): "

@@ -51,6 +51,41 @@ class ResponseLength(str, Enum):
     DEEP = "deep"              # thorough multi-angle reflection or complex explanation
 
 
+class ResponseScope(str, Enum):
+    """Per-turn response need classification combined with ConversationLevel (M5.7.5)."""
+
+    DIRECT_FACT = "DIRECT_FACT"
+    SIMPLE_SOCIAL = "SIMPLE_SOCIAL"
+    MULTI_FACT = "MULTI_FACT"
+    BROAD_RECALL = "BROAD_RECALL"
+    EXPLANATION = "EXPLANATION"
+    ANALYSIS = "ANALYSIS"
+    REFLECTIVE = "REFLECTIVE"
+    ACTION_PLANNING = "ACTION_PLANNING"
+
+
+@dataclass(frozen=True)
+class ResponseBudget:
+    """Soft adaptive response-length & question budget guidance (never a rigid template)."""
+
+    target_sentences: str
+    max_words_guide: Optional[int]
+    min_words_guide: int
+    max_new_tokens: int
+    question_budget: int
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_sentences": self.target_sentences,
+            "max_words_guide": self.max_words_guide,
+            "min_words_guide": self.min_words_guide,
+            "max_new_tokens": self.max_new_tokens,
+            "question_budget": self.question_budget,
+            "summary": self.summary,
+        }
+
+
 class InteractionStyle(str, Enum):
     """Conversational posture CASSANDRA should take on the current turn."""
 
@@ -111,6 +146,9 @@ class ConversationStrategy:
     temperature_cap: float = 0.55
     instruction_block: str = ""
     reply_language: Optional[str] = None  # only when it is not Indonesian
+    response_scope: ResponseScope = ResponseScope.SIMPLE_SOCIAL
+    explicit_user_override: Optional[str] = None
+    response_budget: Optional[ResponseBudget] = None
 
 
 # --- Conservative Indonesian + English signal regexes ---
@@ -214,8 +252,87 @@ _DEEP_TALK_EXPLICIT_RE = re.compile(
 )
 
 _BRIEF_OVERRIDE_RE = re.compile(
-    r"\b(?:secara\s+singkat|singkat\s*(?:aja|saja)?|ringkas\s*(?:aja|saja)?"
-    r"|jawab\s+singkat|langsung\s+ke\s+inti|to\s+the\s+point|in\s+short|briefly)\b",
+    r"\b(?:secara\s+singkat|singkat\s*(?:aja|saja|dong)|ringkas\s*(?:aja|saja|dong)"
+    r"|jawab(?:nya)?\s+(?:dengan\s+|secara\s+)?(?:singkat|ringkas|pendek)(?:\s+(?:aja|saja|dong))?"
+    r"|langsung\s+ke\s+inti(?:nya)?|to\s+the\s+point|in\s+short|briefly|keep\s+it\s+(?:short|brief))\b",
+    re.IGNORECASE,
+)
+
+_DETAILED_OVERRIDE_RE = re.compile(
+    r"\b(?:jelas(?:in|kan)\s+(?:dengan\s+|secara\s+)?(?:lebih\s+)?(?:detail|rinci|lengkap|mendalam|panjang)"
+    r"|(?:bahas|urai(?:in|kan)|jawab|cerita(?:in|kan))\s+(?:dengan\s+|secara\s+)?(?:lebih\s+)?(?:detail|rinci|lengkap|mendalam)"
+    r"|lebih\s+(?:detail|rinci|lengkap|mendalam)(?:\s+(?:dong|ya|lagi))?"
+    r"|secara\s+(?:detail|rinci|lengkap)|panjang\s+lebar"
+    r"|explain\s+(?:in\s+)?(?:more\s+)?detail|more\s+detail(?:ed|s)?)\b",
+    re.IGNORECASE,
+)
+
+_EXPLANATORY_PERSONA_RE = re.compile(
+    r"\b(?:(?:coba\s+|tolong\s+)?jelas(?:in|kan)\s+(?:seperti|kayak|layaknya|ala)\s+"
+    r"(?P<persona>dosen|guru|mentor|tutor|senior|praktisi|teman|anak\s+kecil|pemula)"
+    r"|explain\s+like\s+(?:a\s+)?(?P<persona2>professor|teacher|mentor|i'?m\s+five))\b",
+    re.IGNORECASE,
+)
+
+_BROAD_RECALL_OVERRIDE_RE = re.compile(
+    r"\b(?:(?:coba\s+|tolong\s+)?(?:rangkum|ringkas|sebut(?:in|kan)|cerita(?:in|kan))\s+"
+    r"(?:semua(?:nya)?(?:\s+yang\s+kamu\s+(?:ingat|tahu|tau|simpan))?"
+    r"|seluruh\s+(?:info|informasi|fakta|memori))"
+    r"|summarize\s+everything)\b",
+    re.IGNORECASE,
+)
+
+_ANALYSIS_REQUEST_RE = re.compile(
+    r"\b(?:(?:bantu|coba|tolong)\s+(?:aku\s+|saya\s+)?(?:analisis|analisa|menganalisis|bedah|evaluasi)"
+    r"|(?:analisis|analisa|menganalisis)\s+(?:bagaimana|gimana|cara|strategi|kelebihan|kekurangan|pro\s+dan\s+kontra|trade[\s-]?off|kenapa|mengapa|dampak|opsi|pilihan|manajemen)"
+    r"|bandingkan\s+(?:pro\s+dan\s+kontra|kelebihan\s+dan\s+kekurangan|opsi|pilihan)"
+    r"|help\s+me\s+analy[sz]e)\b",
+    re.IGNORECASE,
+)
+
+_ACTION_PLANNING_RE = re.compile(
+    r"\b(?:(?:buat(?:in|kan)?|susun(?:kan)?|bikin(?:in|kan)?)\s+(?:aku\s+|saya\s+)?(?:rencana|jadwal|strategi|langkah|prioritas|roadmap)"
+    r"|bantu\s+(?:aku\s+|saya\s+)?(?:mengatur|atur|ngatur|menyusun|merencanakan)\s+(?:waktu|jadwal|prioritas|kuliah|magang|kerja|tugas|rencana)"
+    r"|langkah\s+(?:konkret|praktis|strategis)\s+(?:untuk|buat))\b",
+    re.IGNORECASE,
+)
+
+_MULTI_FACT_RE = re.compile(
+    r"\b(?:(?:coba\s+|tolong\s+)?(?:rangkum|ringkas|sebut(?:in|kan))\s+"
+    r"(?:pendidikan|kuliah|akademik|magang|pengalaman|profil)\s+(?:dan|serta)\s+"
+    r"(?:magang|pengalaman|pendidikan|kuliah|aktivitas|pekerjaan)(?:ku|mu|nya)?"
+    r"|apa\s+saja\s+(?:kesibukan|kegiatan|aktivitas)(?:\s+kuliah)?(?:ku|mu|nya)?"
+    r"|perbedaan\s+(?:kegiatan|kuliah|akademik|jurusan|prodi|aktivitas))\b",
+    re.IGNORECASE,
+)
+
+_DIRECT_FACT_PERSONAL_RE = re.compile(
+    r"\b(?:(?:aku|saya|gue|[A-Za-zÀ-ÖØ-öø-ÿ'\-]{2,20})\s+(?:sekarang\s+)?(?:kuliah|sekolah|kerja|magang)\s+di\s*mana"
+    r"|(?:aku|saya|gue|[A-Za-zÀ-ÖØ-öø-ÿ'\-]{2,20})\s+(?:sekarang\s+)?semester\s+berapa"
+    r"|semester\s+berapa|kuliah\s+di\s*mana|magang\s+di\s*mana"
+    r"|(?:program\s+)?magang(?:ku|mu|nya)?\s+(?:apa|di\s*mana)"
+    r"|(?:apa\s+)?peran(?:ku|mu|nya)?\s+di\b"
+    r"|(?:ambil\s+|mengambil\s+)?(?:jurusan|prodi|program\s+studi)\s+apa"
+    r"|apa\s+hubungan\s+\S+\s+(?:dengan|sama)"
+    r"|siapa\s+(?:nama\s+)?(?:pacar|pasangan)(?:ku|mu|nya|\s+\S+)?"
+    r"|pernah\s+(?:ngobrol|bicara|ketemu)\s+(?:dengan|sama)\s+\S+"
+    r"|\bkenal\s+kamu\s+juga\b"
+    r"|(?:kamu\s+)?(?:tahu|tau|kenal)\s+keluarga(?:ku|saya)"
+    r"|siapa\s+nama(?:ku|\s+(?:saya|aku|lengkap)))\b",
+    re.IGNORECASE,
+)
+
+_SIMPLE_SOCIAL_PERSON_CHECK_RE = re.compile(
+    r"^\s*(?:eh\s*,?\s*)?(?:kamu\s+)?(?:masih\s+)?(?:tahu|tau|kenal|ingat|inget)\s+"
+    r"(?:sama\s+|dengan\s+)?(?P<target>aku|saya|gue|pacarku|pasanganku|[A-Za-zÀ-ÖØ-öø-ÿ'\-]{2,25})"
+    r"(?:\s+(?:nggak|gak|ga|tidak|kan|ya|juga))?\s*[?!.]*\s*$",
+    re.IGNORECASE,
+)
+
+_PERSON_STORY_OR_SUMMARY_RE = re.compile(
+    r"\b(?:cerita(?:in|kan)\s+(?:semua\s+)?(?:yang\s+kamu\s+ingat\s+)?tentang"
+    r"|apa\s+(?:saja\s+)?yang\s+kamu\s+(?:tahu|tau|ingat)\s+tentang"
+    r"|rangkum\s+.*tentang)\b",
     re.IGNORECASE,
 )
 
@@ -269,9 +386,12 @@ _COMPLEX_TECHNICAL_RE = re.compile(
 )
 
 _LONGITUDINAL_REF_RE = re.compile(
-    r"\b(?:dia|orang\s+itu|si\s+dia|doi|mantan(?:ku)?|pacar(?:ku)?|pasangan(?:ku)?|teman(?:ku)?"
-    r"|rekan\s+kerja|kemarin|minggu\s+lalu|cerita(?:ku|\s+kemarin)?|chat\s+aku|nelpon|ketemu"
-    r"|baikan|putus|debat|alamat(?:\s+rumah)?(?:ku)?)\b",
+    r"\b(?:dia|orang\s+itu|si\s+dia|doi|mantan(?:ku)?|pacar(?:ku)?|pasangan(?:ku)?|teman(?:ku)?|keluarga(?:ku)?|orang\s*tua(?:ku)?|ortu(?:ku)?|ibu(?:ku)?|ayah(?:ku)?|kakak(?:ku)?|adik(?:ku)?"
+    r"|rekan\s+kerja|kemarin|minggu\s+lalu|cerita(?:ku|in|kan|\s+kemarin)?|chat\s+aku|nelpon|ketemu"
+    r"|baikan|putus|debat|alamat(?:\s+rumah)?(?:ku)?"
+    r"|kenal\s+(?:aku|saya|gue|kamu)|tahu\s+(?:aku|saya|keluarga)|tau\s+(?:aku|saya|keluarga)|pernah\s+(?:ngobrol|bicara|ketemu)"
+    r"|ingat\s+tentang|tahu\s+tentang|tau\s+tentang|tentang\s+(?:aku|saya|diriku|ku)"
+    r"|(?:kuliah|akademik|kegiatan|aktivitas|magang|jurusan|prodi|semester|kampus|pekerjaan|hobi|kesibukan)ku)\b",
     re.IGNORECASE,
 )
 
@@ -313,17 +433,214 @@ def _user_already_stated_listening_or_solution_in_history(
 def _prior_history_was_reflective_or_deep(
     history: Optional[Sequence[dict[str, str]]],
 ) -> bool:
+    return _detect_history_depth(history) in (
+        ConversationLevel.REFLECTIVE,
+        ConversationLevel.DEEP_TALK,
+    )
+
+
+def _detect_history_depth(
+    history: Optional[Sequence[dict[str, str]]],
+) -> ConversationLevel:
+    """Detect the ongoing conversation depth from recent user turns (stops at topic shifts)."""
     if not history:
-        return False
+        return ConversationLevel.CASUAL
     recent_user = [
-        str(m.get("content", ""))
-        for m in history[-4:]
-        if isinstance(m, dict) and str(m.get("role", "")).lower() == "user"
+        str(m.get("content", "")).strip()
+        for m in history[-8:]
+        if isinstance(m, dict) and str(m.get("role", "")).lower() == "user" and str(m.get("content", "")).strip()
     ]
-    for txt in recent_user:
-        if _SUBSTANTIVE_REFLECTIVE_RE.search(txt) or _DEEP_TALK_EXPLICIT_RE.search(txt):
-            return True
-    return False
+    if not recent_user:
+        return ConversationLevel.CASUAL
+
+    # Scan newest -> oldest; an explicit topic shift resets prior deep/reflective depth
+    best = ConversationLevel.CASUAL
+    for txt in reversed(recent_user[-4:]):
+        if _TOPIC_SHIFT_RE.search(txt) and not _DEEP_TALK_EXPLICIT_RE.search(txt):
+            break
+        w_cnt = _word_count(txt)
+        if (
+            _DEEP_TALK_EXPLICIT_RE.search(txt)
+            or (_COMPLEX_TECHNICAL_RE.search(txt) and w_cnt >= 18)
+            or _ANALYSIS_REQUEST_RE.search(txt)
+        ):
+            return ConversationLevel.DEEP_TALK
+        if _SUBSTANTIVE_REFLECTIVE_RE.search(txt) or _LISTEN_ONLY_RE.search(txt):
+            if best.numeric < ConversationLevel.REFLECTIVE.numeric:
+                best = ConversationLevel.REFLECTIVE
+        elif not _GREETING_ONLY_RE.match(txt) and not _CASUAL_SHORT_RE.match(txt):
+            if best.numeric < ConversationLevel.CONVERSATIONAL.numeric:
+                best = ConversationLevel.CONVERSATIONAL
+    return best
+
+
+def detect_explicit_user_override(
+    text: str,
+    style: Any = None,
+) -> Optional[str]:
+    """Detect an explicit current-turn override (highest priority over automatic sizing)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    if _LISTEN_ONLY_RE.search(cleaned):
+        return "listen_only"
+    persona_m = _EXPLANATORY_PERSONA_RE.search(cleaned)
+    if persona_m is not None:
+        persona = (persona_m.group("persona") or persona_m.group("persona2") or "educator").strip().lower()
+        persona = re.sub(r"\s+", "_", persona)
+        return f"explanatory_persona:{persona}"
+    asks_detail_now = bool(style is not None and getattr(style, "asks_length_now", False) and getattr(style, "length", None) == DETAILED)
+    asks_brief_now = bool(style is not None and getattr(style, "asks_length_now", False) and getattr(style, "length", None) == BRIEF)
+    if asks_brief_now or (_BRIEF_OVERRIDE_RE.search(cleaned) and not asks_detail_now and not _DETAILED_OVERRIDE_RE.search(cleaned)):
+        return "concise"
+    if _BROAD_RECALL_OVERRIDE_RE.search(cleaned):
+        return "broad_recall"
+    if asks_detail_now or _DETAILED_OVERRIDE_RE.search(cleaned):
+        return "detailed"
+    return None
+
+
+def compute_response_budget(
+    *,
+    level: ConversationLevel,
+    scope: ResponseScope,
+    response_length: ResponseLength,
+    max_questions: int,
+    default_max_tokens: int,
+    deep_max_tokens: int,
+    explicit_override: Optional[str] = None,
+) -> ResponseBudget:
+    """Compute soft adaptive response budget guidance (not a rigid template or forced target)."""
+    q_budget = max(0, int(max_questions))
+
+    if explicit_override == "concise":
+        tok = 88 if response_length == ResponseLength.VERY_SHORT else 104
+        return ResponseBudget(
+            target_sentences="1 kalimat",
+            max_words_guide=25,
+            min_words_guide=0,
+            max_new_tokens=tok,
+            question_budget=0,
+            summary=f"1 kalimat (<=25 kata, ~{tok} tok, max_q=0, override=concise)",
+        )
+
+    if explicit_override == "detailed" or (explicit_override and explicit_override.startswith("explanatory_persona")):
+        tok = deep_max_tokens
+        return ResponseBudget(
+            target_sentences="terstruktur & komprehensif",
+            max_words_guide=None,
+            min_words_guide=60,
+            max_new_tokens=tok,
+            question_budget=q_budget,
+            summary=f"terstruktur & komprehensif (fleksibel, ~{tok} tok, max_q={q_budget}, override={explicit_override})",
+        )
+
+    if scope == ResponseScope.DIRECT_FACT:
+        tok = 104
+        return ResponseBudget(
+            target_sentences="1 kalimat",
+            max_words_guide=25,
+            min_words_guide=0,
+            max_new_tokens=tok,
+            question_budget=0,
+            summary=f"1 kalimat (<=25 kata, ~{tok} tok, max_q=0)",
+        )
+
+    if scope == ResponseScope.SIMPLE_SOCIAL:
+        if level == ConversationLevel.CASUAL or response_length == ResponseLength.VERY_SHORT:
+            tok = 88
+            return ResponseBudget(
+                target_sentences="1 kalimat",
+                max_words_guide=25,
+                min_words_guide=0,
+                max_new_tokens=tok,
+                question_budget=q_budget,
+                summary=f"1 kalimat (<=25 kata, ~{tok} tok, max_q={q_budget})",
+            )
+        tok = 140
+        return ResponseBudget(
+            target_sentences="1–3 kalimat",
+            max_words_guide=60,
+            min_words_guide=0,
+            max_new_tokens=tok,
+            question_budget=q_budget,
+            summary=f"1–3 kalimat (<=60 kata, ~{tok} tok, max_q={q_budget})",
+        )
+
+    if scope in (ResponseScope.MULTI_FACT, ResponseScope.BROAD_RECALL):
+        is_deep = response_length == ResponseLength.DEEP or level == ConversationLevel.DEEP_TALK or explicit_override == "broad_recall"
+        tok = deep_max_tokens if is_deep else max(default_max_tokens, 260)
+        return ResponseBudget(
+            target_sentences="terkelompok & rapi (2–6 kalimat / poin)",
+            max_words_guide=None if is_deep else 160,
+            min_words_guide=25,
+            max_new_tokens=tok,
+            question_budget=q_budget,
+            summary=f"terkelompok & rapi ({'fleksibel' if is_deep else '<=160 kata'}, ~{tok} tok, max_q={q_budget})",
+        )
+
+    if scope == ResponseScope.REFLECTIVE:
+        if response_length == ResponseLength.DEEP or level == ConversationLevel.DEEP_TALK:
+            tok = deep_max_tokens
+            return ResponseBudget(
+                target_sentences="2–3 paragraf pendek / multi-sudut pandang",
+                max_words_guide=None,
+                min_words_guide=60,
+                max_new_tokens=tok,
+                question_budget=q_budget,
+                summary=f"mendalam & fleksibel (~{tok} tok, max_q={q_budget})",
+            )
+        if response_length == ResponseLength.SHORT:
+            tok = 150
+            return ResponseBudget(
+                target_sentences="1–2 paragraf pendek (2–4 kalimat)",
+                max_words_guide=80,
+                min_words_guide=25,
+                max_new_tokens=tok,
+                question_budget=q_budget,
+                summary=f"1–2 paragraf pendek (25–80 kata, ~{tok} tok, max_q={q_budget})",
+            )
+        tok = min(default_max_tokens, 240)
+        return ResponseBudget(
+            target_sentences="1–3 paragraf pendek",
+            max_words_guide=120,
+            min_words_guide=40,
+            max_new_tokens=tok,
+            question_budget=q_budget,
+            summary=f"1–3 paragraf pendek (40–120 kata, ~{tok} tok, max_q={q_budget})",
+        )
+
+    if scope in (ResponseScope.ANALYSIS, ResponseScope.ACTION_PLANNING, ResponseScope.EXPLANATION):
+        if response_length == ResponseLength.DEEP:
+            tok = deep_max_tokens
+            return ResponseBudget(
+                target_sentences="terstruktur & komprehensif sesuai kompleksitas",
+                max_words_guide=None,
+                min_words_guide=60,
+                max_new_tokens=tok,
+                question_budget=q_budget,
+                summary=f"komprehensif & fleksibel (~{tok} tok, max_q={q_budget})",
+            )
+        tok = min(default_max_tokens, 256)
+        return ResponseBudget(
+            target_sentences="1–3 paragraf pendek / poin praktis",
+            max_words_guide=150,
+            min_words_guide=35,
+            max_new_tokens=tok,
+            question_budget=q_budget,
+            summary=f"terstruktur sedang (<=150 kata, ~{tok} tok, max_q={q_budget})",
+        )
+
+    # Default CONVERSATIONAL budget
+    tok = 144
+    return ResponseBudget(
+        target_sentences="1–3 kalimat",
+        max_words_guide=60,
+        min_words_guide=0,
+        max_new_tokens=tok,
+        question_budget=q_budget,
+        summary=f"1–3 kalimat (<=60 kata, ~{tok} tok, max_q={q_budget})",
+    )
 
 
 def _resolve_turn_pronoun_guidance(
@@ -376,86 +693,101 @@ def _build_turn_instruction_block(
     memory_contradiction_detected: bool,
     pronoun_guidance: str = "",
     person_guidance: Sequence[str] = (),
+    response_scope: ResponseScope = ResponseScope.SIMPLE_SOCIAL,
+    response_budget: Optional[ResponseBudget] = None,
+    explicit_user_override: Optional[str] = None,
 ) -> str:
     """Build a compact, concrete per-turn directive card for Qwen3.5."""
     level_labels = {
         ConversationLevel.CASUAL: "LEVEL 0 — CASUAL (ringan & santai)",
         ConversationLevel.CONVERSATIONAL: "LEVEL 1 — CONVERSATIONAL (mengenal bertahap & hangat)",
-        ConversationLevel.REFLECTIVE: "LEVEL 2 — REFLECTIVE (empatik & eksplorasi bertahap)",
+        ConversationLevel.REFLECTIVE: "LEVEL 2 — REFLECTIVE (empatik & mendengarkan dulu)",
         ConversationLevel.DEEP_TALK: (
-            "LEVEL 3 — PENJELASAN TEKNIS MENDALAM (terstruktur, konkret, langsung ke pokok)"
+            "LEVEL 3 — PENJELASAN/ANALISIS MENDALAM (terstruktur, konkret, langsung ke pokok)"
             if interaction_style == InteractionStyle.PRACTICAL_SOLUTION
             else "LEVEL 3 — DEEP TALK (mendalam, multi-sisi, tetap membumi)"
         ),
     }
     length_rules = {
-        ResponseLength.VERY_SHORT: "Sangat singkat: cukup 1–2 kalimat alami. Jangan bertele-tele atau membuat paragraf panjang.",
-        ResponseLength.DIRECT: "Langsung menjawab inti pertanyaan dalam 2–3 kalimat jelas dan padat.",
-        ResponseLength.SHORT: "Ringkas: 1–3 kalimat hangat dan fokus pada apa yang baru disampaikan pengguna.",
-        ResponseLength.MEDIUM: "Sedang: 2–4 kalimat (atau poin langkah praktis ringkas jika diminta solusi). Hindari ceramah panjang.",
-        ResponseLength.DEEP: "Mendalam & terstruktur sesuai kompleksitas topik, jangan menghakimi atau memberi kesimpulan mutlak soal kepribadian.",
+        ResponseLength.VERY_SHORT: "Sangat singkat: 1 kalimat alami (<=25 kata), jangan rangkum profil/paragraf panjang.",
+        ResponseLength.DIRECT: "Langsung ke inti dalam 1 kalimat padat (<=25 kata; maks 2–3 kalimat bila perlu penjelasan), tanpa fakta tambahan.",
+        ResponseLength.SHORT: "Ringkas: 1–3 kalimat hangat (<=60 kata), fokus pada pesan pengguna.",
+        ResponseLength.MEDIUM: "Sedang: 2–4 kalimat atau 1–3 paragraf pendek (40–120 kata) / poin rapi sesuai kebutuhan.",
+        ResponseLength.DEEP: "Komprehensif & terstruktur (sekitar 150–240 kata, tuntas tanpa terpotong), hubungkan konteks relevan dan langkah konkret bila perlu.",
     }
     style_rules = {
-        InteractionStyle.CASUAL_WARM: (
-            "Ramah, akrab, dan ringan. Balas santai sesuai isi pesan pengguna tanpa "
-            "analisis mendalam atau bahasa kaku."
-        ),
-        InteractionStyle.DIRECT_INFORMATIVE: (
-            "Jawab pertanyaan secara langsung, akurat, dan ringkas tanpa basa-basi emosional."
-        ),
-        InteractionStyle.CURIOUS_CONVERSATIONAL: (
-            "Tanggapi hangat HANYA hal yang benar-benar disebut pengguna, lalu beri ruang "
-            "pengguna bercerita lebih lanjut. Hindari menebak hal yang belum disebut pengguna."
-        ),
+        InteractionStyle.CASUAL_WARM: "Ramah dan santai sesuai isi pesan tanpa analisis panjang atau nada kaku.",
+        InteractionStyle.DIRECT_INFORMATIVE: "Jawab langsung, akurat, dan ringkas tanpa basa-basi emosional.",
+        InteractionStyle.CURIOUS_CONVERSATIONAL: "Tanggapi hangat HANYA hal yang disebut pengguna; jangan menebak hal yang belum disebut.",
         InteractionStyle.LISTENING_ONLY: (
-            "Pengguna HANYA ingin cerita dan didengarkan. Tanggapi dengan tenang, serius, "
-            "dan hangat (jangan tertawa). Akui ceritanya singkat dan beri ruang bercerita. "
-            "DILARANG memberi solusi, tips, saran, atau menebak penyebab masalahnya."
+            "Pengguna HANYA ingin didengarkan. Tanggapi tenang & hangat; "
+            "DILARANG memberi solusi, tips, saran, atau menebak penyebab."
         ),
         InteractionStyle.EMPATHETIC_REFLECTIVE: (
-            "Akui perasaan yang benar-benar diungkap pengguna secara singkat dan tulus tanpa "
-            "ceramah atau asumsi berlebihan; bantu refleksi lewat 1 pertanyaan lembut."
+            "Akui perasaan pengguna secara tulus (1–3 paragraf pendek). Utamakan mendengarkan dulu; "
+            "JANGAN terburu-buru memberi solusi/nasihat atau asumsi."
         ),
         InteractionStyle.PRACTICAL_SOLUTION: (
-            "Pengguna meminta langkah/penjelasan teknis yang konkret. Langsung berikan "
-            "penjelasan atau 2–4 poin langkah/prinsip yang praktis, jelas, dan langsung bisa "
-            "diterapkan tanpa metafora puitis, tanpa basa-basi emosional, dan tanpa menyebut panduan internal."
+            "Berikan penjelasan/analisis atau langkah praktis yang terstruktur, jelas, dan konkret "
+            "tanpa basa-basi emosional atau metafora puitis."
         ),
         InteractionStyle.DEEP_COLLABORATIVE: (
-            "Bahas pengalaman/dilema yang diceritakan pengguna dari beberapa sudut pandang "
-            "secara membumi dan jujur; beri ruang pengguna mengoreksi sudut pandangmu; "
-            "hindari nada konseling formal atau diagnosis."
+            "Bahas pengalaman/dilema dari beberapa sudut pandang secara membumi; beri ruang pengguna "
+            "mengoreksi sudut pandangmu; hindari diagnosis/konseling formal."
         ),
         InteractionStyle.RESPECT_BOUNDARY: (
-            "Pengguna memilih tidak membahas topik itu sekarang. Balas santai dan hangat "
-            "dalam 1–2 kalimat bahwa itu tidak apa-apa, tanpa menanyakan alasan dan tanpa "
-            "menganggap pengguna sedang bermasalah."
+            "Pengguna menolak membahas topik itu. Balas santai dalam 1 kalimat bahwa tidak apa-apa, tanpa bertanya alasan."
         ),
         InteractionStyle.OPEN_CORRECTION: (
-            "Pengguna meluruskan kesalahpahaman sebelumnya. Akui dengan ramah dan singkat "
-            "bahwa kamu mengerti (jangan membantah dan jangan mengulang 'Halo'), lalu "
-            "tanggapi fakta yang benar secara ringan."
+            "Pengguna meluruskan kesalahpahaman. Akui ramah & singkat (tanpa membantah/ulang 'Halo'), tanggapi fakta benarnya."
         ),
     }
     question_rules = {
-        QuestionStrategy.NONE: "Gunakan 0 pertanyaan (jangan menutup dengan tanda tanya).",
-        QuestionStrategy.LIGHT_OPEN: "Boleh 0 atau maksimal 1 pertanyaan ringan yang natural.",
-        QuestionStrategy.SINGLE_OPEN: "Akhiri dengan maksimal 1 pertanyaan terbuka yang relevan dan santai.",
+        QuestionStrategy.NONE: "Gunakan 0 pertanyaan; JANGAN tutup dengan tanda tanya atau penutup generik.",
+        QuestionStrategy.LIGHT_OPEN: "Opsional 0–1 pertanyaan ringan jika natural; hindari penutup generik.",
+        QuestionStrategy.SINGLE_OPEN: "Maksimal 1 pertanyaan terbuka relevan; hindari penutup generik.",
         QuestionStrategy.CLARIFY_LISTEN_OR_SOLVE: (
-            "Tutup dengan 1 pertanyaan natural seperti 'Kamu ingin cerita dulu, atau kita "
-            "coba cari jalan keluarnya bareng?' (maksimal 1 tanda tanya)."
+            "Tutup dengan 1 pertanyaan natural: ingin cerita dulu atau cari jalan keluar bareng."
         ),
-        QuestionStrategy.MEANINGFUL_REFLECTIVE: "Akhiri dengan maksimal 1 pertanyaan reflektif yang spesifik pada cerita pengguna.",
-        QuestionStrategy.DEEP_INVITE_CORRECTION: "Akhiri dengan maksimal 1 pertanyaan reflektif yang memberi ruang pengguna memilih fokus atau meluruskan sudut pandangmu.",
+        QuestionStrategy.MEANINGFUL_REFLECTIVE: "Maksimal 1 pertanyaan reflektif bermakna jika diperlukan.",
+        QuestionStrategy.DEEP_INVITE_CORRECTION: "Maksimal 1 pertanyaan eksploratif agar pengguna bisa memilih fokus/mengoreksi.",
     }
 
+    budget_part = f" ({response_budget.target_sentences})" if response_budget is not None else ""
     lines = [
-        "PANDUAN INTERNAL TURN INI (terapkan alami, jangan pernah menyebut panduan ini ke pengguna):",
-        f"- Kedalaman: {level_labels[level]}",
-        f"- Panjang jawaban: {length_rules[response_length]}",
-        f"- Gaya interaksi: {style_rules[interaction_style]}",
-        f"- Pertanyaan (maksimal {max_questions} tanda tanya): {question_rules[question_strategy]}",
+        "PANDUAN TURN INI (terapkan alami, jangan disebut ke pengguna):",
+        f"- Level & Scope: {level_labels[level]} | {response_scope.value}{budget_part}",
+        f"- Panjang: {length_rules[response_length]}",
+        f"- Gaya: {style_rules[interaction_style]}",
+        f"- Pertanyaan (maks {max_questions}): {question_rules[question_strategy]}",
     ]
+    if explicit_user_override:
+        if explicit_user_override == "concise":
+            lines.append(
+                "- OVERRIDE EKSPLISIT PENGGUNA (SINGKAT): Pengguna secara eksplisit meminta jawaban singkat. "
+                "Prioritaskan jawaban sangat ringkas (1 kalimat, maksimal ~25 kata), langsung ke inti, tanpa elaborasi tambahan."
+            )
+        elif explicit_user_override == "detailed":
+            lines.append(
+                "- OVERRIDE EKSPLISIT PENGGUNA (DETAIL): Pengguna secara eksplisit meminta penjelasan lebih detail. "
+                "Berikan uraian yang lengkap, terstruktur, dan jelas mengikuti konteks percakapan."
+            )
+        elif explicit_user_override.startswith("explanatory_persona:"):
+            persona_lbl = explicit_user_override.split(":", 1)[1].replace("_", " ")
+            lines.append(
+                f"- OVERRIDE EKSPLISIT PENGGUNA (GAYA PENJELASAN): Jelaskan materi secara edukatif, runtut, "
+                f"dan mudah dipahami dengan gaya seperti {persona_lbl} secara natural."
+            )
+        elif explicit_user_override == "listen_only":
+            lines.append(
+                "- OVERRIDE EKSPLISIT PENGGUNA (DENGARKAN DULU): Pengguna secara eksplisit hanya ingin didengarkan. "
+                "DILARANG memberi solusi, saran, atau langkah perbaikan."
+            )
+        elif explicit_user_override == "broad_recall":
+            lines.append(
+                "- OVERRIDE EKSPLISIT PENGGUNA (RANGKUM SEMUA): Rangkum seluruh informasi relevan yang tersimpan "
+                "secara terstruktur dan mudah dibaca, hanya dari fakta terverifikasi."
+            )
     if pronoun_guidance:
         lines.append(f"- Gaya sapaan: {pronoun_guidance}")
     lines += [f"- {line}" for line in person_guidance]
@@ -492,11 +824,19 @@ class ConversationDepthController:
         self._default_max_new_tokens = max(96, int(default_max_new_tokens))
         self._deep_max_new_tokens = max(self._default_max_new_tokens, int(deep_max_new_tokens))
 
+    @property
+    def default_max_new_tokens(self) -> int:
+        return self._default_max_new_tokens
+
+    @property
+    def deep_max_new_tokens(self) -> int:
+        return self._deep_max_new_tokens
+
     def _token_budget_for_length(self, length: ResponseLength) -> int:
         budgets = {
             ResponseLength.VERY_SHORT: 88,
-            ResponseLength.DIRECT: 128,
-            ResponseLength.SHORT: 140,
+            ResponseLength.DIRECT: 108,
+            ResponseLength.SHORT: 144,
             ResponseLength.MEDIUM: min(self._default_max_new_tokens, 240),
             ResponseLength.DEEP: self._deep_max_new_tokens,
         }
@@ -524,6 +864,7 @@ class ConversationDepthController:
         ]
         has_history = bool(sanitized_history)
         is_first_meeting = (not has_history) and (not has_known_user_history)
+        history_depth = _detect_history_depth(sanitized_history)
 
         raw_prefs = {str(k).lower(): str(v) for k, v in (user_preferences or {}).items()}
         style = resolve_turn_style(text, sanitized_history, raw_prefs)
@@ -540,11 +881,10 @@ class ConversationDepthController:
             register=style.register,
         )
 
+        explicit_override = detect_explicit_user_override(text, style)
         asks_brief_now = style.asks_length_now and style.length == BRIEF
         asks_detail_now = style.asks_length_now and style.length == DETAILED
-        explicit_brief = asks_brief_now or (
-            bool(_BRIEF_OVERRIDE_RE.search(text)) and not asks_detail_now
-        )
+        explicit_brief = explicit_override == "concise" or asks_brief_now
         memory_contradiction = bool(_MEMORY_CONTRADICTION_RE.search(text))
         topic_shifted = bool(
             has_history
@@ -563,64 +903,125 @@ class ConversationDepthController:
             need: UserNeed,
             reason: str,
             max_questions: int,
+            scope: ResponseScope = ResponseScope.SIMPLE_SOCIAL,
             memory_allowed: bool = True,
             temperature_cap: Optional[float] = None,
         ) -> ConversationStrategy:
             eff_length = length
+            eff_scope = scope
+            eff_interaction = interaction
+            eff_need = need
+            eff_q_strategy = q_strategy
+            eff_max_q = max_questions
+            eff_memory_allowed = memory_allowed
+
             if not may_ask:
-                q_strategy, max_questions = QuestionStrategy.NONE, 0
-            wants_explanation = need in (UserNeed.DIRECT_INFO, UserNeed.SEEK_SOLUTION) or bool(
+                eff_q_strategy, eff_max_q = QuestionStrategy.NONE, 0
+            wants_explanation = eff_need in (UserNeed.DIRECT_INFO, UserNeed.SEEK_SOLUTION) or bool(
                 _ASKS_EXPLANATION_RE.search(text)
             )
-            # Respect explicit user "singkat" request or stored brevity preference (unless deep talk explicitly requested)
-            if (explicit_brief or style.length == BRIEF) and level != ConversationLevel.DEEP_TALK:
-                if eff_length in (ResponseLength.MEDIUM, ResponseLength.DEEP):
-                    eff_length = ResponseLength.SHORT
-                elif explicit_brief and eff_length == ResponseLength.SHORT and need == UserNeed.DIRECT_INFO:
-                    eff_length = ResponseLength.DIRECT
-            elif asks_detail_now and (has_history or not style.corrects_style):
-                # "Jawabanmu kurang detail" wants the last answer again, "jelasin detail" a full one
-                eff_length = ResponseLength.MEDIUM if style.corrects_style else ResponseLength.DEEP
-            # Liking detail concerns explanations; it does not make small talk longer
-            elif style.length == DETAILED and wants_explanation and eff_length != ResponseLength.DEEP:
-                eff_length = ResponseLength.MEDIUM
 
-            tok_budget = self._token_budget_for_length(eff_length)
+            # 1. Explicit current-turn user override ALWAYS has higher priority than automatic sizing (M5.7.5 Section 5)
+            if explicit_override == "concise":
+                eff_length = (
+                    ResponseLength.DIRECT
+                    if eff_scope == ResponseScope.DIRECT_FACT
+                    else ResponseLength.VERY_SHORT
+                )
+                eff_q_strategy = QuestionStrategy.NONE
+                eff_max_q = 0
+            elif explicit_override == "listen_only":
+                eff_scope = ResponseScope.REFLECTIVE
+                eff_interaction = InteractionStyle.LISTENING_ONLY
+                eff_need = UserNeed.LISTEN_ONLY
+                if eff_length in (ResponseLength.VERY_SHORT, ResponseLength.DIRECT):
+                    eff_length = ResponseLength.SHORT
+            elif explicit_override and explicit_override.startswith("explanatory_persona:"):
+                eff_scope = ResponseScope.EXPLANATION
+                eff_interaction = InteractionStyle.PRACTICAL_SOLUTION
+                eff_length = ResponseLength.DEEP
+                eff_memory_allowed = True
+            elif explicit_override == "broad_recall":
+                eff_scope = ResponseScope.BROAD_RECALL
+                if eff_length in (ResponseLength.VERY_SHORT, ResponseLength.DIRECT, ResponseLength.SHORT):
+                    eff_length = ResponseLength.MEDIUM
+                eff_q_strategy = QuestionStrategy.NONE
+                eff_max_q = 0
+                eff_memory_allowed = True
+            elif explicit_override == "detailed":
+                if style.corrects_style:
+                    eff_length = ResponseLength.MEDIUM
+                else:
+                    eff_length = ResponseLength.DEEP
+                    if eff_scope in (ResponseScope.SIMPLE_SOCIAL, ResponseScope.DIRECT_FACT):
+                        eff_scope = ResponseScope.EXPLANATION
+                eff_memory_allowed = True
+            else:
+                # 2. Stored lasting style preferences (only when no explicit current-turn override)
+                if style.length == BRIEF and level != ConversationLevel.DEEP_TALK:
+                    if eff_length in (ResponseLength.MEDIUM, ResponseLength.DEEP):
+                        eff_length = ResponseLength.SHORT
+                elif asks_detail_now and (has_history or not style.corrects_style):
+                    eff_length = ResponseLength.MEDIUM if style.corrects_style else ResponseLength.DEEP
+                elif style.length == DETAILED and wants_explanation and eff_length != ResponseLength.DEEP:
+                    eff_length = ResponseLength.MEDIUM
+
+            # Question budget rules (M5.7.5 Section 8): DIRECT_FACT never forces a follow-up question
+            if eff_scope == ResponseScope.DIRECT_FACT:
+                eff_q_strategy = QuestionStrategy.NONE
+                eff_max_q = 0
+
+            budget = compute_response_budget(
+                level=level,
+                scope=eff_scope,
+                response_length=eff_length,
+                max_questions=eff_max_q,
+                default_max_tokens=self._default_max_new_tokens,
+                deep_max_tokens=self._deep_max_new_tokens,
+                explicit_override=explicit_override,
+            )
+            tok_budget = budget.max_new_tokens
             block = _build_turn_instruction_block(
                 level=level,
                 response_length=eff_length,
-                interaction_style=interaction,
-                question_strategy=q_strategy,
-                user_need=need,
-                max_questions=max_questions,
+                interaction_style=eff_interaction,
+                question_strategy=eff_q_strategy,
+                user_need=eff_need,
+                max_questions=budget.question_budget,
                 is_first_meeting=is_first_meeting,
                 has_history=has_history,
                 topic_shifted=topic_shifted,
                 memory_contradiction_detected=memory_contradiction,
                 pronoun_guidance=pronoun_guidance,
                 person_guidance=style.guidance,
+                response_scope=eff_scope,
+                response_budget=budget,
+                explicit_user_override=explicit_override,
             )
             temp_cap = (
                 float(temperature_cap)
                 if temperature_cap is not None
-                else (0.60 if level == ConversationLevel.DEEP_TALK else 0.50)
+                else (0.60 if level == ConversationLevel.DEEP_TALK or eff_length == ResponseLength.DEEP else 0.50)
             )
             return ConversationStrategy(
                 conversation_level=level,
                 response_length=eff_length,
-                interaction_style=interaction,
-                question_strategy=q_strategy,
+                interaction_style=eff_interaction,
+                question_strategy=eff_q_strategy,
                 reason=reason,
-                user_need=need,
+                user_need=eff_need,
                 max_new_tokens=tok_budget,
-                max_questions=max_questions,
+                max_questions=budget.question_budget,
                 is_first_meeting=is_first_meeting,
                 topic_shifted=topic_shifted,
                 memory_contradiction_detected=memory_contradiction,
-                memory_relevance_allowed=memory_allowed,
+                memory_relevance_allowed=eff_memory_allowed,
                 temperature_cap=temp_cap,
                 instruction_block=block,
                 reply_language=style.language,
+                response_scope=eff_scope,
+                explicit_user_override=explicit_override,
+                response_budget=budget,
             )
 
         # 1. Explicit boundary: user declines answering a personal question
@@ -633,6 +1034,7 @@ class ConversationDepthController:
                 need=UserNeed.DECLINE_TOPIC,
                 reason="user_declined_personal_topic",
                 max_questions=0,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
             )
 
@@ -646,6 +1048,7 @@ class ConversationDepthController:
                 need=UserNeed.CORRECT_ASSISTANT,
                 reason="user_corrected_assumption",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
                 temperature_cap=0.35,
             )
@@ -660,6 +1063,7 @@ class ConversationDepthController:
                 need=UserNeed.MEMORY_UPDATE,
                 reason="user_updated_contradicting_memory",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=True,
             )
 
@@ -673,6 +1077,7 @@ class ConversationDepthController:
                 need=UserNeed.CASUAL_CHAT,
                 reason="abrupt_topic_shift_to_casual",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
             )
 
@@ -686,10 +1091,11 @@ class ConversationDepthController:
                 need=UserNeed.CASUAL_CHAT,
                 reason="casual_greeting",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
             )
 
-        # 6. First-time or direct self-introduction (Level 1 Conversational — warm, brief, NO assumptions about their life)
+        # 6. First-time or direct self-introduction (Level 1 Conversational — warm, brief, NO assumptions)
         if _SELF_INTRO_RE.search(text) and words <= 30 and not _SUBSTANTIVE_REFLECTIVE_RE.search(text):
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL,
@@ -699,10 +1105,43 @@ class ConversationDepthController:
                 need=UserNeed.SHARE_STORY,
                 reason="user_self_introduction",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
             )
 
-        # 7. Explicit deep talk or complex multi-faceted problem / design discussion (Level 3 — NEVER downgrade)
+        # 7. Explicit listening-only request (Listening Before Advising — zero unsolicited solutions!)
+        if _LISTEN_ONLY_RE.search(text):
+            return _finalize(
+                level=ConversationLevel.REFLECTIVE,
+                length=ResponseLength.SHORT,
+                interaction=InteractionStyle.LISTENING_ONLY,
+                q_strategy=QuestionStrategy.SINGLE_OPEN,
+                need=UserNeed.LISTEN_ONLY,
+                reason="user_requested_listening_only",
+                max_questions=1,
+                scope=ResponseScope.REFLECTIVE,
+                memory_allowed=True,
+            )
+
+        # 8. Explicit explanatory persona override ("Coba jelaskan seperti dosen...")
+        if explicit_override and explicit_override.startswith("explanatory_persona:"):
+            return _finalize(
+                level=(
+                    ConversationLevel.DEEP_TALK
+                    if history_depth == ConversationLevel.DEEP_TALK or words >= 12
+                    else ConversationLevel.CONVERSATIONAL
+                ),
+                length=ResponseLength.DEEP,
+                interaction=InteractionStyle.PRACTICAL_SOLUTION,
+                q_strategy=QuestionStrategy.LIGHT_OPEN,
+                need=UserNeed.DIRECT_INFO,
+                reason="explicit_explanatory_persona_requested",
+                max_questions=1,
+                scope=ResponseScope.EXPLANATION,
+                memory_allowed=True,
+            )
+
+        # 9. Explicit deep talk or complex multi-faceted problem / design discussion (Level 3)
         is_complex_technical = bool(_COMPLEX_TECHNICAL_RE.search(text) and words >= 18)
         if _DEEP_TALK_EXPLICIT_RE.search(text) or is_complex_technical:
             is_tech_q = is_complex_technical and not _SUBSTANTIVE_REFLECTIVE_RE.search(text)
@@ -726,49 +1165,168 @@ class ConversationDepthController:
                     else "explicit_deep_talk_requested"
                 ),
                 max_questions=1,
+                scope=ResponseScope.ANALYSIS if is_tech_q else ResponseScope.REFLECTIVE,
                 memory_allowed=True,
             )
 
-        # 8. Explicit listening-only request (Listening Before Advising — zero unsolicited solutions!)
-        if _LISTEN_ONLY_RE.search(text):
+        # 10. Explicit Analysis request (elevates scope even if ongoing chat is CASUAL: CASUAL + ANALYSIS -> DEEP!)
+        if _ANALYSIS_REQUEST_RE.search(text):
+            in_casual_chat = has_history and history_depth == ConversationLevel.CASUAL
             return _finalize(
-                level=ConversationLevel.REFLECTIVE,
-                length=ResponseLength.SHORT,
-                interaction=InteractionStyle.LISTENING_ONLY,
-                q_strategy=QuestionStrategy.SINGLE_OPEN,
-                need=UserNeed.LISTEN_ONLY,
-                reason="user_requested_listening_only",
-                max_questions=1,
-                memory_allowed=True,
-            )
-
-        # 9. Explicit direct solution / practical steps request
-        if _DIRECT_SOLUTION_RE.search(text):
-            return _finalize(
-                level=ConversationLevel.CONVERSATIONAL if words < 20 else ConversationLevel.REFLECTIVE,
-                length=ResponseLength.DEEP if words >= 35 else ResponseLength.MEDIUM,
+                level=ConversationLevel.CASUAL if in_casual_chat else ConversationLevel.DEEP_TALK,
+                length=ResponseLength.DEEP,
                 interaction=InteractionStyle.PRACTICAL_SOLUTION,
                 q_strategy=QuestionStrategy.NONE if explicit_brief else QuestionStrategy.LIGHT_OPEN,
                 need=UserNeed.SEEK_SOLUTION,
-                reason="user_requested_direct_solution",
+                reason=(
+                    "casual_depth_elevated_by_analysis_scope"
+                    if in_casual_chat
+                    else "comprehensive_analysis_requested"
+                ),
                 max_questions=0 if explicit_brief else 1,
+                scope=ResponseScope.ANALYSIS,
                 memory_allowed=True,
             )
 
-        # 10. Simple factual or light opinion question (Level 0 Casual — direct concise answer)
-        if _SIMPLE_FACTUAL_OR_OPINION_Q_RE.search(text) and words <= 24:
+        # 11. Broad recall or Multi-fact memory query ("Coba rangkum pendidikan dan magangku.", "Rangkum semuanya")
+        if _BROAD_RECALL_OVERRIDE_RE.search(text) or _PERSON_STORY_OR_SUMMARY_RE.search(text):
+            active_lvl = (
+                ConversationLevel.DEEP_TALK
+                if history_depth == ConversationLevel.DEEP_TALK
+                else ConversationLevel.CONVERSATIONAL
+            )
             return _finalize(
-                level=ConversationLevel.CASUAL,
+                level=active_lvl,
+                length=(
+                    ResponseLength.DEEP
+                    if active_lvl == ConversationLevel.DEEP_TALK
+                    else ResponseLength.MEDIUM
+                ),
+                interaction=InteractionStyle.DIRECT_INFORMATIVE,
+                q_strategy=QuestionStrategy.NONE,
+                need=UserNeed.DIRECT_INFO,
+                reason="broad_memory_recall_requested",
+                max_questions=0,
+                scope=ResponseScope.BROAD_RECALL,
+                memory_allowed=True,
+                temperature_cap=0.40,
+            )
+
+        if _MULTI_FACT_RE.search(text):
+            active_lvl = (
+                ConversationLevel.DEEP_TALK
+                if history_depth == ConversationLevel.DEEP_TALK
+                else ConversationLevel.CONVERSATIONAL
+            )
+            return _finalize(
+                level=active_lvl,
+                length=ResponseLength.MEDIUM,
+                interaction=InteractionStyle.DIRECT_INFORMATIVE,
+                q_strategy=QuestionStrategy.NONE,
+                need=UserNeed.DIRECT_INFO,
+                reason="multi_fact_summary_requested",
+                max_questions=0,
+                scope=ResponseScope.MULTI_FACT,
+                memory_allowed=True,
+                temperature_cap=0.40,
+            )
+
+        # 12. Direct personal / known-person single-fact lookup (DEEP_TALK + DIRECT_FACT stays concise!)
+        if (
+            _DIRECT_FACT_PERSONAL_RE.search(text)
+            and words <= 22
+            and not _ANALYSIS_REQUEST_RE.search(text)
+        ):
+            active_lvl = (
+                ConversationLevel.DEEP_TALK
+                if history_depth == ConversationLevel.DEEP_TALK
+                else ConversationLevel.CASUAL
+            )
+            return _finalize(
+                level=active_lvl,
                 length=ResponseLength.DIRECT,
                 interaction=InteractionStyle.DIRECT_INFORMATIVE,
                 q_strategy=QuestionStrategy.NONE,
                 need=UserNeed.DIRECT_INFO,
-                reason="simple_direct_question",
+                reason=(
+                    "direct_fact_during_deep_talk_stays_concise"
+                    if active_lvl == ConversationLevel.DEEP_TALK
+                    else "direct_personal_fact_lookup"
+                ),
                 max_questions=0,
+                scope=ResponseScope.DIRECT_FACT,
+                memory_allowed=True,
+                temperature_cap=0.35,
+            )
+
+        # 13. Lightweight social recognition check ("Kamu tahu Cici?", "Kamu kenal Cici?", "Kamu kenal aku?")
+        if _SIMPLE_SOCIAL_PERSON_CHECK_RE.match(text):
+            active_lvl = (
+                ConversationLevel.DEEP_TALK
+                if history_depth == ConversationLevel.DEEP_TALK
+                else ConversationLevel.CASUAL
+            )
+            return _finalize(
+                level=active_lvl,
+                length=ResponseLength.VERY_SHORT,
+                interaction=InteractionStyle.CASUAL_WARM,
+                q_strategy=QuestionStrategy.NONE,
+                need=UserNeed.CASUAL_CHAT,
+                reason="simple_social_recognition_check",
+                max_questions=0,
+                scope=ResponseScope.SIMPLE_SOCIAL,
+                memory_allowed=True,
+                temperature_cap=0.40,
+            )
+
+        # 14. Action planning / explicit direct solution / practical steps request
+        if _ACTION_PLANNING_RE.search(text) or _DIRECT_SOLUTION_RE.search(text):
+            is_action_plan = bool(_ACTION_PLANNING_RE.search(text))
+            return _finalize(
+                level=(
+                    ConversationLevel.DEEP_TALK
+                    if history_depth == ConversationLevel.DEEP_TALK
+                    else (ConversationLevel.CONVERSATIONAL if words < 20 else ConversationLevel.REFLECTIVE)
+                ),
+                length=ResponseLength.DEEP if words >= 35 else ResponseLength.MEDIUM,
+                interaction=InteractionStyle.PRACTICAL_SOLUTION,
+                q_strategy=QuestionStrategy.NONE if explicit_brief else QuestionStrategy.LIGHT_OPEN,
+                need=UserNeed.SEEK_SOLUTION,
+                reason=(
+                    "user_requested_action_planning"
+                    if is_action_plan
+                    else "user_requested_direct_solution"
+                ),
+                max_questions=0 if explicit_brief else 1,
+                scope=ResponseScope.ACTION_PLANNING,
+                memory_allowed=True,
+            )
+
+        # 15. Simple factual or light opinion question (Level 0 Casual — direct concise answer)
+        # NEVER disable personal memory when the question references the user's own life or a known person!
+        if _SIMPLE_FACTUAL_OR_OPINION_Q_RE.search(text) and words <= 24 and not has_longitudinal_ref:
+            active_lvl = (
+                ConversationLevel.DEEP_TALK
+                if history_depth == ConversationLevel.DEEP_TALK
+                else ConversationLevel.CASUAL
+            )
+            return _finalize(
+                level=active_lvl,
+                length=ResponseLength.DIRECT,
+                interaction=InteractionStyle.DIRECT_INFORMATIVE,
+                q_strategy=QuestionStrategy.NONE,
+                need=UserNeed.DIRECT_INFO,
+                reason=(
+                    "simple_direct_question_during_deep_talk"
+                    if active_lvl == ConversationLevel.DEEP_TALK
+                    else "simple_direct_question"
+                ),
+                max_questions=0,
+                scope=ResponseScope.DIRECT_FACT,
                 memory_allowed=False,
             )
 
-        # 11. Casual media / joke / light banter (even if it contains words like 'takut'/'sedih'!)
+        # 16. Casual media / joke / light banter (even if it contains words like 'takut'/'sedih'!)
         if _CASUAL_MEDIA_OR_JOKE_RE.search(text) and words <= 18 and not _SUBSTANTIVE_REFLECTIVE_RE.search(text):
             return _finalize(
                 level=ConversationLevel.CASUAL,
@@ -778,10 +1336,11 @@ class ConversationDepthController:
                 need=UserNeed.CASUAL_CHAT,
                 reason="casual_banter_or_media",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
             )
 
-        # 12. Substantive reflective sharing (disappointment, conflict, personal dilemma) -> Level 2
+        # 17. Substantive reflective sharing (overwhelm, disappointment, conflict, personal dilemma) -> Level 2
         has_negated_emotion = bool(_NEGATED_EMOTION_RE.search(text))
         if _SUBSTANTIVE_REFLECTIVE_RE.search(text) and not has_negated_emotion:
             prior_need = _user_already_stated_listening_or_solution_in_history(sanitized_history)
@@ -796,6 +1355,7 @@ class ConversationDepthController:
                     need=UserNeed.LISTEN_ONLY,
                     reason="reflective_sharing_with_listening_preference",
                     max_questions=1,
+                    scope=ResponseScope.REFLECTIVE,
                     memory_allowed=True,
                 )
 
@@ -807,16 +1367,17 @@ class ConversationDepthController:
             )
             return _finalize(
                 level=ConversationLevel.REFLECTIVE,
-                length=ResponseLength.SHORT if words <= 14 else ResponseLength.MEDIUM,
+                length=ResponseLength.MEDIUM,
                 interaction=InteractionStyle.EMPATHETIC_REFLECTIVE,
                 q_strategy=q_strat,
                 need=UserNeed.UNCLEAR_PROBLEM if q_strat == QuestionStrategy.CLARIFY_LISTEN_OR_SOLVE else UserNeed.SHARE_STORY,
                 reason="substantive_reflective_experience",
                 max_questions=1,
+                scope=ResponseScope.REFLECTIVE,
                 memory_allowed=True,
             )
 
-        # 13. Short vague tiredness / emotion WITHOUT explanation (e.g., "Aku lagi capek banget hari ini.")
+        # 18. Short vague tiredness / emotion WITHOUT explanation (e.g., "Aku lagi capek banget hari ini.")
         # RULE: Do NOT escalate to heavy reflective analysis merely on a single emotion keyword!
         if _VAGUE_EMOTION_OR_TIRED_RE.search(text) and not has_negated_emotion:
             if words <= 12 and not _prior_history_was_reflective_or_deep(sanitized_history):
@@ -828,6 +1389,7 @@ class ConversationDepthController:
                     need=UserNeed.SHARE_STORY,
                     reason="brief_unexplained_fatigue_or_emotion_ask_dont_assume",
                     max_questions=1,
+                    scope=ResponseScope.SIMPLE_SOCIAL,
                     memory_allowed=True,
                 )
             # Longer emotional sharing or ongoing reflective thread -> Level 2 Reflective
@@ -839,10 +1401,34 @@ class ConversationDepthController:
                 need=UserNeed.SHARE_STORY,
                 reason="contextual_emotional_continuation",
                 max_questions=1,
+                scope=ResponseScope.REFLECTIVE,
                 memory_allowed=True,
             )
 
-        # 14. Daily activity sharing ("Hari ini aku lumayan sibuk di kampus.") -> Level 1 Conversational
+        # 19. Explanatory question ("Jelasin cara kerja...", "Kenapa...", "Bagaimana...")
+        if _ASKS_EXPLANATION_RE.search(text):
+            active_lvl = (
+                history_depth
+                if history_depth in (ConversationLevel.DEEP_TALK, ConversationLevel.REFLECTIVE)
+                else ConversationLevel.CONVERSATIONAL
+            )
+            return _finalize(
+                level=active_lvl,
+                length=(
+                    ResponseLength.DEEP
+                    if active_lvl == ConversationLevel.DEEP_TALK
+                    else ResponseLength.SHORT
+                ),
+                interaction=InteractionStyle.DIRECT_INFORMATIVE,
+                q_strategy=QuestionStrategy.LIGHT_OPEN,
+                need=UserNeed.DIRECT_INFO,
+                reason="explanation_requested",
+                max_questions=1,
+                scope=ResponseScope.EXPLANATION,
+                memory_allowed=True,
+            )
+
+        # 20. Daily activity sharing ("Hari ini aku lumayan sibuk di kampus.") -> Level 1 Conversational
         if _DAILY_ACTIVITY_RE.search(text):
             return _finalize(
                 level=ConversationLevel.CONVERSATIONAL,
@@ -852,14 +1438,19 @@ class ConversationDepthController:
                 need=UserNeed.SHARE_STORY,
                 reason="daily_activity_update",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=True,
             )
 
-        # 15. Short casual remark ("Wkwk baru bangun siang nih.", "Oke sip") -> Level 0 Casual
-        # IMPORTANT: Do NOT disable memory retrieval if the short remark references a known person or ongoing story!
-        if words <= 9 and not has_longitudinal_ref and (
-            _CASUAL_SHORT_RE.match(text)
-            or (not _prior_history_was_reflective_or_deep(sanitized_history) and "?" not in text)
+        # 21. Short casual remark ("Wkwk baru bangun siang nih.", "Oke sip") -> Level 0 Casual
+        if (
+            words <= 9
+            and not has_longitudinal_ref
+            and explicit_override is None
+            and (
+                _CASUAL_SHORT_RE.match(text)
+                or (not _prior_history_was_reflective_or_deep(sanitized_history) and "?" not in text)
+            )
         ):
             return _finalize(
                 level=ConversationLevel.CASUAL,
@@ -869,10 +1460,37 @@ class ConversationDepthController:
                 need=UserNeed.CASUAL_CHAT,
                 reason="short_casual_message",
                 max_questions=1,
+                scope=ResponseScope.SIMPLE_SOCIAL,
                 memory_allowed=False,
             )
 
-        # 16. Fallback when uncertain: simple, warm, non-assuming conversational default (Level 1)
+        # 22. Follow-up consistency: preserve ongoing DEEP_TALK or REFLECTIVE depth on non-shifted follow-ups
+        if has_history and history_depth == ConversationLevel.DEEP_TALK:
+            return _finalize(
+                level=ConversationLevel.DEEP_TALK,
+                length=ResponseLength.DEEP,
+                interaction=InteractionStyle.DEEP_COLLABORATIVE,
+                q_strategy=QuestionStrategy.DEEP_INVITE_CORRECTION,
+                need=UserNeed.DEEP_REFLECTION,
+                reason="followup_deep_talk_continuation",
+                max_questions=1,
+                scope=ResponseScope.ANALYSIS if explicit_override == "detailed" else ResponseScope.REFLECTIVE,
+                memory_allowed=True,
+            )
+        if has_history and history_depth == ConversationLevel.REFLECTIVE:
+            return _finalize(
+                level=ConversationLevel.REFLECTIVE,
+                length=ResponseLength.MEDIUM,
+                interaction=InteractionStyle.EMPATHETIC_REFLECTIVE,
+                q_strategy=QuestionStrategy.MEANINGFUL_REFLECTIVE,
+                need=UserNeed.SHARE_STORY,
+                reason="followup_reflective_continuation",
+                max_questions=1,
+                scope=ResponseScope.REFLECTIVE,
+                memory_allowed=True,
+            )
+
+        # 23. Fallback when uncertain: simple, warm, non-assuming conversational default (Level 1)
         return _finalize(
             level=ConversationLevel.CONVERSATIONAL,
             length=ResponseLength.SHORT,
@@ -881,5 +1499,6 @@ class ConversationDepthController:
             need=UserNeed.SHARE_STORY,
             reason="uncertain_default_simple_non_assuming",
             max_questions=1,
+            scope=ResponseScope.SIMPLE_SOCIAL,
             memory_allowed=True,
         )

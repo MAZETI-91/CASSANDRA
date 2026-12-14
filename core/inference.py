@@ -46,6 +46,8 @@ from core.model_registry import (
 from core.conversation_depth import (
     ConversationDepthController,
     ConversationStrategy,
+    ResponseLength,
+    ResponseScope,
 )
 from core.conversation_policy import (
     enforce_question_budget,
@@ -114,6 +116,23 @@ def _is_near_duplicate_of_last_assistant(
     return jaccard >= 0.88
 
 
+def _trim_incomplete_tail_if_truncated(text: str, *, finish_reason: Optional[str]) -> str:
+    """When generation hits max_new_tokens (finish_reason == 'length'), trim any dangling partial sentence."""
+    cleaned = (text or "").strip()
+    if not cleaned or (finish_reason or "").strip().lower() != "length":
+        return cleaned
+    if cleaned[-1] in ".!?":
+        return cleaned
+    # Find last sentence-ending punctuation with enough body before it
+    matches = list(re.finditer(r"[.!?](?:\s|$)", cleaned))
+    if matches:
+        last_end = matches[-1].end()
+        candidate = cleaned[:last_end].strip()
+        if len(candidate) >= max(40, len(cleaned) // 3):
+            return candidate
+    return cleaned
+
+
 class InferenceError(RuntimeError):
     """Base error raised during local text generation."""
 
@@ -157,6 +176,8 @@ class InferenceResult:
     response_length_mode: Optional[str] = None
     interaction_style: Optional[str] = None
     question_strategy: Optional[str] = None
+    response_scope: Optional[str] = None
+    explicit_user_override: Optional[str] = None
     people_learned: int = 0  # only for replies without the model; the others are extracted later
     precommitted_memory_batch: Optional[Any] = None
 
@@ -1050,6 +1071,7 @@ class InferenceEngine:
         resolved_people: Sequence[Any],
         people: tuple[Sequence[PersonBrief], Sequence[PersonBrief]],
         history: Optional[Sequence[dict[str, str]]],
+        max_questions_override: Optional[int] = None,
     ) -> str:
         """The model's text after the checks that need no model.
 
@@ -1063,9 +1085,14 @@ class InferenceEngine:
         said = [user_message, *_recent_user_messages(history)]
         text = spell_names(text, meant, said="\n".join([*said, *(n for p in others for n in p.names)]))
         text = drop_answered_questions(text, meant, others)
+        effective_max_q = (
+            max(0, int(max_questions_override))
+            if max_questions_override is not None
+            else strategy.max_questions
+        )
         return sanitize_assistant_experience_hallucinations(
             enforce_singular_person_reference(
-                enforce_question_budget(text, max_questions=strategy.max_questions),
+                enforce_question_budget(text, max_questions=effective_max_q),
                 resolved_people=resolved_people,
                 user_message=user_message,
             )
@@ -1241,17 +1268,29 @@ class InferenceEngine:
 
         # 1.5 Deterministic personal fact lookup from verified local SQLite memories
         if self._fact_resolver is not None:
-            try:
-                resolution = self._fact_resolver.resolve(
-                    cleaned_message, request_id=request_id
-                )
-            except Exception as exc:
-                logger.warning(
-                    "PersonalFactResolver skipped safely (%s): %s",
-                    type(exc).__name__,
-                    exc,
-                )
-                resolution = None
+            det_strategy = self._decide_conversation_strategy(
+                cleaned_message, history=history, may_ask=may_ask, talked_before=talked_before
+            )
+            det_override = (det_strategy.explicit_user_override or "").lower()
+            skip_det_for_expansion = bool(
+                det_override == "detailed"
+                or det_override.startswith("explanatory_persona")
+                or det_strategy.response_scope
+                in (ResponseScope.ANALYSIS, ResponseScope.ACTION_PLANNING, ResponseScope.EXPLANATION)
+            )
+            resolution = None
+            if not skip_det_for_expansion:
+                try:
+                    resolution = self._fact_resolver.resolve(
+                        cleaned_message, request_id=request_id
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "PersonalFactResolver skipped safely (%s): %s",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    resolution = None
 
             if (
                 resolution is not None
@@ -1272,6 +1311,88 @@ class InferenceEngine:
                     len(resolution.memory_ids),
                     elapsed_ms,
                 )
+                # Record local-only diagnostic trace for deterministic personal fact lookup
+                if self._memory_retriever is not None and hasattr(
+                    self._memory_retriever, "record_diagnostic_trace"
+                ):
+                    try:
+                        from continual_learning.memory.context_assembler import (
+                            CandidateRecord,
+                            QueryScope,
+                            RetrievalDiagnosticTrace,
+                            SensitiveFilterDecision,
+                            make_trace_id,
+                            utc_now_iso,
+                        )
+
+                        owner_nm = getattr(
+                            self._memory_retriever.manager.active_profile, "preferred_name", ""
+                        )
+                        subj_lbl = f"DEVICE_OWNER ({owner_nm})" if owner_nm else "DEVICE_OWNER"
+                        sel_cands = tuple(
+                            CandidateRecord(
+                                source_type="memory_item",
+                                record_id=mid,
+                                subject=subj_lbl,
+                                fact_key=(
+                                    resolution.target_keys[idx]
+                                    if idx < len(resolution.target_keys)
+                                    else (resolution.target_keys[0] if resolution.target_keys else "personal_fact")
+                                ),
+                                summary=(
+                                    resolution.resolved_values[idx]
+                                    if idx < len(resolution.resolved_values)
+                                    else ""
+                                ),
+                                score=1.0,
+                            )
+                            for idx, mid in enumerate(resolution.memory_ids)
+                        )
+                        det_words = len(re.findall(r"[A-Za-z0-9']+", resolution.response_text or ""))
+                        self._memory_retriever.record_diagnostic_trace(
+                            RetrievalDiagnosticTrace(
+                                trace_id=make_trace_id(),
+                                request_id=request_id,
+                                timestamp_utc=utc_now_iso(),
+                                original_query=cleaned_message,
+                                detected_intent=(
+                                    resolution.intent.value if resolution.intent else "personal_fact_lookup"
+                                ),
+                                query_scope=QueryScope.SPECIFIC_ATTRIBUTE.value,
+                                resolved_subject=subj_lbl,
+                                requested_fact_keys=tuple(resolution.target_keys),
+                                requested_categories=(),
+                                retrieved_candidates=sel_cands,
+                                selected_facts=sel_cands,
+                                rejected_facts=(),
+                                sensitive_filter_decision=SensitiveFilterDecision(
+                                    evaluated_count=0,
+                                    blocked_count=0,
+                                    allowed_domains=(),
+                                    blocked_domains=(),
+                                    summary="Deterministic personal fact lookup (exact key match only)",
+                                ),
+                                tokens_before_filtering=0,
+                                tokens_after_filtering=0,
+                                missing_requested_fact=(resolution.status == "unknown"),
+                                resolution_path="personal_fact_resolver",
+                                subject_scope="DEVICE_OWNER",
+                                detected_conversation_depth=det_strategy.conversation_level.value,
+                                detected_response_scope=det_strategy.response_scope.value,
+                                selected_response_length=det_strategy.response_length.value,
+                                explicit_user_override=det_strategy.explicit_user_override,
+                                response_budget=(
+                                    det_strategy.response_budget.summary
+                                    if det_strategy.response_budget is not None
+                                    else ""
+                                ),
+                                actual_response_length=det_words,
+                                question_budget=0,
+                                final_response=resolution.response_text,
+                            )
+                        )
+                    except Exception:
+                        pass
                 _safe_log(
                     status="success",
                     latency_ms=elapsed_ms,
@@ -1299,6 +1420,12 @@ class InferenceEngine:
                     runtime_backend=runtime_backend,
                     runtime_version=runtime_version,
                     model_sha256=model_sha256,
+                    conversation_level=det_strategy.conversation_level.value,
+                    response_length_mode=det_strategy.response_length.value,
+                    interaction_style=det_strategy.interaction_style.value,
+                    question_strategy=det_strategy.question_strategy.value,
+                    response_scope=det_strategy.response_scope.value,
+                    explicit_user_override=det_strategy.explicit_user_override,
                     people_learned=len(told.learned_ids or told.person_ids) if keep_message else 0,
                 )
 
@@ -1925,6 +2052,8 @@ class InferenceEngine:
                     response_length_mode=strategy.response_length.value,
                     interaction_style=strategy.interaction_style.value,
                     question_strategy=strategy.question_strategy.value,
+                    response_scope=strategy.response_scope.value,
+                    explicit_user_override=strategy.explicit_user_override,
                     precommitted_memory_batch=tx_sync_batch,
                 )
 
@@ -2159,6 +2288,7 @@ class InferenceEngine:
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
         resolved_people_for_turn: Sequence[Any] = ()
+        retrieval_trace: Optional[Any] = None
         turn_guidance = strategy.instruction_block
         if self._memory_retriever is not None and strategy.memory_relevance_allowed:
             try:
@@ -2170,6 +2300,7 @@ class InferenceEngine:
                     history=history,
                     **({"people_told": told.person_ids} if told.person_ids else {}),
                 )
+                retrieval_trace = getattr(retrieval, "diagnostic_trace", None)
                 if retrieval.context_block:
                     memory_context_block = retrieval.context_block
                     retrieved_memory_ids = retrieval.memory_ids
@@ -2245,12 +2376,21 @@ class InferenceEngine:
                             "kata ganti tunggal \"dia\" bila sesuai, dan JANGAN PERNAH menyebut satu orang ini "
                             "sebagai \"mereka\". Jangan berulang kali mengumumkan bahwa kamu mengingat namanya."
                         )
-                    # Somebody this very message introduced is nobody to remember yet
+                    # Somebody this very message introduced is nobody to remember yet.
+                    # For single-attribute factual queries and person_profile_recall, rely on the
+                    # dedicated M5.7/M5.7.4 grounding rules instead of generic continuity prompts.
                     known_before = [
                         p for p in rp_list if getattr(p, "source_request_id", None) != request_id
                     ]
-                    if not told.is_introduction and (
-                        known_before or getattr(retrieval, "retrieved_episodes", ())
+                    is_focused_recall = (
+                        retrieval_trace is not None
+                        and getattr(retrieval_trace, "query_scope", "")
+                        in ("specific_attribute", "person_profile_recall")
+                    )
+                    if (
+                        not told.is_introduction
+                        and not is_focused_recall
+                        and (known_before or getattr(retrieval, "retrieved_episodes", ()))
                     ):
                         turn_guidance += (
                             "\n- KONTINUITAS MEMORI LONGITUDINAL: Pesan pengguna terhubung dengan orang/cerita "
@@ -2298,19 +2438,55 @@ class InferenceEngine:
                 "(jangan tertukar menyebut nama pengguna sebagai namamu)."
             )
 
-        # M5.3.4 Patch: Contextual Response Proportionality & Relevance Check (zero extra LLM)
-        try:
-            from core.conversation_policy import build_response_relevance_guidance
+        # M5.7 + M5.7.5: Scope-aware Response Grounding (specific vs simple social vs multi/broad/analysis)
+        trace_scope = getattr(retrieval_trace, "query_scope", "") if retrieval_trace is not None else ""
+        if retrieval_trace is not None:
+            try:
+                from continual_learning.memory.context_assembler import (
+                    build_response_grounding_instruction,
+                )
 
-            prop_guidance = build_response_relevance_guidance(
-                conversation_level=strategy.conversation_level.value,
-                response_length=strategy.response_length.value,
-                interaction_style=strategy.interaction_style.value,
-                max_questions=strategy.max_questions,
+                grounding_note = build_response_grounding_instruction(
+                    retrieval_trace,
+                    response_scope=strategy.response_scope.value,
+                    explicit_user_override=strategy.explicit_user_override,
+                )
+                if grounding_note:
+                    turn_guidance += f"\n- {grounding_note}"
+            except Exception:
+                pass
+
+        # M5.3.4 + M5.7.5: Contextual Response Proportionality & Adaptive Length Guidance (zero extra LLM)
+        suppress_direct_fact_questions = bool(
+            strategy.max_questions == 0
+            or strategy.response_scope == ResponseScope.DIRECT_FACT
+            or strategy.explicit_user_override == "concise"
+            or (
+                trace_scope == "specific_attribute"
+                and not getattr(retrieval_trace, "missing_requested_fact", False)
             )
-            turn_guidance += f"\n- {prop_guidance}"
-        except Exception:
-            pass
+        )
+        effective_q_budget = 0 if suppress_direct_fact_questions else strategy.max_questions
+        apply_prop_guidance = bool(
+            trace_scope not in ("broad_recall", "multi_attribute", "person_profile_recall")
+            or strategy.response_scope in (ResponseScope.SIMPLE_SOCIAL, ResponseScope.DIRECT_FACT, ResponseScope.ANALYSIS, ResponseScope.ACTION_PLANNING, ResponseScope.EXPLANATION)
+            or strategy.explicit_user_override is not None
+        )
+        if apply_prop_guidance:
+            try:
+                from core.conversation_policy import build_response_relevance_guidance
+
+                prop_guidance = build_response_relevance_guidance(
+                    conversation_level=strategy.conversation_level.value,
+                    response_length=strategy.response_length.value,
+                    interaction_style=strategy.interaction_style.value,
+                    max_questions=effective_q_budget,
+                    response_scope=strategy.response_scope.value,
+                    explicit_user_override=strategy.explicit_user_override,
+                )
+                turn_guidance += f"\n- {prop_guidance}"
+            except Exception:
+                pass
 
         # Synchronous verifiable commit for explicit save / forget requests
         # so CASSANDRA ONLY confirms persistence AFTER actual SQLite batch commit.
@@ -2350,9 +2526,11 @@ class InferenceEngine:
                 retrieved_eps_for_turn = getattr(retrieval, "retrieved_episodes", ())
             except UnboundLocalError:
                 retrieved_eps_for_turn = ()
+        trace_intent = getattr(retrieval_trace, "detected_intent", "") if retrieval_trace is not None else ""
         allow_state_card = bool(
-            strategy.memory_relevance_allowed
-            or strategy.user_need.value == "correct_assistant"
+            (strategy.memory_relevance_allowed or strategy.user_need.value == "correct_assistant")
+            and trace_scope != "person_profile_recall"
+            and trace_intent not in ("OWNER_IDENTITY_RECALL", "person.interaction_history", "relationship.family")
         )
         conv_context_card, state_ambig_hint = self._sync_conversation_state_card(
             history=history,
@@ -2369,10 +2547,23 @@ class InferenceEngine:
             )
         people_in_talk = self._people_in_talk(told, resolved_people_for_turn)
 
+        trace_subj_scope = getattr(retrieval_trace, "subject_scope", "") if retrieval_trace is not None else ""
         effective_mem_tokens = (
-            max(self._max_memory_context_tokens, 500)
-            if (resolved_people_for_turn or (memory_context_block and "CONFIRMED_USER_FACTS:" in memory_context_block))
-            else self._max_memory_context_tokens
+            max(self._max_memory_context_tokens, 760)
+            if (trace_subj_scope == "BOTH" and resolved_people_for_turn)
+            else (
+                max(self._max_memory_context_tokens, 700)
+                if (resolved_people_for_turn and (memory_context_block and "CONFIRMED_USER_FACTS:" in memory_context_block))
+                else (
+                    max(self._max_memory_context_tokens, 560)
+                    if (
+                        resolved_people_for_turn
+                        or trace_scope in ("person_profile_recall", "broad_recall", "multi_attribute")
+                        or (memory_context_block and "CONFIRMED_USER_FACTS:" in memory_context_block)
+                    )
+                    else self._max_memory_context_tokens
+                )
+            )
         )
         built = self._prompt_manager.build_prompt(
             user_message=cleaned_message,
@@ -2434,6 +2625,31 @@ class InferenceEngine:
             else strategy.max_new_tokens
         )
         effective_temp = min(self._temperature, strategy.temperature_cap)
+        if max_new_tokens is None:
+            override = (strategy.explicit_user_override or "").lower()
+            if override == "concise":
+                effective_max_new = min(effective_max_new, 96)
+                effective_temp = min(effective_temp, 0.35)
+            elif override == "detailed" or override.startswith("explanatory_persona"):
+                effective_max_new = max(
+                    effective_max_new, self._conversation_controller.deep_max_new_tokens
+                )
+            elif strategy.response_scope == ResponseScope.DIRECT_FACT or trace_scope == "specific_attribute":
+                effective_max_new = min(effective_max_new, 108)
+                effective_temp = min(effective_temp, 0.35)
+            elif strategy.response_scope == ResponseScope.SIMPLE_SOCIAL and strategy.response_length == ResponseLength.VERY_SHORT:
+                effective_max_new = min(effective_max_new, 92)
+                effective_temp = min(effective_temp, 0.40)
+            elif strategy.response_length == ResponseLength.DEEP or strategy.response_scope in (
+                ResponseScope.ANALYSIS,
+                ResponseScope.ACTION_PLANNING,
+            ):
+                effective_max_new = max(
+                    effective_max_new, self._conversation_controller.deep_max_new_tokens
+                )
+            elif trace_scope in ("broad_recall", "multi_attribute", "person_profile_recall"):
+                effective_max_new = max(effective_max_new, 240)
+                effective_temp = min(effective_temp, 0.40)
         req = BackendGenerateRequest(
             messages=built.messages,
             max_new_tokens=effective_max_new,
@@ -2476,9 +2692,13 @@ class InferenceEngine:
                     resolved_people=resolved_people_for_turn,
                     people=people_in_talk,
                     history=history,
+                    max_questions_override=0 if suppress_direct_fact_questions else None,
                 )
 
-            cleaned_reply = _checked(resp.content)
+            cleaned_reply = _trim_incomplete_tail_if_truncated(
+                _checked(resp.content),
+                finish_reason=getattr(resp, "finish_reason", None),
+            )
 
             # Guard against verbatim echo of the immediately preceding assistant turn, and
             # against a reply that only asked for what the user told already
@@ -2534,6 +2754,28 @@ class InferenceEngine:
             post_check = self._safety.validate_assistant_output(
                 cleaned_reply, assessment=assessment
             )
+            if self._memory_retriever is not None and hasattr(
+                self._memory_retriever, "attach_final_response"
+            ):
+                try:
+                    self._memory_retriever.attach_final_response(
+                        request_id,
+                        post_check.final_text,
+                        conversation_depth=strategy.conversation_level.value,
+                        response_scope=strategy.response_scope.value,
+                        response_length=strategy.response_length.value,
+                        explicit_user_override=strategy.explicit_user_override,
+                        response_budget=(
+                            strategy.response_budget.summary
+                            if strategy.response_budget is not None
+                            else ""
+                        ),
+                        question_budget=effective_q_budget,
+                        original_query=cleaned_message,
+                        resolution_path="context_assembly_llm",
+                    )
+                except Exception:
+                    pass
 
             logger.info(
                 "Local llama.cpp inference done | req=%s model=%s level=%s len=%s prompt_tok=%d gen_tok=%d tools=%d mem_hits=%d latency=%.1f ms tps=%s vram=%.1f MiB safety_post_ok=%s",
@@ -2592,6 +2834,8 @@ class InferenceEngine:
                 response_length_mode=strategy.response_length.value,
                 interaction_style=strategy.interaction_style.value,
                 question_strategy=strategy.question_strategy.value,
+                response_scope=strategy.response_scope.value,
+                explicit_user_override=strategy.explicit_user_override,
                 precommitted_memory_batch=llama_sync_batch,
             )
         except BackendCancelledError as exc:

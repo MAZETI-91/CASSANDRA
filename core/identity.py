@@ -64,6 +64,10 @@ def build_identity_block(
     if speaker.is_owner:
         role = "pemilik perangkat"
         rules.append(f"Yang sedang bicara denganmu adalah {name or 'pemilik perangkat'}, pemilik perangkat ini.")
+        rules.append(
+            f"Peranmu: CASSANDRA adalah pendamping/asisten AI milik {name or 'pemilik perangkat'} "
+            "(AI_COMPANION_OF), BUKAN pasangan romantis, pacar, atau anggota keluarga."
+        )
         if not name:
             rules.append("Namanya belum diketahui; jangan menebaknya.")
     elif speaker.is_unknown:
@@ -77,6 +81,11 @@ def build_identity_block(
         rules.append(
             f'Yang sedang bicara denganmu adalah {name}, BUKAN pemilik perangkat. Sapa dia dengan "kamu"; '
             f"jangan membicarakan {name} seperti orang lain."
+        )
+    if not speaker.is_owner:
+        rules.append(
+            f"Peranmu: CASSANDRA adalah pendamping/asisten AI milik {owner or 'pemilik perangkat'}, "
+            "BUKAN pasangan romantis siapa pun."
         )
     if not speaker.is_owner and owner:
         rules.append(f"Jangan memanggilnya {owner}, dan jangan menganggap kegiatan {owner} sebagai miliknya.")

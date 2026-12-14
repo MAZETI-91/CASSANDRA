@@ -229,11 +229,15 @@ def test_historical_thread_promotion_dedup_dry_run_backup_idempotency_and_restar
         conn.execute("DELETE FROM memory_threads WHERE profile_id = active_profile()")
     mm_restarted = MemoryManager(db_path)
     retriever = MemoryRetriever(mm_restarted, top_k=6, max_context_tokens=320)
-    ret = retriever.retrieve("Cici kuliah jurusan apa?", history=[], record_access=False)
-    assert ret.retrieved_threads == ()
-    assert "Institusi (education.institution): UNNES" in ret.context_block
-    assert "Program Studi (education.major): Kesehatan Masyarakat" in ret.context_block
-    assert "Teknik Informatika" not in ret.context_block
+    ret_major = retriever.retrieve("Cici kuliah jurusan apa?", history=[], record_access=False)
+    assert ret_major.retrieved_threads == ()
+    assert "Program Studi (education.major): Kesehatan Masyarakat" in ret_major.context_block
+    assert "Teknik Informatika" not in ret_major.context_block
+
+    ret_inst = retriever.retrieve("Cici kuliah di mana?", history=[], record_access=False)
+    assert ret_inst.retrieved_threads == ()
+    assert "Institusi (education.institution): UNNES" in ret_inst.context_block
+    assert "UDINUS" not in ret_inst.context_block
 
 
 # ----------------------------------------------------------------------

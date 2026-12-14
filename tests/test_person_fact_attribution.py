@@ -285,14 +285,18 @@ def test_restart_persistence_and_retrieval_without_topic_thread(tmp_path: Path) 
     # Simulated full restart: brand-new MemoryManager & MemoryRetriever, empty history
     mm_fresh = MemoryManager(db_path)
     retriever = MemoryRetriever(mm_fresh, top_k=6, max_context_tokens=220)
-    ret = retriever.retrieve("Cici kuliah jurusan apa?", history=[])
+    ret_major = retriever.retrieve("Cici kuliah jurusan apa?", history=[])
+    assert ret_major.retrieved_threads == ()
+    assert len(ret_major.resolved_people) == 1
+    assert ret_major.resolved_people[0].person_id == cici_id
+    assert "CONFIRMED PERSON:" in ret_major.context_block
+    assert "Program Studi (education.major): Kesehatan Masyarakat" in ret_major.context_block
 
-    assert ret.retrieved_threads == ()
-    assert len(ret.resolved_people) == 1
-    assert ret.resolved_people[0].person_id == cici_id
-    assert "CONFIRMED PERSON:" in ret.context_block
-    assert "Institusi (education.institution): UNNES" in ret.context_block
-    assert "Program Studi (education.major): Kesehatan Masyarakat" in ret.context_block
+    ret_inst = retriever.retrieve("Cici kuliah di mana?", history=[])
+    assert ret_inst.retrieved_threads == ()
+    assert len(ret_inst.resolved_people) == 1
+    assert ret_inst.resolved_people[0].person_id == cici_id
+    assert "Institusi (education.institution): UNNES" in ret_inst.context_block
 
 
 def test_people_ui_detail_fakta_shows_structured_attributes_and_excludes_topic_threads(

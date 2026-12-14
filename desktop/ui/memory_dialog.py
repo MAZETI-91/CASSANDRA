@@ -430,9 +430,11 @@ class MemoryManagementDialog(QDialog):
         memory_manager: MemoryManager,
         export_dir: Optional[Path] = None,
         parent: Optional[QWidget] = None,
+        memory_retriever: Optional[Any] = None,
     ) -> None:
         super().__init__(parent)
         self._manager = memory_manager
+        self._retriever = memory_retriever
         self._registry = PersonRegistry(memory_manager)
         self._export_dir = export_dir or (memory_manager.db_path.parent / "memory")
 
@@ -547,6 +549,10 @@ class MemoryManagementDialog(QDialog):
         bottom_row.addWidget(self._erase_own_data_btn)
 
         bottom_row.addStretch(1)
+
+        self._retrieval_diag_btn = QPushButton("Diagnostik Retrieval", self)
+        self._retrieval_diag_btn.clicked.connect(self.open_retrieval_diagnostics)
+        bottom_row.addWidget(self._retrieval_diag_btn)
 
         refresh_all_btn = QPushButton("Muat Ulang Semua", self)
         refresh_all_btn.clicked.connect(self.refresh_memories)
@@ -1107,6 +1113,13 @@ class MemoryManagementDialog(QDialog):
 
     def _set_feedback(self, msg: str) -> None:
         self._status_feedback.setText(msg)
+
+    def open_retrieval_diagnostics(self) -> None:
+        """Open the local-only M5.7 Retrieval Precision & Context Filtering inspector."""
+        from desktop.ui.retrieval_diagnostics_dialog import RetrievalDiagnosticsDialog
+
+        dlg = RetrievalDiagnosticsDialog(memory_retriever=self._retriever, parent=self)
+        dlg.exec()
 
     def refresh_memories(self) -> None:
         """Refresh every category for the person who is talking."""

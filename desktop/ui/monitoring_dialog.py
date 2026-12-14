@@ -333,6 +333,10 @@ class ModelMonitoringDialog(QDialog):
         self._btn_export_fb.clicked.connect(self._on_export_feedback_csv)
         export_row.addWidget(self._btn_export_fb)
 
+        self._btn_retrieval_diag = QPushButton("Diagnostik Retrieval (M5.7)", self)
+        self._btn_retrieval_diag.clicked.connect(self.open_retrieval_diagnostics)
+        export_row.addWidget(self._btn_retrieval_diag)
+
         export_row.addStretch(1)
 
         close_btn = QPushButton("Tutup", self)
@@ -640,6 +644,14 @@ class ModelMonitoringDialog(QDialog):
         else:
             self._model_loader.unload()
             self.refresh_dashboard()
+
+    def open_retrieval_diagnostics(self) -> None:
+        """Open the local-only M5.7 Retrieval Precision & Context Filtering inspector."""
+        from desktop.ui.retrieval_diagnostics_dialog import RetrievalDiagnosticsDialog
+
+        retriever = getattr(self._engine, "memory_retriever", None) if self._engine is not None else None
+        dlg = RetrievalDiagnosticsDialog(memory_retriever=retriever, parent=self)
+        dlg.exec()
 
     def _on_export_inference_csv(self) -> None:
         path = self._monitor.export_inference_metrics_csv(
