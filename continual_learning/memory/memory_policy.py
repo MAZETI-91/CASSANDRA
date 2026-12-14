@@ -23,10 +23,11 @@ from typing import Optional
 
 
 class MemoryCategory(str, Enum):
-    """Supported personal memory categories for CASSANDRA M4.2."""
+    """Supported personal memory categories for CASSANDRA M4.2+."""
 
     PROFILE = "profile"
     EDUCATION = "education"
+    EXPERIENCE = "experience"
     WORK = "work"
     PROJECT = "project"
     GOAL = "goal"
@@ -274,8 +275,9 @@ class MemoryPolicy:
         # Check if the candidate value itself is primarily describing a mood/emotion
         # rather than a concrete non-emotional fact (e.g. a project/work/preference).
         non_emotional_anchors = re.compile(
-            r"\b(proyek|project|kerja|pekerjaan|kuliah|skripsi|tesis|belajar|target"
-            r"|tujuan|goal|jadwal|rapat|meeting|deadline|presentasi|ujian|tugas"
+            r"\b(proyek|projek|project|kerja|pekerjaan|kuliah|skripsi|tesis|belajar|target"
+            r"|tujuan|goal|jadwal|rapat|meeting|deadline|presentasi|ujian|tugas|semester"
+            r"|magang|intern(?:ship)?|asisten|program|hibah|pengalaman|organisasi|komunitas"
             r"|jawaban\s+(singkat|ringkas|detail|santai)|bahasa\s+(indonesia|inggris)"
             r"|panggil\s+aku|nama(ku|\s+saya)|rutinitas|kebiasaan|setiap\s+(pagi|malam|hari))\b",
             re.IGNORECASE,

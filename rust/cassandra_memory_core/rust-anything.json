@@ -1,0 +1,98 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "continual_learning/memory/lexical_scorer.py",
+  "language": "python",
+  "kind": "pyo3",
+  "crate_name": "cassandra_memory_core",
+  "exports": [
+    {
+      "name": "lexical_overlap_score_fields",
+      "file": "continual_learning/memory/lexical_scorer.py",
+      "line": 23,
+      "params": [
+        {
+          "name": "query_tokens",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "category",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "memory_key",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "memory_value",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "score_candidates_batch",
+      "file": "continual_learning/memory/lexical_scorer.py",
+      "line": 60,
+      "params": [
+        {
+          "name": "query_tokens",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "target_categories",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "categories",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "memory_keys",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "memory_values",
+          "ts_type": "string[]",
+          "optional": false,
+          "rest": false
+        },
+        {
+          "name": "existing_scores",
+          "ts_type": "number[]",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "number[]",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "messages": true,
+  "end_state": "bindings"
+}

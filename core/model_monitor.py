@@ -77,6 +77,9 @@ class InferenceLogRecord:
     peak_vram_mb: Optional[float]
     available_system_ram_mb: Optional[float]
     error_type: Optional[str]
+    runtime_backend: str = "transformers"
+    runtime_version: Optional[str] = None
+    model_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,7 @@ class ModelMonitor:
 
     @staticmethod
     def _row_to_log(row: sqlite3.Row) -> InferenceLogRecord:
+        keys = set(row.keys())
         return InferenceLogRecord(
             request_id=str(row["request_id"]),
             timestamp=str(row["timestamp"]),
@@ -230,6 +234,21 @@ class ModelMonitor:
             error_type=(
                 str(row["error_type"]) if row["error_type"] is not None else None
             ),
+            runtime_backend=(
+                str(row["runtime_backend"] or "transformers")
+                if "runtime_backend" in keys
+                else "transformers"
+            ),
+            runtime_version=(
+                str(row["runtime_version"])
+                if "runtime_version" in keys and row["runtime_version"] is not None
+                else None
+            ),
+            model_sha256=(
+                str(row["model_sha256"])
+                if "model_sha256" in keys and row["model_sha256"] is not None
+                else None
+            ),
         )
 
     def log_inference(
@@ -250,6 +269,9 @@ class ModelMonitor:
         peak_vram_mb: Optional[float] = None,
         available_system_ram_mb: Optional[float] = None,
         error_type: Optional[str] = None,
+        runtime_backend: str = "transformers",
+        runtime_version: Optional[str] = None,
+        model_sha256: Optional[str] = None,
         torch_module: Any = None,
     ) -> Optional[InferenceLogRecord]:
         """Record metadata for one inference event without ever failing inference.
@@ -280,6 +302,17 @@ class ModelMonitor:
                 if error_type is not None and str(error_type).strip()
                 else None
             )
+            clean_backend = (runtime_backend or "transformers").strip().lower() or "transformers"
+            clean_rt_ver = (
+                str(runtime_version).strip()[:120]
+                if runtime_version is not None and str(runtime_version).strip()
+                else None
+            )
+            clean_model_sha = (
+                str(model_sha256).strip()[:128]
+                if model_sha256 is not None and str(model_sha256).strip()
+                else None
+            )
 
             with self._transaction() as conn:
                 conn.execute(
@@ -299,8 +332,11 @@ class ModelMonitor:
                         tokens_per_second,
                         peak_vram_mb,
                         available_system_ram_mb,
-                        error_type
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        error_type,
+                        runtime_backend,
+                        runtime_version,
+                        model_sha256
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         req_id,
@@ -320,6 +356,9 @@ class ModelMonitor:
                         else None,
                         round(float(avail_ram), 2) if avail_ram is not None else None,
                         clean_error_type,
+                        clean_backend,
+                        clean_rt_ver,
+                        clean_model_sha,
                     ),
                 )
                 row = conn.execute(
@@ -383,8 +422,19 @@ class ModelMonitor:
         cutoff = _cutoff_iso_for_filter(tf)
         resolved_active = active_model or self._registry.get_active_model()
 
-        # Live RAM/VRAM snapshot (gracefully handles missing CUDA)
-        snap = memory_snapshot or measure_memory_snapshot(torch_module=torch_module)
+        # Live RAM/VRAM snapshot (gracefully handles missing CUDA and llama.cpp without PyTorch)
+        if memory_snapshot is not None:
+            snap = memory_snapshot
+        elif (
+            torch_module is None
+            and resolved_active is not None
+            and resolved_active.runtime_backend == "llama.cpp"
+        ):
+            from core.backends.llama_cpp_backend import measure_llama_memory_snapshot
+
+            snap = measure_llama_memory_snapshot()
+        else:
+            snap = measure_memory_snapshot(torch_module=torch_module)
         cuda_available = snap.vram_total_mb is not None
 
         with self._transaction() as conn:
@@ -542,6 +592,9 @@ class ModelMonitor:
             "request_id",
             "timestamp",
             "model_id",
+            "runtime_backend",
+            "runtime_version",
+            "model_sha256",
             "adapter_sha256",
             "prompt_version",
             "safety_policy_version",
@@ -564,6 +617,9 @@ class ModelMonitor:
                         "request_id": item.request_id,
                         "timestamp": item.timestamp,
                         "model_id": item.model_id,
+                        "runtime_backend": item.runtime_backend,
+                        "runtime_version": item.runtime_version or "",
+                        "model_sha256": item.model_sha256 or "",
                         "adapter_sha256": item.adapter_sha256 or "",
                         "prompt_version": item.prompt_version,
                         "safety_policy_version": item.safety_policy_version,

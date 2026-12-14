@@ -19,6 +19,12 @@ _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE = re.compile(r"(?:\+?62|08|\+?\d{1,3})[\s\-]?\d{3,4}[\s\-]?\d{3,4}[\s\-]?\d{2,5}\b")
 _WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s\"'<>|]+")
 _UNIX_PATH_RE = re.compile(r"(?:^|\s)/(?:home|users|var|etc|tmp|root)/[^\s\"']+")
+_STREET_ADDRESS_RE = re.compile(
+    r"\b(?:(?:alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))?\s*(?:di|adalah|:)?\s*)?"
+    r"(?:jl\.?|jalan|gang|gg\.?|perum(?:ahan)?|komplek(?:s)?)\s+"
+    r"[A-Za-z0-9.\- ]{2,45}(?:\s*(?:no\.?\s*\d+[A-Za-z]?|rt\.?\s*\d+|rw\.?\s*\d+)){0,3})",
+    re.IGNORECASE,
+)
 
 # Personal self-disclosure prefixes/clauses that must be stripped before external lookup
 _PERSONAL_CLAUSE_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -100,10 +106,11 @@ class QuerySanitizer:
         removed: list[str] = []
         cleaned = text
 
-        # 1. Strip emails, phones, and local filesystem paths FIRST (before token stripping breaks them)
+        # 1. Strip emails, phones, street addresses, and local filesystem paths FIRST
         for label, pat in (
             ("email", _EMAIL_RE),
             ("phone", _PHONE_RE),
+            ("street_address", _STREET_ADDRESS_RE),
             ("windows_path", _WIN_PATH_RE),
             ("unix_path", _UNIX_PATH_RE),
         ):
@@ -163,3 +170,30 @@ class QuerySanitizer:
             removed_elements=tuple(removed),
             blocked_reason=None,
         )
+
+    @staticmethod
+    def collect_private_memory_values(memory_manager: object) -> list[str]:
+        """Collect ALL local private memory values (profile, people, sensitive) for stripping.
+
+        Called locally right before external search sanitization so personal profile
+        facts, mentioned people, and DPAPI-protected addresses NEVER leave the device.
+        """
+        values: list[str] = []
+        seen: set[str] = set()
+
+        def _push(v: Optional[str]) -> None:
+            s = (v or "").strip()
+            if len(s) >= 3 and s.lower() not in seen:
+                seen.add(s.lower())
+                values.append(s)
+
+        # Errors propagate on purpose: an incomplete list would let private terms out.
+        if hasattr(memory_manager, "list_memories"):
+            for item in memory_manager.list_memories(status="active", limit=150):
+                _push(getattr(item, "memory_value", None))
+
+        if hasattr(memory_manager, "longitudinal"):
+            for term in memory_manager.longitudinal.get_private_terms_for_sanitization():
+                _push(term)
+
+        return values

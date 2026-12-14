@@ -383,6 +383,60 @@ def test_explicit_feedback_linked_to_exact_request_id_and_model_id(
     panel.close()
 
 
+def _synthetic_multi_adapter_config() -> dict[str, Any]:
+    """Synthetic multi-adapter registry config used by M4 registry/switch unit tests."""
+    return {
+        "model": {"model_id": "Qwen/Qwen3-0.6B", "dtype": "float16"},
+        "model_registry": {
+            "default_active_model_id": "base-qwen3-0.6b",
+            "fallback_model_id": "base-qwen3-0.6b",
+            "min_free_ram_mb": 256,
+            "min_free_vram_mb": 1400,
+            "registered_models": [
+                {
+                    "model_id": "base-qwen3-0.6b",
+                    "display_name": "Base Qwen3-0.6B",
+                    "base_model": "Qwen/Qwen3-0.6B",
+                    "runtime_backend": "transformers",
+                    "adapter_path": None,
+                    "training_stage": "base",
+                    "status": "stable",
+                },
+                {
+                    "model_id": "m1-bootstrap-lora",
+                    "display_name": "M1 Bootstrap LoRA",
+                    "base_model": "Qwen/Qwen3-0.6B",
+                    "runtime_backend": "transformers",
+                    "adapter_path": "models/adapters/m1_bootstrap",
+                    "training_stage": "m1_bootstrap",
+                    "parent_model_id": "base-qwen3-0.6b",
+                    "status": "experimental",
+                },
+                {
+                    "model_id": "m2a-naive-lora",
+                    "display_name": "M2-A Naive LoRA",
+                    "base_model": "Qwen/Qwen3-0.6B",
+                    "runtime_backend": "transformers",
+                    "adapter_path": "models/adapters/m2a_naive",
+                    "training_stage": "m2a_naive",
+                    "parent_model_id": "m1-bootstrap-lora",
+                    "status": "experimental",
+                },
+                {
+                    "model_id": "m2b-replay-lora",
+                    "display_name": "M2-B Replay LoRA",
+                    "base_model": "Qwen/Qwen3-0.6B",
+                    "runtime_backend": "transformers",
+                    "adapter_path": "models/adapters/m2b_replay",
+                    "training_stage": "m2b_replay",
+                    "parent_model_id": "m1-bootstrap-lora",
+                    "status": "experimental",
+                },
+            ],
+        },
+    }
+
+
 # 5. Model registry registers multiple adapters + non-destructive v1 DB migration
 def test_model_registry_registers_multiple_adapters_and_preserves_v1_db(
     tmp_path: Path,
@@ -436,7 +490,7 @@ def test_model_registry_registers_multiple_adapters_and_preserves_v1_db(
     (adapter_dir / "adapter_model.safetensors").write_bytes(b"fake-adapter-bytes")
 
     registry = ModelRegistry(db_path=db_path, project_root=tmp_path)
-    cfg = load_app_config()
+    cfg = _synthetic_multi_adapter_config()
     models = registry.sync_from_config(cfg)
 
     model_ids = {m.model_id for m in models}
@@ -462,7 +516,7 @@ def test_model_registry_registers_multiple_adapters_and_preserves_v1_db(
 
     # Pre-existing v1 feedback row MUST be preserved intact!
     store = ExperienceStore(db_path=db_path)
-    assert store.get_monitoring_schema_version() == 1
+    assert store.get_monitoring_schema_version() >= 2
     legacy = store.get_feedback("fb-legacy-1")
     assert legacy is not None
     assert legacy.user_message == "Pesan lama"
@@ -638,7 +692,7 @@ def test_background_qthread_switch_fallback_and_fail_safe_monitor_logging(
     fake_torch = _FakeTorch(cuda_available=True)
 
     registry = ModelRegistry(db_path=db_path, project_root=tmp_path)
-    cfg = load_app_config()
+    cfg = _synthetic_multi_adapter_config()
     registry.sync_from_config(cfg)
 
     monitor = ModelMonitor(db_path=db_path, registry=registry)

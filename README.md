@@ -4,7 +4,7 @@
 
 > *"Your Personal AI Wellness Companion."*
 
-CASSANDRA is a local-first Windows desktop companion for daily journaling, self-reflection, and emotional well-being, designed around genuine **continual learning** (updating trainable personal LoRA adapter weights from explicit user feedback rather than relying only on prompt history or memory retrieval).
+CASSANDRA is a local-first Windows desktop companion for daily journaling, self-reflection, and emotional well-being, powered locally by **Qwen3.5-4B (`Q4_K_M` GGUF via `llama.cpp` CUDA)** with automatic personal memory, adaptive greetings, explicit feedback collection, and metadata-only model monitoring.
 
 > **Non-Clinical Boundary:** CASSANDRA is a personal wellness and self-reflection companion. It does not diagnose, treat, or replace licensed mental health professionals.
 
@@ -12,77 +12,104 @@ CASSANDRA is a local-first Windows desktop companion for daily journaling, self-
 
 ## Project Structure
 
-Preserved from [`Folder Structure.txt`](Folder%20Structure.txt):
-
 ```text
 CASSANDRA/
 ├── desktop/
-│   ├── main.py                        # Entry point, system tray, QThread inference & feedback controller
+│   ├── main.py                        # Entry point, system tray, native Python worker thread & controllers
+│   ├── speaker_sessions.py            # Binds every message to the person who wrote it
 │   ├── ui/
 │   │   ├── floating_widget.py         # Frameless draggable floating bubble / panel
 │   │   ├── chat_panel.py              # Indonesian dark-mode chat panel + explicit per-turn feedback controls
 │   │   ├── feedback_dialog.py         # Correction dialog, preference manager, and privacy export review dialog
-│   │   └── journal_panel.py           # Planned (future milestone)
+│   │   ├── memory_dialog.py           # Personal memory manager, pause/resume auto-memory & local export
+│   │   ├── people_dialog.py           # Owner-only list of known people, their permissions & ownership review
+│   │   ├── speaker_badge.py           # Initials of the person who is talking
+│   │   └── monitoring_dialog.py       # Local metadata-only monitoring dashboard & runtime status
 │   └── assets/
 ├── core/
-│   ├── model_loader.py                # Lazy single-instance Qwen3-0.6B + optional LoRA loader & safe fallback switching
-│   ├── model_registry.py              # SQLite model/adapter registry, SHA-256 hashing, switch audit & JSON export
-│   ├── model_monitor.py               # Metadata-only inference logging, time-filtered metrics & local CSV/JSON exports
-│   ├── prompt_manager.py              # Indonesian system prompt, Qwen3 non-thinking template, 2048-tok bound
+│   ├── backends/
+│   │   ├── base_backend.py            # Common InferenceBackend protocol & request/response types
+│   │   ├── llama_cpp_backend.py       # Local OpenAI-compatible HTTP backend for llama-server (RTX 3050 CUDA)
+│   │   └── transformers_backend.py    # Backend adapter retained for pluggable architecture compatibility
+│   ├── llama_server_manager.py        # Managed 127.0.0.1 llama-server.exe lifecycle, health checks & GPU logs
+│   ├── gguf_inspector.py              # Binary GGUF header parser (architecture, block count, SHA-256)
+│   ├── tool_orchestrator.py           # Policy-gated, bounded local tool execution (<= 3 rounds, no parallel calls)
+│   ├── model_registry.py              # SQLite model registry, SHA-256 verification, adapter compatibility guards
+│   ├── model_monitor.py               # Metadata-only inference logging, time-filtered metrics & local exports
+│   ├── adaptive_greeting.py           # Memory-aware adaptive Indonesian opening greeting with cooldown
+│   ├── identity.py                    # Active-speaker prompt block, privacy answers & reply addressee check
+│   ├── speaker_identity.py            # Who is typing: claims, natural questions, corrections & consent
+│   ├── relationships.py               # Reads who somebody is to the owner, from either side
+│   ├── social_recall.py               # What a visit leaves in the log & how the owner hears of it
+│   ├── identity_signals.py            # Identity evidence & fusion; interfaces for future voice, camera & screen
+│   ├── attribution.py                 # Who said it, whom it is about, fact or opinion, firsthand or hearsay
+│   ├── social_profile.py              # Each person's preferred length, style, language & topics
+│   ├── prompt_manager.py              # Indonesian system prompt, Qwen3.5 non-thinking template, 2048-tok bound
 │   ├── safety.py                      # Non-clinical boundaries, post-output checks, conservative crisis response
-│   └── inference.py                   # Thread-safe local generation with request_id & fail-safe monitoring
-├── docs/
-│   └── M4_MODEL_MONITORING.md         # M4 schema, adapter config, dashboard guide, export & privacy boundaries
+│   └── inference.py                   # Thread-safe local generation with request_id, memory & monitoring
 ├── continual_learning/
+│   ├── user_profiles.py               # Memory spaces, speaker permissions, visits & v8 to v10 migrations
+│   ├── person_registry.py             # People CASSANDRA knows, whether they talked to it or were only mentioned
+│   ├── social_memory.py               # Claimed, confirmed, corrected & past relationships with their source
 │   ├── experience_store.py            # Local SQLite store (data/cassandra.db) with migrations & transactions
 │   ├── feedback_collector.py          # Explicit opt-in feedback, correction, preference & approval policy
-│   └── dataset_builder.py             # Kaggle-compatible UTF-8 JSONL builder, sensitive flags, SHA-256 & manifest
+│   ├── dataset_builder.py             # Kaggle-compatible UTF-8 JSONL builder, sensitive flags, SHA-256 & manifest
+│   └── memory/                        # Automatic personal memory extractor, manager, retriever, ranker & resolver
+├── docs/
+│   ├── M4_MODEL_MONITORING.md         # Monitoring schema, dashboard guide, export & privacy boundaries
+│   ├── QWEN35_INTEGRATION_REPORT.md   # Initial Qwen3.5-2B architecture & runtime integration report
+│   ├── QWEN35_MIGRATION_AND_CLEANUP_REPORT.md # Historical migration to Qwen3.5-2B & legacy cleanup report
+│   ├── M5_4_LOCAL_MODEL_EVALUATION_REPORT.md  # M5.4 blinded human & hardware comparison (2B vs 4B)
+│   ├── M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md # Production promotion of Qwen3.5-4B & 2B asset removal
+│   ├── M5_5_MULTI_USER_IDENTITY_REPORT.md # Historical: multi-user profiles & memory isolation
+│   ├── M5_6_IMPLEMENTATION_PLAN.md    # Audit, design & risks of the person recognition milestone
+│   ├── M5_6_SOCIAL_INTELLIGENCE_REPORT.md # One owner, recognised speakers, attribution & personal style
+│   ├── M5_6_2_SOCIAL_MEMORY_REPORT.md # Visits, claimed & confirmed relationships, what the owner hears
+│   └── M5_6_2_FOLLOWUP_PERSON_ATTRIBUTES_REPORT.md # Names, nicknames & facts about people, kept for good
 ├── data/                              # Local private user data (gitignored; never auto-uploaded)
 │   ├── journal/
 │   ├── feedback/                      # Local reviewed JSONL exports under data/feedback/exports/
-│   └── evaluations/                   # Synthetic baseline dataset & Milestone 2 baseline report
-├── kaggle/                            # Planned: Kaggle T4 LoRA training, evaluation, adapter export
-├── models/                            # Local base/adapter directories
-│   ├── base/
-│   └── adapters/
-├── tests/                             # Automated test suite (47 tests)
+│   └── evaluations/                   # Preserved synthetic baseline dataset & historical experiment reports
+├── kaggle/                            # Preserved Kaggle benchmark/training notebooks (archive & Qwen3.5 prep)
+├── models/
+│   └── gguf/qwen35-4b/                # Local verified Qwen3.5-4B-Q4_K_M.gguf (gitignored)
+├── tools/
+│   └── llama.cpp/                     # Local EV-signed llama-server.exe + CUDA 12 DLLs (gitignored)
+├── scripts/
+│   ├── verify_qwen35_live.py          # Live RTX 3050 + PySide6 10-turn & tool-calling verification harness
+│   └── verify_m56_social_identity_desktop.py # Drives the real app through owner, visitor, unknown person, crash & recovery
+├── tests/                             # Automated pytest suite
 ├── configs/
-│   └── app_config.json                # Window, model, inference, and drive-D cache paths
+│   └── app_config.json                # Active Qwen3.5-4B llama.cpp config, memory, monitoring & paths
 ├── requirements.txt
 └── README.md
 ```
 
 ---
 
-## Current Status
+## Current Runtime & Milestones
 
-### Milestone 1 — Desktop Floating Prototype (Done)
-- Frameless, draggable, always-on-top PySide6 dark-mode floating window with compact bubble / expanded panel modes, system tray integration, and window shortcuts (`Esc`, `Ctrl+Shift+C`, `Ctrl+T`, `Ctrl+Q`).
+### Primary Model — Qwen3.5-4B Q4_K_M (`llama.cpp` CUDA)
+- **Sole Primary Model:** `qwen35-4b-q4-k-m` (`Qwen/Qwen3.5-4B`, `Q4_K_M` GGUF, `2,891.63 MiB`, `4096` default context window, non-thinking mode by default) served exclusively over loopback `127.0.0.1:12345` by EV-signed `llama-server.exe` (`CUDA 12`, full `33/33` GPU layer offload on NVIDIA RTX 3050 6 GB Laptop GPU).
+- Legacy `Qwen3-0.6B` and superseded `Qwen3.5-2B` weights have been removed from runtime and registry while preserving all personal data (`data/cassandra.db`) and historical research/experiment archives (`kaggle/`, `data/evaluations/`, `docs/`). See [docs/M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md](docs/M5_4_1_QWEN35_4B_PRODUCTION_MIGRATION.md).
 
-### Milestone 2 — Local Intelligence & Non-Blocking Chat (Done)
-- Local `Qwen/Qwen3-0.6B` FP16 CUDA inference (`torch==2.11.0+cu128`, `transformers==5.24.1`, `enable_thinking=False`) with lazy loading, single-instance locking, background `QThread` execution, and clean VRAM unload (`1315.32 MiB` peak VRAM on RTX 3050 6 GB, `8.12 MiB` after unload).
-- Fixed non-clinical safety layer ([core/safety.py](core/safety.py)) and 12-case synthetic Indonesian baseline report ([data/evaluations/milestone2_baseline_report.md](data/evaluations/milestone2_baseline_report.md)).
+### Core Capabilities
+- **Floating Desktop App (M1 + M4.1):** Frameless, draggable, always-on-top PySide6 dark-mode floating window with compact bubble / expanded panel modes, system tray integration, and a native Python `threading.Thread` + FIFO `queue.Queue` worker for crash-free multi-turn inference.
+- **Automatic Personal Memory & Adaptive Greeting (M4.2 / M4.2.1):** Local SQLite personal memory extraction, policy validation, deterministic identity recall (`PersonalFactResolver`), LLM-grounded memory retrieval, and adaptive Indonesian greetings.
+- **One Owner, Recognised People (M5.6):** The app opens straight into its owner's session. When somebody else says who they are ("aku Cici"), CASSANDRA talks to them as themselves, with a conversation and, once they agree to be remembered, memories of their own; when it is unsure it asks in plain words. Private memories never cross between people. People are recognised from typed text only, which is a signal and not proof: recognition alone never opens the owner's encrypted data or administration. Voice, camera, and screen recognition are interfaces without an implementation. See [docs/M5_6_SOCIAL_INTELLIGENCE_REPORT.md](docs/M5_6_SOCIAL_INTELLIGENCE_REPORT.md).
+- **Remembering Visitors (M5.6.2):** When the owner asks "Tadi kamu ngobrol sama siapa?", the app answers from its visit log, not from the model: who introduced themselves, when, general topics, and a reminder that a typed name is the only evidence. What somebody says they are to the owner stays a claim until the owner confirms or corrects it, and earlier states are kept as history. What a visitor told is stored only after they agree; otherwise the log keeps name, time, and general topics for 90 days. The owner can review and delete all of it. See [docs/M5_6_2_SOCIAL_MEMORY_REPORT.md](docs/M5_6_2_SOCIAL_MEMORY_REPORT.md).
+- **Who People Are and What They Are Called (M5.6.2):** One message or several can introduce somebody: full name, the name others use, the owner's own nickname, and the relationship all go to one profile, each with its source, before the reply is written. The model is told what was just said and questions about it are taken out of the reply. Facts ("suka kopi susu") are kept apart from stories, so an introduction never counts as one. See [docs/M5_6_2_FOLLOWUP_PERSON_ATTRIBUTES_REPORT.md](docs/M5_6_2_FOLLOWUP_PERSON_ATTRIBUTES_REPORT.md).
+- **Personal Conversation Style (M5.6):** Each person's stated wishes ("jawabanmu kepanjangan", "ngobrol pakai gue-lo", "kalau bahas kode, jelasin detail") shape the length, tone, and language of their own replies. The current message always wins over stored wishes, and nothing is assumed from a name or relationship.
+- **Explicit Feedback & Privacy-Reviewed Export (M3):** Per-message controls (`Membantu`, `Kurang membantu`, `Koreksi`, `Simpan contoh belajar`) stored locally in `data/cassandra.db` with opt-in JSONL export and conservative PII warnings.
+- **Privacy-First Model Monitoring (M4):** Metadata-only telemetry (`request_id`, `model_id`, `runtime_backend`, `runtime_version`, `model_sha256`, `latency_ms`, `tokens/sec`, `VRAM`, `RAM`) with zero raw prompt/response/journal logging.
 
-### Milestone 3 — Explicit Feedback, Experience Store & Dataset Builder (Done)
-- **Local SQLite Experience Store ([continual_learning/experience_store.py](continual_learning/experience_store.py)):** Persists ONLY user-submitted feedback (`feedback_records`), explicit preferences (`user_preferences`), and export audit history (`dataset_exports`) in `data/cassandra.db` using Python's built-in `sqlite3` with parameterized SQL and atomic transactions. Ordinary chat turns are never silently persisted.
-- **Explicit Feedback UI ([desktop/ui/chat_panel.py](desktop/ui/chat_panel.py), [desktop/ui/feedback_dialog.py](desktop/ui/feedback_dialog.py)):** Per-message controls (`Membantu`, `Kurang membantu`, `Koreksi`, `Simpan contoh belajar`), explicit preference management, full record review/edit/reject/delete/wipe-all controls. Negative-only feedback is never exported as an SFT target.
-- **Privacy-Reviewed JSONL Exporter ([continual_learning/dataset_builder.py](continual_learning/dataset_builder.py)):** Exports confirmed local UTF-8 JSONL datasets structurally compatible with CASSANDRA's Kaggle schema (`origin="user_opt_in_feedback"`, `split="new_feedback"`, `preference_phase="personal_feedback"`), alongside conservative sensitive-info review warnings, SHA-256 hash, and `.manifest.json` under `data/feedback/exports/`. No files are ever uploaded automatically.
-
-> **Local Storage Security Note:** `data/cassandra.db` is a standard local SQLite database and is **not encrypted at rest by default**. Protect your Windows user account with a strong password/PIN and enable disk encryption (such as BitLocker). Conservative sensitive-information warnings before export do not guarantee complete PII detection—always review candidate examples manually.
-
-### Milestone 4 — Personal Local Alpha & Model Monitoring (Done)
-- **Model Registry ([core/model_registry.py](core/model_registry.py)):** Tracks base (`base-qwen3-0.6b`) and configurable experimental LoRA candidates (`m1-bootstrap-lora`, `m2a-naive-lora`, `m2b-replay-lora`) inside `data/cassandra.db` with deterministic adapter SHA-256 hashing and switch audit history. Base `Qwen3-0.6B` remains the stable default/fallback.
-- **Privacy-First Model Monitoring ([core/model_monitor.py](core/model_monitor.py)):** Logs metadata-only inference telemetry (`request_id`, `model_id`, `latency_ms`, `tokens/sec`, `VRAM`, `RAM`, `error_type`) without storing raw prompts/responses/journals, links explicit user feedback to `(request_id, model_id)`, and exposes local metadata exports (Inference CSV, Registry JSON, Feedback Summary CSV) under `data/monitoring/`.
-- **Monitoring Dashboard & Safe Model Switching ([desktop/ui/monitoring_dialog.py](desktop/ui/monitoring_dialog.py)):** Dark-mode dashboard with 4 time-window filters (`24h`, `7d`, `30d`, `All time`), separate transparent metrics (no composite quality score), single-model VRAM unload-before-switch with automatic fallback on adapter errors. See [docs/M4_MODEL_MONITORING.md](docs/M4_MODEL_MONITORING.md).
-
-### Not Yet Implemented (Planned for Future Milestones)
-- Automated Kaggle ingestion of user-exported JSONL and multi-session continual learning adapter evaluation loop.
+> **Local Storage Security Note:** `data/cassandra.db` is a standard local SQLite database and is **not encrypted at rest by default**. Protect your Windows user account with a strong password/PIN and enable disk encryption (such as BitLocker).
 
 ---
 
 ## Local Setup (Drive `D:` Convention)
 
-Follows `D:\Experiment Area\STRUKTUR_DIREKTORI.txt` so virtual environments, pip caches, and Hugging Face weights stay on drive `D:`:
+Follows `D:\Experiment Area\STRUKTUR_DIREKTORI.txt` so virtual environments, pip caches, models, and runtime tools stay on drive `D:`:
 
 ```powershell
 cd "D:\Experiment Area\Project\CASSANDRA"
@@ -100,7 +127,8 @@ cd "D:\Experiment Area\Project\CASSANDRA"
 Optional flags:
 - `--start-compact` — launch directly in compact floating bubble mode
 - `--no-tray` — launch without system tray icon
-- `--smoke-prompt "<pesan>"` — run a single synthetic end-to-end live GUI inference smoke test and exit cleanly
+- `--db-path "<path>"` — use a custom SQLite database path (for isolated testing)
+- `--smoke-prompt "<pesan>"` — run a single synthetic end-to-end live GUI inference smoke test as an unknown speaker (no memory is read or stored) and exit cleanly
 - `--auto-close-ms 1500` — launch and exit automatically after 1.5s
 - `--verbose` — enable debug logs
 

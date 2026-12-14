@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.ui.chat_panel import ChatPanel
+from desktop.ui.startup_screen import StartupScreen
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +318,28 @@ class FloatingWidget(QWidget):
         """Return the embedded ChatPanel instance."""
         return self._chat_panel
 
+    @property
+    def startup_screen(self) -> StartupScreen:
+        """Return the embedded animated StartupScreen instance (M5.2)."""
+        return self._startup_screen
+
+    @property
+    def is_showing_startup(self) -> bool:
+        """Return True while the animated startup screen is active."""
+        return self._expanded_body_stack.currentWidget() is self._startup_screen
+
+    def show_startup_screen(self) -> None:
+        """Display the animated startup view and disable chat input until ready."""
+        self._chat_panel.set_startup_ready(False, "Menyiapkan CASSANDRA...")
+        self._expanded_body_stack.setCurrentWidget(self._startup_screen)
+        self._startup_screen.start_animation()
+
+    def show_chat_panel(self) -> None:
+        """Transition smoothly from startup view to interactive ChatPanel."""
+        self._startup_screen.stop_animation()
+        self._expanded_body_stack.setCurrentWidget(self._chat_panel)
+        self._chat_panel.set_startup_ready(True)
+
     def _build_ui(self) -> None:
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(0, 0, 0, 0)
@@ -412,11 +435,22 @@ class FloatingWidget(QWidget):
         divider.setFixedHeight(1)
         card_layout.addWidget(divider)
 
-        # Body: ChatPanel (Milestone 2 local chat)
+        # Body stack: ChatPanel (default for direct instantiation) + StartupScreen (M5.2)
+        self._expanded_body_stack = QStackedWidget(self._expanded_card)
+        self._expanded_body_stack.setObjectName("expandedBodyStack")
+
+        tagline_str = str(
+            self._config.get("tagline", "Your Personal AI Wellness Companion.")
+        )
+        self._startup_screen = StartupScreen(
+            tagline=tagline_str,
+            parent=self._expanded_body_stack,
+        )
+        self._startup_screen.close_requested.connect(self.close)
+        self._expanded_body_stack.addWidget(self._startup_screen)
+
         self._chat_panel = ChatPanel(
-            tagline=str(
-                self._config.get("tagline", "Your Personal AI Wellness Companion.")
-            ),
+            tagline=tagline_str,
             non_clinical_notice=str(
                 self._config.get(
                     "non_clinical_notice",
@@ -432,9 +466,11 @@ class FloatingWidget(QWidget):
                     "berefleksi.",
                 )
             ),
-            parent=self._expanded_card,
+            parent=self._expanded_body_stack,
         )
-        card_layout.addWidget(self._chat_panel, 1)
+        self._expanded_body_stack.addWidget(self._chat_panel)
+        self._expanded_body_stack.setCurrentWidget(self._chat_panel)
+        card_layout.addWidget(self._expanded_body_stack, 1)
 
         # Shortcut hint strip
         shortcut_bar = QLabel(
