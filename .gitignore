@@ -42,8 +42,15 @@ models/gguf/
 # Managed local runtime binaries (never commit executables)
 tools/llama.cpp/
 
-# Local personal memory exports
+# Local personal memory exports & M6 RAG runtime/secret caches
 data/memory/
+data/rag_secrets.json
+data/rag_assets/
+data/rag_external_cache/
+data/knowledge/*
+!data/knowledge/.gitkeep
+experiments/embeddinggemma2/.venv_eg2/
+experiments/embeddinggemma2/models/
 
 # Logs & OS artifacts
 *.log

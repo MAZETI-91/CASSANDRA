@@ -180,6 +180,13 @@ class InferenceResult:
     explicit_user_override: Optional[str] = None
     people_learned: int = 0  # only for replies without the model; the others are extracted later
     precommitted_memory_batch: Optional[Any] = None
+    rag_route: Optional[str] = None
+    rag_citations: tuple[dict[str, Any], ...] = ()
+    rag_used_local_knowledge: bool = False
+    rag_used_visual_reinspection: bool = False
+    rag_used_video_frames: bool = False
+    rag_used_external_web: bool = False
+    rag_diagnostics: Optional[dict[str, Any]] = None
 
 
 _FALSE_FULL_SAVE_CLAIM_RE = re.compile(
@@ -397,6 +404,8 @@ class InferenceEngine:
         enable_thinking: bool = False,
         conversation_controller: Optional[ConversationDepthController] = None,
         deep_max_new_tokens: int = 448,
+        rag_orchestrator: Optional[Any] = None,
+        gpu_gate: Optional[Any] = None,
     ) -> None:
         self._loader = model_loader
         self._transformers_backend = TransformersBackend(model_loader)
@@ -449,6 +458,23 @@ class InferenceEngine:
         # Request id and start of the last message that told something about people
         self._learned_from: Optional[tuple[str, str]] = None
         self._inference_lock = threading.Lock()
+        self._rag_orchestrator = rag_orchestrator
+        self._gpu_gate = gpu_gate
+
+    def attach_rag_orchestrator(
+        self,
+        orchestrator: Optional[Any],
+        *,
+        gpu_gate: Optional[Any] = None,
+    ) -> None:
+        """Attach or replace the M6.5 AgenticRagOrchestrator and shared PriorityGpuGate."""
+        self._rag_orchestrator = orchestrator
+        if gpu_gate is not None:
+            self._gpu_gate = gpu_gate
+
+    @property
+    def rag_orchestrator(self) -> Optional[Any]:
+        return self._rag_orchestrator
 
     @property
     def conversation_state(self) -> ConversationStateTracker:
@@ -1108,6 +1134,7 @@ class InferenceEngine:
         seed: Optional[int] = None,
         may_ask: bool = True,
         keep_message: bool = True,
+        image_paths: Optional[Sequence[str]] = None,
     ) -> InferenceResult:
         """Generate a safe local conversational response in Indonesian.
 
@@ -1673,6 +1700,7 @@ class InferenceEngine:
                     told=told,
                     talked_before=talked_before,
                     keep_message=keep_message,
+                    image_paths=image_paths,
                 )
                 if llama_result is not None:
                     return llama_result
@@ -2188,6 +2216,7 @@ class InferenceEngine:
         told: PeopleTold = PeopleTold(),
         talked_before: Optional[bool] = None,
         keep_message: bool = True,
+        image_paths: Optional[Sequence[str]] = None,
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
@@ -2565,13 +2594,34 @@ class InferenceEngine:
                 )
             )
         )
+        # M6.5 Single Agentic RAG Orchestration (Local Knowledge, Visual Re-inspection, Video Frames, Opt-In Exa)
+        rag_res: Optional[Any] = None
+        rag_context_block: Optional[str] = None
+        rag_attach_images: list[str] = []
+        if self._rag_orchestrator is not None:
+            try:
+                rag_res = self._rag_orchestrator.orchestrate(
+                    cleaned_message,
+                    user_attached_images=tuple(image_paths or ()),
+                    status_callback=status_callback,
+                )
+                if getattr(rag_res, "evidence_context_block", ""):
+                    rag_context_block = rag_res.evidence_context_block
+                rag_attach_images = list(getattr(rag_res, "attach_image_paths", ()) or ())
+            except Exception as exc:
+                logger.warning("Agentic RAG orchestration skipped safely: %s", exc)
+        elif image_paths:
+            rag_attach_images = [str(p) for p in image_paths if p]
+
         built = self._prompt_manager.build_prompt(
             user_message=cleaned_message,
             history=history,
             tokenizer=None,
             extra_safety_note=extra_note,
             memory_context=memory_context_block,
+            external_context=rag_context_block,
             max_memory_tokens=effective_mem_tokens,
+            max_external_tokens=680,
             conversation_guidance=turn_guidance,
             conversation_context=conv_context_card or None,
             identity_block=identity.prompt_block if identity else None,
@@ -2650,8 +2700,46 @@ class InferenceEngine:
             elif trace_scope in ("broad_recall", "multi_attribute", "person_profile_recall"):
                 effective_max_new = max(effective_max_new, 240)
                 effective_temp = min(effective_temp, 0.40)
+            if rag_res is not None and (
+                getattr(rag_res, "used_local_knowledge", False)
+                or getattr(rag_res, "used_external_web", False)
+                or getattr(rag_res, "used_visual_reinspection", False)
+                or getattr(rag_res, "used_video_frames", False)
+            ):
+                if override != "concise":
+                    effective_max_new = max(effective_max_new, 320)
+                    effective_temp = min(effective_temp, 0.35)
+
+        # Attach actual local/retrieved images to the final user turn when Qwen3.5-4B Vision is active
+        payload_messages: list[dict[str, Any]] = [dict(m) for m in built.messages]
+        attached_visual_count = 0
+        if rag_attach_images and payload_messages and payload_messages[-1].get("role") == "user":
+            vision_ready = bool(getattr(llama.server_manager, "vision_enabled", False))
+            if vision_ready:
+                try:
+                    from core.vision_client import (
+                        build_multimodal_user_content,
+                        encode_image_to_data_url,
+                    )
+
+                    encoded_imgs = []
+                    for img_p in rag_attach_images[:2]:
+                        try:
+                            encoded_imgs.append(encode_image_to_data_url(img_p, max_edge=896))
+                        except Exception as enc_exc:
+                            logger.debug("Skipping unencodable attached image '%s': %s", img_p, enc_exc)
+                    if encoded_imgs:
+                        orig_text = str(payload_messages[-1].get("content") or cleaned_message)
+                        payload_messages[-1] = {
+                            "role": "user",
+                            "content": build_multimodal_user_content(orig_text, encoded_imgs),
+                        }
+                        attached_visual_count = len(encoded_imgs)
+                except Exception as vis_exc:
+                    logger.warning("Multimodal image attachment skipped safely: %s", vis_exc)
+
         req = BackendGenerateRequest(
-            messages=built.messages,
+            messages=payload_messages,
             max_new_tokens=effective_max_new,
             temperature=effective_temp,
             top_p=self._top_p,
@@ -2663,26 +2751,32 @@ class InferenceEngine:
             cancel_event=cancel_event,
             thinking_disabled=not self._enable_thinking,
             seed=seed,
-            reuse_prompt_cache=not self._drop_prompt_cache,
+            reuse_prompt_cache=(not self._drop_prompt_cache) and (attached_visual_count == 0),
         )
         self._drop_prompt_cache = False
 
         tool_rounds = 0
         tool_names_executed: tuple[str, ...] = ()
         try:
-            if (
-                self._tool_calling_enabled
-                and self._tool_orchestrator is not None
-                and self._tool_orchestrator.list_allowed_openai_tools()
-            ):
-                orch = self._tool_orchestrator.run(llama, req, enable_tools=True)
-                resp = orch.response
-                tool_rounds = orch.tool_rounds
-                tool_names_executed = tuple(
-                    t.tool_name for t in orch.traces if t.status == "executed"
-                )
-            else:
-                resp = llama.generate(req)
+            gpu_slot = (
+                self._gpu_gate.interactive_slot()
+                if self._gpu_gate is not None and hasattr(self._gpu_gate, "interactive_slot")
+                else nullcontext()
+            )
+            with gpu_slot:
+                if (
+                    self._tool_calling_enabled
+                    and self._tool_orchestrator is not None
+                    and self._tool_orchestrator.list_allowed_openai_tools()
+                ):
+                    orch = self._tool_orchestrator.run(llama, req, enable_tools=True)
+                    resp = orch.response
+                    tool_rounds = orch.tool_rounds
+                    tool_names_executed = tuple(
+                        t.tool_name for t in orch.traces if t.status == "executed"
+                    )
+                else:
+                    resp = llama.generate(req)
 
             def _checked(text: str) -> str:
                 return self._check_reply(
@@ -2837,6 +2931,13 @@ class InferenceEngine:
                 response_scope=strategy.response_scope.value,
                 explicit_user_override=strategy.explicit_user_override,
                 precommitted_memory_batch=llama_sync_batch,
+                rag_route=getattr(rag_res, "route", None) if rag_res is not None else None,
+                rag_citations=getattr(rag_res, "citations", ()) if rag_res is not None else (),
+                rag_used_local_knowledge=bool(getattr(rag_res, "used_local_knowledge", False)) if rag_res is not None else False,
+                rag_used_visual_reinspection=bool(attached_visual_count > 0 or (rag_res is not None and getattr(rag_res, "used_visual_reinspection", False))),
+                rag_used_video_frames=bool(getattr(rag_res, "used_video_frames", False)) if rag_res is not None else False,
+                rag_used_external_web=bool(getattr(rag_res, "used_external_web", False)) if rag_res is not None else False,
+                rag_diagnostics=rag_res.to_diagnostics_dict() if rag_res is not None and hasattr(rag_res, "to_diagnostics_dict") else None,
             )
         except BackendCancelledError as exc:
             err_elapsed = (time.perf_counter() - start_ts) * 1000.0

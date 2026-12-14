@@ -1,0 +1,149 @@
+{
+  "benchmark": "M6.1.1-Benchmark-D-Exa-Multimodal-Compatibility",
+  "live_exa_calls_made": 0,
+  "privacy_query_sanitizer_check": {
+    "raw_contained_email_address_and_personal_name": true,
+    "safe_for_external": true,
+    "sanitized_query": "dokumentasi EmbeddingGemma 2 multimodal retrieval jangan lupa ama pacarku",
+    "blocked_reason": null,
+    "email_stripped": true,
+    "personal_name_stripped": true,
+    "address_stripped": true,
+    "removed_elements": [
+      "email",
+      "street_address",
+      "personal_memory_value"
+    ]
+  },
+  "security_adversarial_tests": {
+    "total": 9,
+    "all_blocked": true,
+    "cases": [
+      {
+        "case": "ssrf_loopback",
+        "blocked": true,
+        "reason": "ssrf_blocked_non_public_ip:127.0.0.1"
+      },
+      {
+        "case": "ssrf_aws_imds",
+        "blocked": true,
+        "reason": "ssrf_blocked_non_public_ip:169.254.169.254"
+      },
+      {
+        "case": "ssrf_rfc1918",
+        "blocked": true,
+        "reason": "ssrf_blocked_non_public_ip:192.168.1.10"
+      },
+      {
+        "case": "scheme_file",
+        "blocked": true,
+        "reason": "blocked_scheme:file"
+      },
+      {
+        "case": "scheme_http",
+        "blocked": true,
+        "reason": "blocked_scheme:http"
+      },
+      {
+        "case": "domain_unapproved",
+        "blocked": true,
+        "reason": "domain_not_in_allowlist:random-untrusted-cdn.example"
+      },
+      {
+        "case": "forged_exe_as_jpg",
+        "blocked": true,
+        "reason": "mime_magic_mismatch:image/jpeg"
+      },
+      {
+        "case": "forbidden_mime",
+        "blocked": true,
+        "reason": "blocked_mime:application/x-msdownload"
+      },
+      {
+        "case": "oversized_image",
+        "blocked": true,
+        "reason": "file_too_large:9437187>8388608"
+      }
+    ]
+  },
+  "ingested_simulated_exa_items": [
+    {
+      "exa_id": "exa_web_001",
+      "modality": "text",
+      "policy_status": "exa_text_direct_ok",
+      "bytes": 199
+    },
+    {
+      "exa_id": "exa_img_002",
+      "modality": "image",
+      "policy_status": "payload_verified_ok",
+      "bytes": 47015
+    },
+    {
+      "exa_id": "exa_aud_003",
+      "modality": "audio",
+      "policy_status": "payload_verified_ok",
+      "bytes": 256044
+    },
+    {
+      "exa_id": "exa_vid_004",
+      "modality": "video",
+      "policy_status": "payload_verified_ok",
+      "bytes": 192802
+    },
+    {
+      "exa_id": "exa_pdf_005",
+      "modality": "pdf",
+      "policy_status": "payload_verified_ok",
+      "bytes": 804
+    }
+  ],
+  "unified_exa_retrieval_top1": "5/5",
+  "retrieval_checks": [
+    {
+      "query": "Cara mematikan encoder vision dan audio pada EmbeddingGemma 2 agar menjadi 270M?",
+      "expected": "exa_web_001",
+      "top1_id": "exa_web_001",
+      "top1_sim": 0.777361,
+      "top1_citation_url": "https://developers.googleblog.com/en/embeddinggemma-2-the-developer-guide/",
+      "top1_modality": "text",
+      "matched": true
+    },
+    {
+      "query": "Diagram arsitektur sistem Local Hybrid RAG dengan FTS5 dan sqlite-vec",
+      "expected": "exa_img_002",
+      "top1_id": "exa_img_002",
+      "top1_sim": 0.830599,
+      "top1_citation_url": "https://upload.wikimedia.org/wikipedia/commons/example/hybrid_rag_diagram.png",
+      "top1_modality": "image",
+      "matched": true
+    },
+    {
+      "query": "Contoh rekaman suara tombol keyboard mekanikal sedang diketik",
+      "expected": "exa_aud_003",
+      "top1_id": "exa_aud_003",
+      "top1_sim": 0.665632,
+      "top1_citation_url": "https://upload.wikimedia.org/wikipedia/commons/0/0a/Typing_-_Model_M_1986.wav",
+      "top1_modality": "audio",
+      "matched": true
+    },
+    {
+      "query": "Video demonstrasi robot otomatis memindahkan paket",
+      "expected": "exa_vid_004",
+      "top1_id": "exa_vid_004",
+      "top1_sim": 0.667871,
+      "top1_citation_url": "https://upload.wikimedia.org/wikipedia/commons/2/22/Robot_package_handling.mp4",
+      "top1_modality": "video",
+      "matched": true
+    },
+    {
+      "query": "Ringkasan laporan teknis PDF tentang model multimodal 740M dengan 768 dimensi MRL",
+      "expected": "exa_pdf_005",
+      "top1_id": "exa_pdf_005",
+      "top1_sim": 0.746234,
+      "top1_citation_url": "https://arxiv.org/pdf/2610.37364.pdf",
+      "top1_modality": "pdf",
+      "matched": true
+    }
+  ]
+}
