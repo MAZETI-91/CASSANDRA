@@ -9,6 +9,7 @@ PRIVACY: Never logs raw user messages or assistant responses in standard logs.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -180,6 +181,13 @@ class InferenceResult:
     explicit_user_override: Optional[str] = None
     people_learned: int = 0  # only for replies without the model; the others are extracted later
     precommitted_memory_batch: Optional[Any] = None
+    rag_route: Optional[str] = None
+    rag_citations: tuple[dict[str, Any], ...] = ()
+    rag_used_local_knowledge: bool = False
+    rag_used_visual_reinspection: bool = False
+    rag_used_video_frames: bool = False
+    rag_used_external_web: bool = False
+    rag_diagnostics: Optional[dict[str, Any]] = None
 
 
 _FALSE_FULL_SAVE_CLAIM_RE = re.compile(
@@ -397,6 +405,8 @@ class InferenceEngine:
         enable_thinking: bool = False,
         conversation_controller: Optional[ConversationDepthController] = None,
         deep_max_new_tokens: int = 448,
+        rag_orchestrator: Optional[Any] = None,
+        gpu_gate: Optional[Any] = None,
     ) -> None:
         self._loader = model_loader
         self._transformers_backend = TransformersBackend(model_loader)
@@ -449,6 +459,23 @@ class InferenceEngine:
         # Request id and start of the last message that told something about people
         self._learned_from: Optional[tuple[str, str]] = None
         self._inference_lock = threading.Lock()
+        self._rag_orchestrator = rag_orchestrator
+        self._gpu_gate = gpu_gate
+
+    def attach_rag_orchestrator(
+        self,
+        orchestrator: Optional[Any],
+        *,
+        gpu_gate: Optional[Any] = None,
+    ) -> None:
+        """Attach or replace the M6.5 AgenticRagOrchestrator and shared PriorityGpuGate."""
+        self._rag_orchestrator = orchestrator
+        if gpu_gate is not None:
+            self._gpu_gate = gpu_gate
+
+    @property
+    def rag_orchestrator(self) -> Optional[Any]:
+        return self._rag_orchestrator
 
     @property
     def conversation_state(self) -> ConversationStateTracker:
@@ -1108,6 +1135,7 @@ class InferenceEngine:
         seed: Optional[int] = None,
         may_ask: bool = True,
         keep_message: bool = True,
+        image_paths: Optional[Sequence[str]] = None,
     ) -> InferenceResult:
         """Generate a safe local conversational response in Indonesian.
 
@@ -1427,6 +1455,16 @@ class InferenceEngine:
                     response_scope=det_strategy.response_scope.value,
                     explicit_user_override=det_strategy.explicit_user_override,
                     people_learned=len(told.learned_ids or told.person_ids) if keep_message else 0,
+                    rag_route="personal_only",
+                    rag_used_external_web=False,
+                    rag_diagnostics={
+                        "route": "personal_only",
+                        "knowledge_mode": "PERSONAL_ONLY",
+                        "knowledge_intent": "personal_owner_recall",
+                        "source_classes": ["PERSONAL_MEMORY"],
+                        "evidence_found": True,
+                        "used_external_web": False,
+                    },
                 )
 
         # 1b. Priority 2 & 3 (M5.3.4 / M5.3.5): Persistent InteractionRuleEngine (Pre-Inference)
@@ -1673,6 +1711,7 @@ class InferenceEngine:
                     told=told,
                     talked_before=talked_before,
                     keep_message=keep_message,
+                    image_paths=image_paths,
                 )
                 if llama_result is not None:
                     return llama_result
@@ -2188,6 +2227,7 @@ class InferenceEngine:
         told: PeopleTold = PeopleTold(),
         talked_before: Optional[bool] = None,
         keep_message: bool = True,
+        image_paths: Optional[Sequence[str]] = None,
     ) -> Optional[InferenceResult]:
         """Execute one turn through LlamaCppBackend (+ optional ToolOrchestrator).
 
@@ -2281,19 +2321,71 @@ class InferenceEngine:
         if status_callback is not None:
             status_callback("CASSANDRA sedang menyusun respons...")
 
-        # Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
+        # Determine adaptive conversation strategy (M5.1) & M6.7 knowledge domain classification
         strategy = self._decide_conversation_strategy(
             cleaned_message, history=history, may_ask=may_ask, talked_before=talked_before
         )
+        m67_decision: Optional[Any] = None
+        m67_known_names: list[str] = []
+        if self._rag_orchestrator is not None and hasattr(self._rag_orchestrator, "_collect_known_person_names"):
+            try:
+                m67_known_names = list(self._rag_orchestrator._collect_known_person_names())
+            except Exception:
+                m67_known_names = []
+        elif self._memory_retriever is not None and hasattr(self._memory_retriever, "manager"):
+            try:
+                long_store = getattr(self._memory_retriever.manager, "longitudinal", None)
+                if long_store is not None and hasattr(long_store, "list_people"):
+                    for p in long_store.list_people(limit=60):
+                        for nm in (
+                            getattr(p, "canonical_name", None),
+                            getattr(p, "preferred_reference", None),
+                            *(getattr(p, "aliases", ()) or ()),
+                        ):
+                            c_nm = str(nm or "").strip()
+                            if len(c_nm) >= 2 and c_nm not in m67_known_names:
+                                m67_known_names.append(c_nm)
+            except Exception:
+                pass
+        try:
+            from rag.knowledge_router import KnowledgeRetrievalMode, classify_knowledge_domain
+
+            m67_decision = classify_knowledge_domain(
+                cleaned_message,
+                known_person_names=m67_known_names,
+                has_history=bool(history),
+            )
+        except Exception:
+            m67_decision = None
+
+        # M6.7 Domain Independence:
+        # - PERSONAL_ONLY: preserve existing Personal Memory retrieval identically.
+        # - HYBRID_PERSONAL_AND_EXTERNAL: ALWAYS retrieve Personal Memory independently alongside Exa.
+        # - GENERAL_EXTERNAL / MODEL_KNOWLEDGE: skip unrelated Personal Memory injection so world
+        #   knowledge answers stay crisp and zero personal facts bleed into general replies.
+        if m67_decision is not None and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL":
+            should_retrieve_personal = True
+        elif m67_decision is not None and m67_decision.mode.value in ("GENERAL_EXTERNAL", "MODEL_KNOWLEDGE"):
+            should_retrieve_personal = False
+        else:
+            should_retrieve_personal = bool(strategy.memory_relevance_allowed)
+
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
         resolved_people_for_turn: Sequence[Any] = ()
         retrieval_trace: Optional[Any] = None
         turn_guidance = strategy.instruction_block
-        if self._memory_retriever is not None and strategy.memory_relevance_allowed:
+        if self._memory_retriever is not None and should_retrieve_personal:
             try:
+                mem_query = cleaned_message
+                if (
+                    m67_decision is not None
+                    and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL"
+                    and m67_decision.needs_personal_topic_derivation
+                ):
+                    mem_query = f"{cleaned_message} kuliah jurusan magang proyek"
                 retrieval = self._memory_retriever.retrieve(
-                    cleaned_message,
+                    mem_query,
                     request_id=request_id,
                     max_context_tokens=self._max_memory_context_tokens,
                     tokenizer=None,
@@ -2565,13 +2657,56 @@ class InferenceEngine:
                 )
             )
         )
+        # M6.5 Single Agentic RAG Orchestration (Local Knowledge, Visual Re-inspection, Video Frames, Opt-In Exa)
+        rag_res: Optional[Any] = None
+        rag_context_block: Optional[str] = None
+        rag_attach_images: list[str] = []
+        exa_provider = getattr(self._rag_orchestrator, "exa_provider", None) if self._rag_orchestrator is not None else None
+        exa_enabled = bool(exa_provider is not None and exa_provider.is_enabled)
+        exa_configured = bool(exa_provider is not None and exa_provider.is_configured)
+        exa_search_calls_before = int(getattr(exa_provider, "_session_search_calls", 0) or 0) if exa_provider is not None else 0
+        exa_contents_calls_before = int(getattr(exa_provider, "_session_contents_calls", 0) or 0) if exa_provider is not None else 0
+        if self._rag_orchestrator is not None:
+            try:
+                rag_res = self._rag_orchestrator.orchestrate(
+                    cleaned_message,
+                    user_attached_images=tuple(image_paths or ()),
+                    status_callback=status_callback,
+                    history=history,
+                    known_person_names=m67_known_names,
+                )
+                if getattr(rag_res, "evidence_context_block", ""):
+                    rag_context_block = rag_res.evidence_context_block
+                rag_attach_images = list(getattr(rag_res, "attach_image_paths", ()) or ())
+            except Exception as exc:
+                logger.warning("Agentic RAG orchestration skipped safely: %s", exc)
+        elif image_paths:
+            rag_attach_images = [str(p) for p in image_paths if p]
+
+        # Inject concise truthful 1-line Exa capability note when user asks about internet/web capability
+        if (
+            not rag_context_block
+            and self._rag_orchestrator is not None
+            and hasattr(self._rag_orchestrator, "external_capability_note")
+            and re.search(
+                r"\b(?:internet|online|offline|browsing|browse|web|google|exa|akses\s+web|terhubung)\b",
+                cleaned_message,
+                re.IGNORECASE,
+            )
+        ):
+            cap_note = self._rag_orchestrator.external_capability_note()
+            if cap_note:
+                rag_context_block = cap_note
+
         built = self._prompt_manager.build_prompt(
             user_message=cleaned_message,
             history=history,
             tokenizer=None,
             extra_safety_note=extra_note,
             memory_context=memory_context_block,
+            external_context=rag_context_block,
             max_memory_tokens=effective_mem_tokens,
+            max_external_tokens=680,
             conversation_guidance=turn_guidance,
             conversation_context=conv_context_card or None,
             identity_block=identity.prompt_block if identity else None,
@@ -2650,8 +2785,55 @@ class InferenceEngine:
             elif trace_scope in ("broad_recall", "multi_attribute", "person_profile_recall"):
                 effective_max_new = max(effective_max_new, 240)
                 effective_temp = min(effective_temp, 0.40)
+            if rag_res is not None and (
+                getattr(rag_res, "used_local_knowledge", False)
+                or getattr(rag_res, "used_external_web", False)
+                or getattr(rag_res, "used_visual_reinspection", False)
+                or getattr(rag_res, "used_video_frames", False)
+            ):
+                if override != "concise":
+                    k_intent = str(getattr(rag_res, "knowledge_intent", "") or "")
+                    if (
+                        getattr(rag_res, "knowledge_mode", "") == "GENERAL_EXTERNAL"
+                        and k_intent in ("current_public_figure", "live_market_weather")
+                        and override != "detailed"
+                    ):
+                        # M6.7 Section 7: Simple current fact -> concise answer with web evidence
+                        effective_max_new = min(max(effective_max_new, 140), 192)
+                    else:
+                        effective_max_new = max(effective_max_new, 320)
+                    effective_temp = min(effective_temp, 0.35)
+
+        # Attach actual local/retrieved images to the final user turn when Qwen3.5-4B Vision is active
+        payload_messages: list[dict[str, Any]] = [dict(m) for m in built.messages]
+        attached_visual_count = 0
+        if rag_attach_images and payload_messages and payload_messages[-1].get("role") == "user":
+            vision_ready = bool(getattr(llama.server_manager, "vision_enabled", False))
+            if vision_ready:
+                try:
+                    from core.vision_client import (
+                        build_multimodal_user_content,
+                        encode_image_to_data_url,
+                    )
+
+                    encoded_imgs = []
+                    for img_p in rag_attach_images[:2]:
+                        try:
+                            encoded_imgs.append(encode_image_to_data_url(img_p, max_edge=896))
+                        except Exception as enc_exc:
+                            logger.debug("Skipping unencodable attached image '%s': %s", img_p, enc_exc)
+                    if encoded_imgs:
+                        orig_text = str(payload_messages[-1].get("content") or cleaned_message)
+                        payload_messages[-1] = {
+                            "role": "user",
+                            "content": build_multimodal_user_content(orig_text, encoded_imgs),
+                        }
+                        attached_visual_count = len(encoded_imgs)
+                except Exception as vis_exc:
+                    logger.warning("Multimodal image attachment skipped safely: %s", vis_exc)
+
         req = BackendGenerateRequest(
-            messages=built.messages,
+            messages=payload_messages,
             max_new_tokens=effective_max_new,
             temperature=effective_temp,
             top_p=self._top_p,
@@ -2663,26 +2845,61 @@ class InferenceEngine:
             cancel_event=cancel_event,
             thinking_disabled=not self._enable_thinking,
             seed=seed,
-            reuse_prompt_cache=not self._drop_prompt_cache,
+            reuse_prompt_cache=(not self._drop_prompt_cache) and (attached_visual_count == 0),
         )
         self._drop_prompt_cache = False
 
         tool_rounds = 0
         tool_names_executed: tuple[str, ...] = ()
-        try:
-            if (
-                self._tool_calling_enabled
-                and self._tool_orchestrator is not None
-                and self._tool_orchestrator.list_allowed_openai_tools()
-            ):
-                orch = self._tool_orchestrator.run(llama, req, enable_tools=True)
-                resp = orch.response
-                tool_rounds = orch.tool_rounds
-                tool_names_executed = tuple(
-                    t.tool_name for t in orch.traces if t.status == "executed"
+        llm_tool_traces: tuple[Any, ...] = ()
+        registered_tool_names: list[str] = (
+            [
+                str(t.get("function", {}).get("name", ""))
+                for t in self._tool_orchestrator.list_allowed_openai_tools()
+                if isinstance(t, dict)
+            ]
+            if self._tool_orchestrator is not None
+            else []
+        )
+        # Allow Qwen3.5-4B to invoke policy-gated Exa tools directly on open-world turns
+        # when Exa is explicitly enabled and deterministic pre-retrieval did not already handle it.
+        allow_dynamic_exa_tools = bool(
+            exa_configured
+            and self._tool_orchestrator is not None
+            and ("exa_search" in registered_tool_names or "exa_get_contents" in registered_tool_names)
+            and (
+                rag_res is None
+                or (
+                    not getattr(rag_res, "used_external_web", False)
+                    and not getattr(rag_res, "external_search_blocked_reason", None)
+                    and getattr(rag_res, "route", "none") == "none"
                 )
-            else:
-                resp = llama.generate(req)
+            )
+            and strategy.response_scope not in (ResponseScope.SIMPLE_SOCIAL,)
+            and trace_scope not in ("specific_attribute", "person_profile_recall", "person_fact_lookup")
+            and not retrieved_memory_ids
+        )
+        try:
+            gpu_slot = (
+                self._gpu_gate.interactive_slot()
+                if self._gpu_gate is not None and hasattr(self._gpu_gate, "interactive_slot")
+                else nullcontext()
+            )
+            with gpu_slot:
+                if (
+                    (self._tool_calling_enabled or allow_dynamic_exa_tools)
+                    and self._tool_orchestrator is not None
+                    and registered_tool_names
+                ):
+                    orch = self._tool_orchestrator.run(llama, req, enable_tools=True)
+                    resp = orch.response
+                    tool_rounds = orch.tool_rounds
+                    llm_tool_traces = tuple(orch.traces)
+                    tool_names_executed = tuple(
+                        t.tool_name for t in orch.traces if t.status == "executed"
+                    )
+                else:
+                    resp = llama.generate(req)
 
             def _checked(text: str) -> str:
                 return self._check_reply(
@@ -2807,8 +3024,142 @@ class InferenceEngine:
                 log_model_sha256=resp.model_sha256,
             )
 
+            # EXA-TOOLS-1.1 Sanitized Per-Turn Agentic Tool Diagnostics (zero personal data / API keys)
+            rag_tool_calls = tuple(getattr(rag_res, "tool_calls", ()) or ()) if rag_res is not None else ()
+            exa_rag_calls = [
+                t for t in rag_tool_calls if getattr(t, "tool_name", "") in ("exa_search", "exa_get_contents", "search_external_web_exa")
+            ]
+            llm_selected_tools = [getattr(t, "tool_name", "") for t in llm_tool_traces if getattr(t, "tool_name", "")]
+            exa_llm_traces = [t for t in llm_tool_traces if getattr(t, "tool_name", "") in ("exa_search", "exa_get_contents")]
+            exa_search_calls_after = int(getattr(exa_provider, "_session_search_calls", 0) or 0) if exa_provider is not None else 0
+            exa_contents_calls_after = int(getattr(exa_provider, "_session_contents_calls", 0) or 0) if exa_provider is not None else 0
+            provider_delta = (exa_search_calls_after - exa_search_calls_before) + (exa_contents_calls_after - exa_contents_calls_before)
+
+            blocked_reason = getattr(rag_res, "external_search_blocked_reason", None) if rag_res is not None else None
+            provider_error_code: Optional[str] = None
+            if blocked_reason:
+                br_low = str(blocked_reason).lower()
+                if "awaiting_explicit_user_confirmation" in br_low or "awaiting_confirmation" in br_low:
+                    provider_error_code = "awaiting_confirmation"
+                else:
+                    for code_candidate in (
+                        "invalid_api_key",
+                        "disabled",
+                        "missing_api_key",
+                        "rate_limited",
+                        "timeout",
+                        "network_failure",
+                        "service_unavailable",
+                        "budget_exceeded",
+                        "privacy_blocked",
+                        "bad_request",
+                    ):
+                        if code_candidate in br_low:
+                            provider_error_code = code_candidate
+                            break
+                if provider_error_code is None:
+                    provider_error_code = str(blocked_reason)[:64]
+
+            used_ext_web_final = bool(
+                (rag_res is not None and getattr(rag_res, "used_external_web", False))
+                or any(t.status == "executed" for t in exa_llm_traces)
+            )
+            evidence_count = len(getattr(rag_res, "citations", ()) or ()) if rag_res is not None else 0
+            if exa_rag_calls or exa_llm_traces:
+                all_statuses = [getattr(t, "status", "") for t in exa_rag_calls] + [getattr(t, "status", "") for t in exa_llm_traces]
+                if any(s == "rejected_policy" for s in all_statuses):
+                    tool_policy_result = "rejected_policy"
+                elif any(s == "rejected_malformed" for s in all_statuses):
+                    tool_policy_result = "rejected_malformed"
+                elif provider_error_code == "disabled":
+                    tool_policy_result = "blocked_disabled"
+                elif provider_error_code == "awaiting_confirmation":
+                    tool_policy_result = "blocked_permission"
+                elif any(s == "executed" for s in all_statuses):
+                    tool_policy_result = "executed"
+                else:
+                    tool_policy_result = all_statuses[-1] or "not_invoked"
+            else:
+                tool_policy_result = "allowed_standby" if allow_dynamic_exa_tools else "not_invoked"
+
+            permission_granted = bool(
+                exa_configured
+                and provider_error_code not in ("disabled", "awaiting_confirmation", "missing_api_key")
+            )
+            provider_call_started = bool(
+                provider_delta > 0
+                or (
+                    bool(exa_rag_calls)
+                    and provider_error_code not in ("disabled", "awaiting_confirmation", "missing_api_key")
+                )
+                or bool(exa_llm_traces)
+            )
+            provider_call_completed = bool(used_ext_web_final or (provider_delta > 0 and provider_error_code is None))
+
+            exa_turn_diagnostics = {
+                "external_search_enabled": exa_enabled,
+                "permission_granted": permission_granted,
+                "tool_definitions_registered": list(registered_tool_names),
+                "tool_selected_by_llm": llm_selected_tools,
+                "tool_policy_result": tool_policy_result,
+                "provider_call_started": provider_call_started,
+                "provider_call_completed": provider_call_completed,
+                "provider_error_code": provider_error_code,
+                "evidence_count": evidence_count,
+                "knowledge_mode": (
+                    getattr(rag_res, "knowledge_mode", None)
+                    if rag_res is not None
+                    else (m67_decision.mode.value if m67_decision is not None else "PERSONAL_ONLY")
+                ),
+                "knowledge_intent": (
+                    getattr(rag_res, "knowledge_intent", "")
+                    if rag_res is not None
+                    else (m67_decision.intent_type if m67_decision is not None else "")
+                ),
+                "source_classes": list(
+                    getattr(rag_res, "source_classes", ())
+                    if rag_res is not None and getattr(rag_res, "source_classes", ())
+                    else (
+                        ["PERSONAL_MEMORY"]
+                        if retrieved_memory_ids
+                        else ["MODEL_KNOWLEDGE"]
+                    )
+                ),
+                "evidence_sufficiency": getattr(rag_res, "evidence_sufficiency", None) if rag_res is not None else None,
+            }
+            logger.info(
+                "EXA_TURN_DIAGNOSTICS %s",
+                json.dumps(exa_turn_diagnostics, ensure_ascii=False),
+            )
+            if self._rag_orchestrator is not None and hasattr(self._rag_orchestrator, "record_turn_diagnostics"):
+                try:
+                    self._rag_orchestrator.record_turn_diagnostics(exa_turn_diagnostics)
+                except Exception:
+                    pass
+
+            final_rag_diag: Optional[dict[str, Any]] = (
+                rag_res.to_diagnostics_dict()
+                if rag_res is not None and hasattr(rag_res, "to_diagnostics_dict")
+                else {}
+            )
+            if isinstance(final_rag_diag, dict):
+                final_rag_diag["exa_turn_diagnostics"] = exa_turn_diagnostics
+
+            final_response_text = post_check.final_text
+            if used_ext_web_final and rag_res is not None:
+                ext_cits = [
+                    c for c in (getattr(rag_res, "citations", ()) or ())
+                    if isinstance(c, dict) and c.get("domain") == "external_web" and c.get("url")
+                ]
+                if ext_cits and not any(str(c["url"]) in final_response_text for c in ext_cits):
+                    src_lines = [
+                        f"- {str(c.get('title') or c.get('source_domain') or 'Sumber web')[:90]}: {c['url']}"
+                        for c in ext_cits[:3]
+                    ]
+                    final_response_text = f"{final_response_text.rstrip()}\n\nSumber web (Exa):\n" + "\n".join(src_lines)
+
             return InferenceResult(
-                response_text=post_check.final_text,
+                response_text=final_response_text,
                 latency_ms=resp.latency_ms,
                 prompt_tokens=resp.prompt_tokens,
                 generated_tokens=resp.generated_tokens,
@@ -2837,6 +3188,13 @@ class InferenceEngine:
                 response_scope=strategy.response_scope.value,
                 explicit_user_override=strategy.explicit_user_override,
                 precommitted_memory_batch=llama_sync_batch,
+                rag_route=getattr(rag_res, "route", None) if rag_res is not None else None,
+                rag_citations=getattr(rag_res, "citations", ()) if rag_res is not None else (),
+                rag_used_local_knowledge=bool(getattr(rag_res, "used_local_knowledge", False)) if rag_res is not None else False,
+                rag_used_visual_reinspection=bool(attached_visual_count > 0 or (rag_res is not None and getattr(rag_res, "used_visual_reinspection", False))),
+                rag_used_video_frames=bool(getattr(rag_res, "used_video_frames", False)) if rag_res is not None else False,
+                rag_used_external_web=used_ext_web_final,
+                rag_diagnostics=final_rag_diag,
             )
         except BackendCancelledError as exc:
             err_elapsed = (time.perf_counter() - start_ts) * 1000.0

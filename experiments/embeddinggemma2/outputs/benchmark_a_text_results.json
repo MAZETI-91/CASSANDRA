@@ -1,0 +1,1997 @@
+{
+  "benchmark": "M6.1.1-Benchmark-A-Text-Retrieval",
+  "dataset_source": "Exact unmodified M6.1 dataset (scripts/benchmark_m61_embeddings.py, 40 queries: 25 memories + 8 docs/14 chunks)",
+  "baseline_m61_embeddinggemma_300m_q8_0": {
+    "model_key": "embeddinggemma-300m",
+    "filename": "embeddinggemma-300M-Q8_0.gguf",
+    "runtime": "llama.cpp CPU (--device none -ngl 0)",
+    "size_mb": 318.14,
+    "rss_peak_mb": 353.56,
+    "vram_delta_mb": 0.0,
+    "query_latency_p50_ms": 65.41,
+    "query_latency_p95_ms": 76.91,
+    "avg_top1_top2_margin": 0.2919,
+    "metrics_overall": {
+      "count": 40,
+      "recall_at_1": 0.975,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr": 0.9875,
+      "ndcg_at_5": 0.9908
+    },
+    "metrics_personal": {
+      "count": 20,
+      "recall_at_1": 0.95,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr": 0.975,
+      "ndcg_at_5": 0.9815
+    },
+    "metrics_documents": {
+      "count": 20,
+      "recall_at_1": 1.0,
+      "recall_at_3": 1.0,
+      "recall_at_5": 1.0,
+      "mrr": 1.0,
+      "ndcg_at_5": 1.0
+    },
+    "metrics_by_query_kind": {
+      "paraphrase": {
+        "count": 8,
+        "recall_at_1": 0.875,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.9375,
+        "ndcg_at_5": 0.9539
+      },
+      "colloquial_id": {
+        "count": 8,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "hard_negative": {
+        "count": 10,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "mixed_iden": {
+        "count": 8,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "exact": {
+        "count": 6,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      }
+    },
+    "mrl_512_eval": {
+      "target_dims": 512,
+      "metrics_overall": {
+        "count": 40,
+        "recall_at_1": 0.975,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.9875,
+        "ndcg_at_5": 0.9908
+      },
+      "metrics_personal": {
+        "count": 20,
+        "recall_at_1": 0.95,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.975,
+        "ndcg_at_5": 0.9815
+      },
+      "metrics_documents": {
+        "count": 20,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "metrics_by_query_kind": {
+        "paraphrase": {
+          "count": 8,
+          "recall_at_1": 0.875,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.9375,
+          "ndcg_at_5": 0.9539
+        },
+        "colloquial_id": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "hard_negative": {
+          "count": 10,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "mixed_iden": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "exact": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      }
+    }
+  },
+  "embeddinggemma2_configs": [
+    {
+      "config_key": "eg2_text_270m_cpu_fp32",
+      "label": "EmbeddingGemma 2 Text-Only 270M (CPU FP32)",
+      "model_id": "google/embeddinggemma-2",
+      "model_revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+      "device": "cpu",
+      "dtype": "float32",
+      "parameters_total": 271002624,
+      "parameters_millions": 271.0,
+      "observed_dims": 768,
+      "l2_norm_check": 1.0,
+      "load_time_s": 4.678,
+      "cold_start_query_ms": 293.21,
+      "query_latency_p50_ms": 117.76,
+      "query_latency_p95_ms": 152.83,
+      "mem_batch_25_ms": 2611.63,
+      "mem_batch_throughput_docs_per_s": 9.57,
+      "doc_batch_14_ms": 2795.87,
+      "rss_before_mb": 697.04,
+      "rss_idle_mb": 1888.78,
+      "rss_peak_mb": 2080.67,
+      "sys_ram_before_avail_mb": 1057.83,
+      "sys_ram_during_avail_mb": 1141.97,
+      "vram_before_mb": 0.0,
+      "vram_idle_mb": 0.0,
+      "vram_peak_mb": 0.0,
+      "vram_delta_mb": 0.0,
+      "torch_vram_max_alloc_mb": 0.0,
+      "sqlite_vec_smoke_top1_of_5": 4,
+      "eval_768d": {
+        "dims": 768,
+        "avg_top1_top2_margin": 0.126,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7648
+              ],
+              [
+                "mem_owner_intern",
+                0.7099
+              ],
+              [
+                "mem_drink_matcha",
+                0.6894
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7001
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6625
+              ],
+              [
+                "mem_sport_jogging",
+                0.6219
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_512d_mrl": {
+        "dims": 512,
+        "avg_top1_top2_margin": 0.1244,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7725
+              ],
+              [
+                "mem_owner_intern",
+                0.7173
+              ],
+              [
+                "mem_sport_jogging",
+                0.697
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7132
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6634
+              ],
+              [
+                "mem_schedule_focus",
+                0.6263
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_256d_mrl": {
+        "dims": 256,
+        "avg_top1_top2_margin": 0.1168,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7852
+              ],
+              [
+                "mem_owner_intern",
+                0.7452
+              ],
+              [
+                "mem_drink_matcha",
+                0.7251
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7376
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6791
+              ],
+              [
+                "mem_sport_badminton",
+                0.6418
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      }
+    },
+    {
+      "config_key": "eg2_text_270m_cpu_bf16",
+      "label": "EmbeddingGemma 2 Text-Only 270M (CPU BF16)",
+      "model_id": "google/embeddinggemma-2",
+      "model_revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+      "device": "cpu",
+      "dtype": "bfloat16",
+      "parameters_total": 271002624,
+      "parameters_millions": 271.0,
+      "observed_dims": 768,
+      "l2_norm_check": 1.001962,
+      "load_time_s": 4.399,
+      "cold_start_query_ms": 418.29,
+      "query_latency_p50_ms": 1191.65,
+      "query_latency_p95_ms": 1740.69,
+      "mem_batch_25_ms": 12745.11,
+      "mem_batch_throughput_docs_per_s": 1.96,
+      "doc_batch_14_ms": 45275.15,
+      "rss_before_mb": 697.09,
+      "rss_idle_mb": 1476.91,
+      "rss_peak_mb": 1690.8,
+      "sys_ram_before_avail_mb": 2507.68,
+      "sys_ram_during_avail_mb": 704.26,
+      "vram_before_mb": 76.0,
+      "vram_idle_mb": 76.0,
+      "vram_peak_mb": 76.0,
+      "vram_delta_mb": 0.0,
+      "torch_vram_max_alloc_mb": 0.0,
+      "sqlite_vec_smoke_top1_of_5": 4,
+      "eval_768d": {
+        "dims": 768,
+        "avg_top1_top2_margin": 0.1258,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7638
+              ],
+              [
+                "mem_owner_intern",
+                0.7102
+              ],
+              [
+                "mem_sport_jogging",
+                0.6887
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7001
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6622
+              ],
+              [
+                "mem_sport_jogging",
+                0.6212
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_512d_mrl": {
+        "dims": 512,
+        "avg_top1_top2_margin": 0.1244,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7717
+              ],
+              [
+                "mem_owner_intern",
+                0.7175
+              ],
+              [
+                "mem_sport_jogging",
+                0.6965
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7132
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6631
+              ],
+              [
+                "mem_schedule_focus",
+                0.6259
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_256d_mrl": {
+        "dims": 256,
+        "avg_top1_top2_margin": 0.1167,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7841
+              ],
+              [
+                "mem_owner_intern",
+                0.7451
+              ],
+              [
+                "mem_drink_matcha",
+                0.724
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7377
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6787
+              ],
+              [
+                "mem_sport_badminton",
+                0.6414
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      }
+    },
+    {
+      "config_key": "eg2_text_270m_cuda_bf16",
+      "label": "EmbeddingGemma 2 Text-Only 270M (CUDA BF16)",
+      "model_id": "google/embeddinggemma-2",
+      "model_revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "parameters_total": 271002624,
+      "parameters_millions": 271.0,
+      "observed_dims": 768,
+      "l2_norm_check": 0.998509,
+      "load_time_s": 12.209,
+      "cold_start_query_ms": 3246.07,
+      "query_latency_p50_ms": 424.91,
+      "query_latency_p95_ms": 528.91,
+      "mem_batch_25_ms": 1703.93,
+      "mem_batch_throughput_docs_per_s": 14.67,
+      "doc_batch_14_ms": 873.87,
+      "rss_before_mb": 696.8,
+      "rss_idle_mb": 1057.05,
+      "rss_peak_mb": 1861.99,
+      "sys_ram_before_avail_mb": 1937.34,
+      "sys_ram_during_avail_mb": 986.79,
+      "vram_before_mb": 76.0,
+      "vram_idle_mb": 675.0,
+      "vram_peak_mb": 959.0,
+      "vram_delta_mb": 883.0,
+      "torch_vram_max_alloc_mb": 650.85,
+      "sqlite_vec_smoke_top1_of_5": 4,
+      "eval_768d": {
+        "dims": 768,
+        "avg_top1_top2_margin": 0.1258,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7648
+              ],
+              [
+                "mem_owner_intern",
+                0.7092
+              ],
+              [
+                "mem_drink_matcha",
+                0.689
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.6997
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6624
+              ],
+              [
+                "mem_schedule_focus",
+                0.6219
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_512d_mrl": {
+        "dims": 512,
+        "avg_top1_top2_margin": 0.1244,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7726
+              ],
+              [
+                "mem_owner_intern",
+                0.7167
+              ],
+              [
+                "mem_sport_jogging",
+                0.6964
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7129
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6635
+              ],
+              [
+                "mem_schedule_focus",
+                0.6272
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_256d_mrl": {
+        "dims": 256,
+        "avg_top1_top2_margin": 0.1169,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7852
+              ],
+              [
+                "mem_owner_intern",
+                0.7446
+              ],
+              [
+                "mem_drink_matcha",
+                0.7245
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.738
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6793
+              ],
+              [
+                "mem_sport_badminton",
+                0.6413
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      }
+    },
+    {
+      "config_key": "eg2_full_740m_cpu_bf16",
+      "label": "EmbeddingGemma 2 Full 740M Text-Path (CPU BF16)",
+      "model_id": "google/embeddinggemma-2",
+      "model_revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+      "device": "cpu",
+      "dtype": "bfloat16",
+      "parameters_total": 744371488,
+      "parameters_millions": 744.37,
+      "observed_dims": 768,
+      "l2_norm_check": 1.001962,
+      "load_time_s": 16.651,
+      "cold_start_query_ms": 1233.62,
+      "query_latency_p50_ms": 976.48,
+      "query_latency_p95_ms": 1189.7,
+      "mem_batch_25_ms": 32803.29,
+      "mem_batch_throughput_docs_per_s": 0.76,
+      "doc_batch_14_ms": 39817.62,
+      "rss_before_mb": 695.78,
+      "rss_idle_mb": 2390.0,
+      "rss_peak_mb": 2471.76,
+      "sys_ram_before_avail_mb": 2139.03,
+      "sys_ram_during_avail_mb": 763.29,
+      "vram_before_mb": 76.0,
+      "vram_idle_mb": 76.0,
+      "vram_peak_mb": 77.0,
+      "vram_delta_mb": 1.0,
+      "torch_vram_max_alloc_mb": 0.0,
+      "sqlite_vec_smoke_top1_of_5": 4,
+      "eval_768d": {
+        "dims": 768,
+        "avg_top1_top2_margin": 0.1258,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7638
+              ],
+              [
+                "mem_owner_intern",
+                0.7102
+              ],
+              [
+                "mem_sport_jogging",
+                0.6887
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7001
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6622
+              ],
+              [
+                "mem_sport_jogging",
+                0.6212
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_512d_mrl": {
+        "dims": 512,
+        "avg_top1_top2_margin": 0.1244,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7717
+              ],
+              [
+                "mem_owner_intern",
+                0.7175
+              ],
+              [
+                "mem_sport_jogging",
+                0.6965
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7132
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6631
+              ],
+              [
+                "mem_schedule_focus",
+                0.6259
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_256d_mrl": {
+        "dims": 256,
+        "avg_top1_top2_margin": 0.1167,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7841
+              ],
+              [
+                "mem_owner_intern",
+                0.7451
+              ],
+              [
+                "mem_drink_matcha",
+                0.724
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7377
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6787
+              ],
+              [
+                "mem_sport_badminton",
+                0.6414
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      }
+    },
+    {
+      "config_key": "eg2_full_740m_cuda_bf16",
+      "label": "EmbeddingGemma 2 Full 740M Text-Path (CUDA BF16)",
+      "model_id": "google/embeddinggemma-2",
+      "model_revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+      "device": "cuda",
+      "dtype": "bfloat16",
+      "parameters_total": 744371488,
+      "parameters_millions": 744.37,
+      "observed_dims": 768,
+      "l2_norm_check": 0.998509,
+      "load_time_s": 18.274,
+      "cold_start_query_ms": 2761.03,
+      "query_latency_p50_ms": 432.53,
+      "query_latency_p95_ms": 472.98,
+      "mem_batch_25_ms": 1825.17,
+      "mem_batch_throughput_docs_per_s": 13.7,
+      "doc_batch_14_ms": 868.8,
+      "rss_before_mb": 696.96,
+      "rss_idle_mb": 1065.84,
+      "rss_peak_mb": 1866.33,
+      "sys_ram_before_avail_mb": 2528.59,
+      "sys_ram_during_avail_mb": 1569.8,
+      "vram_before_mb": 77.0,
+      "vram_idle_mb": 1595.0,
+      "vram_peak_mb": 1879.0,
+      "vram_delta_mb": 1802.0,
+      "torch_vram_max_alloc_mb": 1566.23,
+      "sqlite_vec_smoke_top1_of_5": 4,
+      "eval_768d": {
+        "dims": 768,
+        "avg_top1_top2_margin": 0.1258,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7648
+              ],
+              [
+                "mem_owner_intern",
+                0.7092
+              ],
+              [
+                "mem_drink_matcha",
+                0.689
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.6997
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6624
+              ],
+              [
+                "mem_schedule_focus",
+                0.6219
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_512d_mrl": {
+        "dims": 512,
+        "avg_top1_top2_margin": 0.1244,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7726
+              ],
+              [
+                "mem_owner_intern",
+                0.7167
+              ],
+              [
+                "mem_sport_jogging",
+                0.6964
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.7129
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6635
+              ],
+              [
+                "mem_schedule_focus",
+                0.6272
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      },
+      "eval_256d_mrl": {
+        "dims": 256,
+        "avg_top1_top2_margin": 0.1169,
+        "metrics_overall": {
+          "count": 40,
+          "recall_at_1": 0.95,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.975,
+          "ndcg_at_5": 0.9815
+        },
+        "metrics_personal": {
+          "count": 20,
+          "recall_at_1": 0.9,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.95,
+          "ndcg_at_5": 0.9631
+        },
+        "metrics_documents": {
+          "count": 20,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "metrics_by_query_kind": {
+          "paraphrase": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "colloquial_id": {
+            "count": 8,
+            "recall_at_1": 0.875,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 0.9375,
+            "ndcg_at_5": 0.9539
+          },
+          "hard_negative": {
+            "count": 10,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "mixed_iden": {
+            "count": 8,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          },
+          "exact": {
+            "count": 6,
+            "recall_at_1": 1.0,
+            "recall_at_3": 1.0,
+            "recall_at_5": 1.0,
+            "mrr": 1.0,
+            "ndcg_at_5": 1.0
+          }
+        },
+        "personal_misses": [
+          {
+            "query": "Kegiatan di luar jadwal perkuliahan reguler yang dilakukan pengguna di lingkungan kampus?",
+            "kind": "paraphrase",
+            "expected": "mem_owner_intern",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_sport_futsal",
+                0.7852
+              ],
+              [
+                "mem_owner_intern",
+                0.7446
+              ],
+              [
+                "mem_drink_matcha",
+                0.7245
+              ]
+            ]
+          },
+          {
+            "query": "Minuman andalan pas begadang ngoding biar melek apa ya?",
+            "kind": "colloquial_id",
+            "expected": "mem_hobby_coffee",
+            "rank": 2,
+            "top3": [
+              [
+                "mem_drink_matcha",
+                0.738
+              ],
+              [
+                "mem_hobby_coffee",
+                0.6793
+              ],
+              [
+                "mem_sport_badminton",
+                0.6413
+              ]
+            ]
+          }
+        ],
+        "document_misses": []
+      }
+    }
+  ]
+}

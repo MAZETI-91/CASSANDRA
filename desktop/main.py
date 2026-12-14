@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, ContextManager, Optional, Sequence
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -35,7 +35,14 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMenu,
+    QMessageBox,
+    QSystemTrayIcon,
+    QWidget,
+)
 
 from continual_learning.dataset_builder import DatasetBuilder
 from continual_learning.experience_store import ExperienceStore, ExperienceStoreError
@@ -75,12 +82,21 @@ from core.model_monitor import ModelMonitor
 from core.model_registry import ModelRegistry, ModelVersion
 from core.startup_manager import StartupManager, StartupResult
 from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
+from core.vision_client import PriorityGpuGate, QwenVisionService
 from desktop.speaker_sessions import SpeakerSessionManager
 from desktop.ui.chat_panel import LOCAL_REPLY_META_ID, ChatPanel
 from desktop.ui.feedback_dialog import CorrectionDialog, ExperienceReviewDialog
 from desktop.ui.floating_widget import FloatingWidget, WindowMode
+from desktop.ui.knowledge_dialog import KnowledgeRagDialog
 from desktop.ui.memory_dialog import MemoryManagementDialog
 from desktop.ui.monitoring_dialog import ModelMonitoringDialog
+from rag.agentic_orchestrator import AgenticRagOrchestrator
+from rag.embedding_client import EmbeddingServerConfig, LlamaCppEmbeddingClient
+from rag.exa_provider import ExaConfig, ExaSearchProvider
+from rag.exa_security import ExaApiKeyVault
+from rag.exa_tools import ExaTurnBudget, build_exa_tool_definitions
+from rag.multimodal_ingestor import MultimodalKnowledgeIngestor
+from rag.vector_store import RagIndexStore
 
 logger = logging.getLogger("cassandra.desktop")
 
@@ -141,7 +157,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cache_ram_mib": 512,
         "flash_attn": "auto",
         "no_webui": True,
-        "no_mmproj": True,
+        "no_mmproj": False,
+        "mmproj_path": "models/gguf/qwen35-4b/mmproj-Qwen3.5-4B-Q8_0.gguf",
+        "mmproj_sha256": "5a5ba634d46f9888599963bfc52194eadf099e1efdbee46d71957d911cf62654",
+        "mmproj_offload": True,
+        "image_max_tokens": 512,
         "log_verbosity": 4,
         "startup_timeout_s": 90,
         "shutdown_timeout_s": 10,
@@ -264,9 +284,18 @@ class _PythonWorkerThread:
             try:
                 kind = task[0]
                 if kind == "generate":
-                    _, user_message, history, session, may_ask, keep_message = task
+                    if len(task) >= 7:
+                        _, user_message, history, session, may_ask, keep_message, image_paths = task
+                    else:
+                        _, user_message, history, session, may_ask, keep_message = task
+                        image_paths = ()
                     self._worker.run_generation(
-                        user_message, history, session, may_ask, keep_message
+                        user_message,
+                        history,
+                        session,
+                        may_ask,
+                        keep_message,
+                        image_paths=image_paths,
                     )
                 elif kind == "close_session":
                     self._worker.run_close_session()
@@ -437,6 +466,7 @@ class InferenceWorker(QObject):
         session: Optional[ConversationSession] = None,
         may_ask: bool = True,
         keep_message: bool = True,
+        image_paths: Sequence[str] = (),
     ) -> None:
         """Execute local inference off the GUI thread."""
         if self._cancel_event.is_set():
@@ -454,6 +484,7 @@ class InferenceWorker(QObject):
                     cancel_event=self._cancel_event,
                     **({} if may_ask else {"may_ask": False}),
                     **({} if keep_message else {"keep_message": False}),
+                    **({"image_paths": tuple(image_paths)} if image_paths else {}),
                 )
             if self._cancel_event.is_set():
                 self._take_back_unanswered(session)
@@ -926,6 +957,11 @@ class ChatSessionController(QObject):
         ][-4:]
         self._cancel_event.clear()
         history_copy = [dict(item) for item in history]
+        pending_imgs = (
+            tuple(self._chat_panel.consume_pending_images())
+            if hasattr(self._chat_panel, "consume_pending_images")
+            else ()
+        )
         self._task_queue.put(
             (
                 "generate",
@@ -934,6 +970,7 @@ class ChatSessionController(QObject):
                 self._session,
                 self.next_reply_may_ask,
                 self.keeps_next_turn,
+                pending_imgs,
             )
         )
 
@@ -1059,6 +1096,22 @@ class ChatSessionController(QObject):
                     f"{result.model_id}{backend_tag} · {result.latency_ms / 1000.0:.2f} dtk · "
                     f"{result.generated_tokens} token"
                 )
+                cits = getattr(result, "rag_citations", ()) or ()
+                if cits:
+                    cit_labels: list[str] = []
+                    for c in cits[:2]:
+                        if c.get("domain") == "external_web":
+                            cit_labels.append(f"Web Exa: {c.get('title', 'web')}")
+                        else:
+                            lbl = str(c.get("source_path") or c.get("title") or "dokumen")
+                            if c.get("page_number"):
+                                lbl += f" (Hal. {c['page_number']})"
+                            if c.get("timestamp_label"):
+                                lbl += f" [{c['timestamp_label']}]"
+                            cit_labels.append(lbl)
+                    if getattr(result, "rag_used_visual_reinspection", False):
+                        meta += " · Vision"
+                    meta += " · Sumber: " + "; ".join(cit_labels)
             else:
                 meta = f"Dukungan keamanan lokal · {result.model_id}"
             self._chat_panel.add_assistant_message(
@@ -1419,6 +1472,7 @@ def create_tray_icon(
     feedback_controller: Optional[FeedbackUIController] = None,
     open_monitoring_cb: Optional[Any] = None,
     open_memory_cb: Optional[Any] = None,
+    open_knowledge_cb: Optional[Any] = None,
     sessions: Optional[SpeakerSessionManager] = None,
 ) -> Optional[QSystemTrayIcon]:
     """Create and wire Windows system tray controls if tray is available."""
@@ -1470,6 +1524,12 @@ def create_tray_icon(
         memory_action.triggered.connect(open_memory_cb)
         menu.addAction(memory_action)
         personal_actions.append(memory_action)
+
+    if open_knowledge_cb is not None:
+        knowledge_action = QAction("Pengetahuan & Hybrid RAG", menu)
+        knowledge_action.triggered.connect(open_knowledge_cb)
+        menu.addAction(knowledge_action)
+        owner_actions.append(knowledge_action)
 
     if open_monitoring_cb is not None:
         monitoring_action = QAction("Model Monitoring", menu)
@@ -1703,6 +1763,118 @@ def main(argv: Optional[list[str]] = None) -> int:
         fallback_version=fallback_model,
         tool_orchestrator=tool_orchestrator,
     )
+
+    # M6 Local Multimodal Knowledge RAG + Hybrid Personal Memory Vector Index + Opt-In Exa
+    gpu_gate = PriorityGpuGate()
+    vision_service = QwenVisionService(llama_backend, gpu_gate=gpu_gate)
+    rag_db_path = data_dir / "rag_index.db"
+    rag_store = RagIndexStore(db_path=rag_db_path, backend_mode="auto")
+
+    emb_gguf = PROJECT_ROOT / "models" / "gguf" / "embeddings" / "embeddinggemma-300M-Q8_0.gguf"
+    embedding_client: Optional[LlamaCppEmbeddingClient] = None
+    if emb_gguf.is_file():
+        embedding_client = LlamaCppEmbeddingClient(
+            EmbeddingServerConfig(
+                model_path=str(emb_gguf),
+                model_key="embeddinggemma-300m",
+                binary_path=str(lc_cfg.get("binary_path", "tools/llama.cpp/llama-server.exe")),
+                host="127.0.0.1",
+                port=12346,
+                threads=6,
+                min_free_ram_mb=384.0,
+                idle_unload_seconds=180.0,
+            ),
+            project_root=PROJECT_ROOT,
+        )
+        memory_retriever.attach_hybrid_vector_index(
+            rag_store=rag_store,
+            embedding_backend=embedding_client,
+        )
+
+    knowledge_dir = data_dir / "knowledge"
+    knowledge_dir.mkdir(parents=True, exist_ok=True)
+    multimodal_ingestor = MultimodalKnowledgeIngestor(
+        rag_store,
+        embedding_backend=embedding_client,
+        vision_service=vision_service,
+        knowledge_root=knowledge_dir,
+        assets_cache_root=data_dir / "rag_assets",
+    )
+    exa_vault = ExaApiKeyVault(secrets_path=data_dir / "rag_secrets.json")
+    exa_provider = ExaSearchProvider(
+        config=ExaConfig.from_app_config(config),
+        key_vault=exa_vault,
+        vision_service=vision_service,
+    )
+
+    class _ExaConfirmBridge(QObject):
+        """Thread-safe GUI confirmation bridge for Exa ask-every-time mode."""
+
+        _ask_signal = Signal(str, str, object)
+
+        def __init__(self, parent_widget: QWidget) -> None:
+            super().__init__(parent_widget)
+            self._parent_widget = parent_widget
+            self._ask_signal.connect(
+                self._show_prompt_on_gui_thread,
+                Qt.ConnectionType.QueuedConnection,
+            )
+
+        def _show_prompt_on_gui_thread(
+            self, tool_name: str, preview: str, state: dict[str, Any]
+        ) -> None:
+            try:
+                res = QMessageBox.question(
+                    self._parent_widget,
+                    "Konfirmasi Pencarian Web Eksternal (Exa)",
+                    f"Izinkan CASSANDRA menjalankan {tool_name} ke https://api.exa.ai?\n\n"
+                    f"Query/URL tersanitasi (tanpa data pribadi):\n{preview[:260]}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes,
+                )
+                state["approved"] = res == QMessageBox.StandardButton.Yes
+            except Exception:
+                state["approved"] = False
+            finally:
+                state["event"].set()
+
+        def confirm(self, tool_name: str, preview: str) -> bool:
+            if QThread.currentThread() == app.thread():
+                state: dict[str, Any] = {"event": threading.Event(), "approved": False}
+                self._show_prompt_on_gui_thread(tool_name, preview, state)
+                return bool(state["approved"])
+            state = {"event": threading.Event(), "approved": False}
+            self._ask_signal.emit(tool_name, preview, state)
+            state["event"].wait(timeout=60.0)
+            return bool(state["approved"])
+
+    exa_confirm_bridge = _ExaConfirmBridge(widget)
+
+    rag_orchestrator = AgenticRagOrchestrator(
+        rag_store=rag_store,
+        embedding_backend=embedding_client,
+        memory_manager=memory_manager,
+        exa_provider=exa_provider,
+        confirmation_callback=exa_confirm_bridge.confirm,
+    )
+    # Register structured EXA-TOOLS-1 (`exa_search`, `exa_get_contents`) on ToolOrchestrator via ToolPolicy
+    exa_tool_budget = ExaTurnBudget()
+    exa_search_tool, exa_contents_tool = build_exa_tool_definitions(
+        exa_provider,
+        private_terms_supplier=rag_orchestrator._collect_private_terms,
+        turn_budget=exa_tool_budget,
+        confirmation_callback=exa_confirm_bridge.confirm,
+    )
+    tool_orchestrator.register_tool(exa_search_tool)
+    tool_orchestrator.register_tool(exa_contents_tool)
+    tool_orchestrator.add_turn_reset_hook(exa_tool_budget.reset)
+    tool_orchestrator._policy = ToolPolicy(
+        allowed_tool_names=("get_local_datetime", "exa_search", "exa_get_contents"),
+        max_rounds=int(lc_cfg.get("max_tool_rounds", 3)),
+        allow_parallel_tool_calls=False,
+    )
+    engine.attach_rag_orchestrator(rag_orchestrator, gpu_gate=gpu_gate)
+    widget.chat_panel.set_external_search_active(exa_provider.is_configured)
     if active_model is not None:
         try:
             engine.configure_active_version(active_model)
@@ -1812,6 +1984,53 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     widget.chat_panel.memory_requested.connect(_open_memory_dialog)
 
+    active_knowledge_dlg: list[Optional[KnowledgeRagDialog]] = [None]
+
+    def _save_exa_toggle_to_config(enabled_flag: bool, ask_flag: bool) -> None:
+        config.setdefault("hybrid_rag", {})["external_search_enabled"] = bool(enabled_flag)
+        config["hybrid_rag"]["ask_every_time"] = bool(ask_flag)
+        config["hybrid_rag"]["provider"] = "exa" if enabled_flag else "none"
+        try:
+            if DEFAULT_CONFIG_PATH.is_file():
+                disk_cfg = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+                disk_cfg.setdefault("hybrid_rag", {})["external_search_enabled"] = bool(enabled_flag)
+                disk_cfg["hybrid_rag"]["ask_every_time"] = bool(ask_flag)
+                disk_cfg["hybrid_rag"]["provider"] = "exa" if enabled_flag else "none"
+                DEFAULT_CONFIG_PATH.write_text(
+                    json.dumps(disk_cfg, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+        except Exception as exc:
+            logger.warning("Could not persist hybrid_rag toggle to app_config.json: %s", exc)
+
+    def _open_knowledge_dialog() -> None:
+        if not sessions.can_administer:
+            return
+        if active_knowledge_dlg[0] is not None and active_knowledge_dlg[0].isVisible():
+            active_knowledge_dlg[0].refresh_all()
+            active_knowledge_dlg[0].raise_()
+            active_knowledge_dlg[0].activateWindow()
+            return
+        dlg = KnowledgeRagDialog(
+            rag_store=rag_store,
+            ingestor=multimodal_ingestor,
+            memory_manager=memory_manager,
+            embedding_backend=embedding_client,
+            vision_service=vision_service,
+            exa_provider=exa_provider,
+            rag_orchestrator=rag_orchestrator,
+            on_save_exa_config=_save_exa_toggle_to_config,
+            profile_context=profile_context,
+            parent=widget,
+        )
+        dlg.external_search_state_changed.connect(widget.chat_panel.set_external_search_active)
+        active_knowledge_dlg[0] = dlg
+        try:
+            dlg.exec()
+        finally:
+            active_knowledge_dlg[0] = None
+
+    widget.chat_panel.knowledge_requested.connect(_open_knowledge_dialog)
+
     def _on_memory_updated_refresh_dialog(_batch: object) -> None:
         if active_memory_dlg[0] is not None and active_memory_dlg[0].isVisible():
             try:
@@ -1831,6 +2050,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             feedback_controller=feedback_controller,
             open_monitoring_cb=_open_monitoring_dialog,
             open_memory_cb=_open_memory_dialog,
+            open_knowledge_cb=_open_knowledge_dialog,
             sessions=sessions,
         )
 
@@ -1949,6 +2169,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             or llama_backend.server_manager.is_process_alive
         )
         controller.shutdown(timeout_ms=8000, unload_model=should_unload)
+        if embedding_client is not None:
+            try:
+                embedding_client.unload()
+            except Exception:
+                pass
         sessions.shutdown()
         if should_unload:
             reset_shared_model_loader()

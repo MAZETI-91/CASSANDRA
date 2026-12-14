@@ -1,0 +1,2786 @@
+{
+  "benchmark": "M6.1.1-Benchmark-B-Native-Multimodal-Retrieval",
+  "model_id": "google/embeddinggemma-2",
+  "model_revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+  "device": "cuda",
+  "dtype": "bfloat16",
+  "load_time_s": 17.924,
+  "vram_before_mb": 77.0,
+  "vram_peak_mb": 2015.0,
+  "torch_vram_max_alloc_mb": 1689.33,
+  "rss_peak_mb": 2127.71,
+  "video_decoding_note": "sentence-transformers default file-path video decoding failed on Windows/Py3.13 because torchvision 0.26 removed read_video and torchcodec is not bundled. Decoded frames cleanly via PyAV (av 19.1.0, bundled FFmpeg) at 1.0 fps (max 8 frames) passed as list[PIL.Image].",
+  "media_encoding_latency_ms": {
+    "image_p50_ms": 793.97,
+    "image_max_ms": 1461.27,
+    "audio_p50_ms": 860.07,
+    "audio_max_ms": 1571.45,
+    "video_p50_ms": 1410.18,
+    "video_max_ms": 1870.65
+  },
+  "video_sampling_info": {
+    "vid_cooking": {
+      "src_fps": 12.0,
+      "sampled_fps": 1.0,
+      "sampled_frames": 7,
+      "total_frames_scanned": 84
+    },
+    "vid_robot_demo": {
+      "src_fps": 12.0,
+      "sampled_fps": 1.0,
+      "sampled_frames": 7,
+      "total_frames_scanned": 84
+    },
+    "vid_running": {
+      "src_fps": 12.0,
+      "sampled_fps": 1.0,
+      "sampled_frames": 7,
+      "total_frames_scanned": 84
+    },
+    "vid_ocean_waves": {
+      "src_fps": 12.0,
+      "sampled_fps": 1.0,
+      "sampled_frames": 5,
+      "total_frames_scanned": 59
+    },
+    "vid_city_traffic": {
+      "src_fps": 12.0,
+      "sampled_fps": 1.0,
+      "sampled_frames": 7,
+      "total_frames_scanned": 84
+    },
+    "vid_keyboard_typing": {
+      "src_fps": 12.0,
+      "sampled_fps": 1.0,
+      "sampled_frames": 7,
+      "total_frames_scanned": 84
+    }
+  },
+  "sqlite_vec_unified_20q_top1": "16/20",
+  "benchmark_index_summary": {
+    "db_path": "D:\\Experiment Area\\Project\\CASSANDRA\\experiments\\embeddinggemma2\\benchmark_index.db",
+    "integrity_check": "ok",
+    "partitions": [
+      {
+        "namespace": "bench_a_documents",
+        "model_id": "eg2_full_740m_cpu_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 14
+      },
+      {
+        "namespace": "bench_a_documents",
+        "model_id": "eg2_full_740m_cuda_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 14
+      },
+      {
+        "namespace": "bench_a_documents",
+        "model_id": "eg2_text_270m_cpu_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 14
+      },
+      {
+        "namespace": "bench_a_documents",
+        "model_id": "eg2_text_270m_cpu_fp32",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 14
+      },
+      {
+        "namespace": "bench_a_documents",
+        "model_id": "eg2_text_270m_cuda_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 14
+      },
+      {
+        "namespace": "bench_a_personal",
+        "model_id": "eg2_full_740m_cpu_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 25
+      },
+      {
+        "namespace": "bench_a_personal",
+        "model_id": "eg2_full_740m_cuda_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 25
+      },
+      {
+        "namespace": "bench_a_personal",
+        "model_id": "eg2_text_270m_cpu_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 25
+      },
+      {
+        "namespace": "bench_a_personal",
+        "model_id": "eg2_text_270m_cpu_fp32",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 25
+      },
+      {
+        "namespace": "bench_a_personal",
+        "model_id": "eg2_text_270m_cuda_bf16",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 25
+      },
+      {
+        "namespace": "bench_b_multimodal",
+        "model_id": "google/embeddinggemma-2-full-740m",
+        "modality": "audio",
+        "embedding_dimension": 768,
+        "cnt": 6
+      },
+      {
+        "namespace": "bench_b_multimodal",
+        "model_id": "google/embeddinggemma-2-full-740m",
+        "modality": "image",
+        "embedding_dimension": 768,
+        "cnt": 8
+      },
+      {
+        "namespace": "bench_b_multimodal",
+        "model_id": "google/embeddinggemma-2-full-740m",
+        "modality": "video",
+        "embedding_dimension": 768,
+        "cnt": 6
+      },
+      {
+        "namespace": "bench_b_text_docs",
+        "model_id": "google/embeddinggemma-2-full-740m",
+        "modality": "text",
+        "embedding_dimension": 768,
+        "cnt": 17
+      },
+      {
+        "namespace": "bench_b_unified",
+        "model_id": "google/embeddinggemma-2-full-740m",
+        "modality": "unified_media",
+        "embedding_dimension": 768,
+        "cnt": 20
+      }
+    ]
+  },
+  "B1_text_to_image": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 16,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "id": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "en": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1754,
+      "misses": [],
+      "details": [
+        {
+          "query": "Foto seseorang sedang mengetik di laptop.",
+          "lang": "id",
+          "expected": "img_laptop_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "img_laptop_typing",
+              0.6672
+            ],
+            [
+              "img_neural_net_diagram",
+              0.5563
+            ],
+            [
+              "img_robot_lab",
+              0.5542
+            ]
+          ]
+        },
+        {
+          "query": "Diagram arsitektur neural network.",
+          "lang": "id",
+          "expected": "img_neural_net_diagram",
+          "rank": 1,
+          "top3": [
+            [
+              "img_neural_net_diagram",
+              0.7645
+            ],
+            [
+              "img_rag_architecture",
+              0.5945
+            ],
+            [
+              "img_university_building",
+              0.5678
+            ]
+          ]
+        },
+        {
+          "query": "Gambar gedung universitas.",
+          "lang": "id",
+          "expected": "img_university_building",
+          "rank": 1,
+          "top3": [
+            [
+              "img_university_building",
+              0.6457
+            ],
+            [
+              "img_robot_lab",
+              0.5904
+            ],
+            [
+              "img_neural_net_diagram",
+              0.559
+            ]
+          ]
+        },
+        {
+          "query": "Seseorang sedang bermain sepak bola.",
+          "lang": "id",
+          "expected": "img_soccer_match",
+          "rank": 1,
+          "top3": [
+            [
+              "img_soccer_match",
+              0.6882
+            ],
+            [
+              "img_neural_net_diagram",
+              0.5869
+            ],
+            [
+              "img_laptop_typing",
+              0.5754
+            ]
+          ]
+        },
+        {
+          "query": "Foto menyeduh kopi pour-over V60 menggunakan teko.",
+          "lang": "id",
+          "expected": "img_coffee_pour_over",
+          "rank": 1,
+          "top3": [
+            [
+              "img_coffee_pour_over",
+              0.6976
+            ],
+            [
+              "img_laptop_typing",
+              0.5341
+            ],
+            [
+              "img_cooking_wok",
+              0.5314
+            ]
+          ]
+        },
+        {
+          "query": "Foto seseorang sedang memasak tumis sayuran dalam wajan di dapur.",
+          "lang": "id",
+          "expected": "img_cooking_wok",
+          "rank": 1,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.7264
+            ],
+            [
+              "img_coffee_pour_over",
+              0.5378
+            ],
+            [
+              "img_laptop_typing",
+              0.534
+            ]
+          ]
+        },
+        {
+          "query": "Foto lengan robot dan prototipe robot di meja laboratorium teknik.",
+          "lang": "id",
+          "expected": "img_robot_lab",
+          "rank": 1,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.7216
+            ],
+            [
+              "img_laptop_typing",
+              0.5746
+            ],
+            [
+              "img_coffee_pour_over",
+              0.5287
+            ]
+          ]
+        },
+        {
+          "query": "Diagram blok arsitektur Local Hybrid RAG dengan SQLite FTS5 dan vector index.",
+          "lang": "id",
+          "expected": "img_rag_architecture",
+          "rank": 1,
+          "top3": [
+            [
+              "img_rag_architecture",
+              0.8197
+            ],
+            [
+              "img_neural_net_diagram",
+              0.579
+            ],
+            [
+              "img_robot_lab",
+              0.5707
+            ]
+          ]
+        },
+        {
+          "query": "Hands typing software code on a laptop keyboard at a wooden desk",
+          "lang": "en",
+          "expected": "img_laptop_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "img_laptop_typing",
+              0.7687
+            ],
+            [
+              "img_robot_lab",
+              0.6191
+            ],
+            [
+              "img_coffee_pour_over",
+              0.5823
+            ]
+          ]
+        },
+        {
+          "query": "Multi-layer perceptron neural network architecture diagram with hidden layers",
+          "lang": "en",
+          "expected": "img_neural_net_diagram",
+          "rank": 1,
+          "top3": [
+            [
+              "img_neural_net_diagram",
+              0.8302
+            ],
+            [
+              "img_rag_architecture",
+              0.56
+            ],
+            [
+              "img_university_building",
+              0.5587
+            ]
+          ]
+        },
+        {
+          "query": "Modern university campus building exterior with trees and students",
+          "lang": "en",
+          "expected": "img_university_building",
+          "rank": 1,
+          "top3": [
+            [
+              "img_university_building",
+              0.7563
+            ],
+            [
+              "img_neural_net_diagram",
+              0.5716
+            ],
+            [
+              "img_robot_lab",
+              0.5653
+            ]
+          ]
+        },
+        {
+          "query": "Action shot of people playing football soccer match on green grass",
+          "lang": "en",
+          "expected": "img_soccer_match",
+          "rank": 1,
+          "top3": [
+            [
+              "img_soccer_match",
+              0.7097
+            ],
+            [
+              "img_neural_net_diagram",
+              0.5612
+            ],
+            [
+              "img_university_building",
+              0.5477
+            ]
+          ]
+        },
+        {
+          "query": "Pouring hot water from gooseneck kettle into V60 coffee dripper",
+          "lang": "en",
+          "expected": "img_coffee_pour_over",
+          "rank": 1,
+          "top3": [
+            [
+              "img_coffee_pour_over",
+              0.7481
+            ],
+            [
+              "img_cooking_wok",
+              0.5785
+            ],
+            [
+              "img_laptop_typing",
+              0.5599
+            ]
+          ]
+        },
+        {
+          "query": "Person cooking stir-fry vegetables in a hot wok over gas stove",
+          "lang": "en",
+          "expected": "img_cooking_wok",
+          "rank": 1,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.7855
+            ],
+            [
+              "img_coffee_pour_over",
+              0.5446
+            ],
+            [
+              "img_laptop_typing",
+              0.5385
+            ]
+          ]
+        },
+        {
+          "query": "Robotic arm and autonomous wheeled robot prototype on electronics lab workbench",
+          "lang": "en",
+          "expected": "img_robot_lab",
+          "rank": 1,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.8055
+            ],
+            [
+              "img_laptop_typing",
+              0.5718
+            ],
+            [
+              "img_rag_architecture",
+              0.5312
+            ]
+          ]
+        },
+        {
+          "query": "Hybrid RAG pipeline flowchart showing FTS5, sqlite-vec, RRF fusion, and Qwen LLM",
+          "lang": "en",
+          "expected": "img_rag_architecture",
+          "rank": 1,
+          "top3": [
+            [
+              "img_rag_architecture",
+              0.8128
+            ],
+            [
+              "img_neural_net_diagram",
+              0.5813
+            ],
+            [
+              "img_robot_lab",
+              0.5676
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 16,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "id": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "en": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1729,
+      "misses": []
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 16,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "id": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "en": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.161,
+      "misses": []
+    }
+  },
+  "B2_text_to_audio": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 12,
+        "recall_at_1": 0.9167,
+        "recall_at_3": 0.9167,
+        "recall_at_5": 0.9167,
+        "mrr": 0.9167,
+        "ndcg_at_5": 0.9167
+      },
+      "by_lang": {
+        "id": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 0.8333,
+          "recall_at_5": 0.8333,
+          "mrr": 0.8333,
+          "ndcg_at_5": 0.8333
+        },
+        "en": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.0709,
+      "misses": [
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.615
+            ],
+            [
+              "aud_piano_music",
+              0.5916
+            ],
+            [
+              "aud_heavy_rain",
+              0.5837
+            ]
+          ]
+        }
+      ],
+      "details": [
+        {
+          "query": "Rekaman seseorang sedang berbicara dalam bahasa Indonesia.",
+          "lang": "id",
+          "expected": "aud_indonesian_speech",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6438
+            ],
+            [
+              "aud_piano_music",
+              0.6016
+            ],
+            [
+              "aud_heavy_rain",
+              0.5974
+            ]
+          ]
+        },
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.615
+            ],
+            [
+              "aud_piano_music",
+              0.5916
+            ],
+            [
+              "aud_heavy_rain",
+              0.5837
+            ]
+          ]
+        },
+        {
+          "query": "Suara hujan deras.",
+          "lang": "id",
+          "expected": "aud_heavy_rain",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_heavy_rain",
+              0.709
+            ],
+            [
+              "aud_dog_barking",
+              0.6535
+            ],
+            [
+              "aud_piano_music",
+              0.6441
+            ]
+          ]
+        },
+        {
+          "query": "Suara keyboard sedang diketik.",
+          "lang": "id",
+          "expected": "aud_keyboard_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_keyboard_typing",
+              0.708
+            ],
+            [
+              "aud_piano_music",
+              0.6642
+            ],
+            [
+              "aud_heavy_rain",
+              0.6438
+            ]
+          ]
+        },
+        {
+          "query": "Suara alunan musik piano klasik solo.",
+          "lang": "id",
+          "expected": "aud_piano_music",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_piano_music",
+              0.6413
+            ],
+            [
+              "aud_indonesian_speech",
+              0.5987
+            ],
+            [
+              "aud_heavy_rain",
+              0.577
+            ]
+          ]
+        },
+        {
+          "query": "Suara gonggongan anjing.",
+          "lang": "id",
+          "expected": "aud_dog_barking",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_dog_barking",
+              0.7459
+            ],
+            [
+              "aud_piano_music",
+              0.649
+            ],
+            [
+              "aud_heavy_rain",
+              0.647
+            ]
+          ]
+        },
+        {
+          "query": "Audio recording of a person speaking in Indonesian language",
+          "lang": "en",
+          "expected": "aud_indonesian_speech",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6288
+            ],
+            [
+              "aud_piano_music",
+              0.6026
+            ],
+            [
+              "aud_heavy_rain",
+              0.6025
+            ]
+          ]
+        },
+        {
+          "query": "Spoken English voice reading an educational passage about political philosophy",
+          "lang": "en",
+          "expected": "aud_english_speech",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_english_speech",
+              0.7081
+            ],
+            [
+              "aud_piano_music",
+              0.5469
+            ],
+            [
+              "aud_indonesian_speech",
+              0.5453
+            ]
+          ]
+        },
+        {
+          "query": "Sound of heavy rainfall pouring outside continuously",
+          "lang": "en",
+          "expected": "aud_heavy_rain",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_heavy_rain",
+              0.7075
+            ],
+            [
+              "aud_piano_music",
+              0.6302
+            ],
+            [
+              "aud_dog_barking",
+              0.6134
+            ]
+          ]
+        },
+        {
+          "query": "Mechanical computer keyboard typing clicks sound",
+          "lang": "en",
+          "expected": "aud_keyboard_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_keyboard_typing",
+              0.7476
+            ],
+            [
+              "aud_piano_music",
+              0.6218
+            ],
+            [
+              "aud_heavy_rain",
+              0.6003
+            ]
+          ]
+        },
+        {
+          "query": "Fast classical solo piano music etude playing",
+          "lang": "en",
+          "expected": "aud_piano_music",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_piano_music",
+              0.6179
+            ],
+            [
+              "aud_keyboard_typing",
+              0.5935
+            ],
+            [
+              "aud_heavy_rain",
+              0.5831
+            ]
+          ]
+        },
+        {
+          "query": "Sound of a dog barking loudly outdoors",
+          "lang": "en",
+          "expected": "aud_dog_barking",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_dog_barking",
+              0.7341
+            ],
+            [
+              "aud_heavy_rain",
+              0.6498
+            ],
+            [
+              "aud_piano_music",
+              0.6409
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 12,
+        "recall_at_1": 0.9167,
+        "recall_at_3": 0.9167,
+        "recall_at_5": 0.9167,
+        "mrr": 0.9167,
+        "ndcg_at_5": 0.9167
+      },
+      "by_lang": {
+        "id": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 0.8333,
+          "recall_at_5": 0.8333,
+          "mrr": 0.8333,
+          "ndcg_at_5": 0.8333
+        },
+        "en": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.0698,
+      "misses": [
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6244
+            ],
+            [
+              "aud_piano_music",
+              0.6068
+            ],
+            [
+              "aud_heavy_rain",
+              0.5899
+            ]
+          ]
+        }
+      ]
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 12,
+        "recall_at_1": 0.9167,
+        "recall_at_3": 0.9167,
+        "recall_at_5": 0.9167,
+        "mrr": 0.9167,
+        "ndcg_at_5": 0.9167
+      },
+      "by_lang": {
+        "id": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 0.8333,
+          "recall_at_5": 0.8333,
+          "mrr": 0.8333,
+          "ndcg_at_5": 0.8333
+        },
+        "en": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.0733,
+      "misses": [
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6655
+            ],
+            [
+              "aud_dog_barking",
+              0.6302
+            ],
+            [
+              "aud_piano_music",
+              0.6246
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "B3_text_to_video": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 12,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "id": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "en": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1161,
+      "misses": [],
+      "details": [
+        {
+          "query": "Video seseorang sedang memasak.",
+          "lang": "id",
+          "expected": "vid_cooking",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_cooking",
+              0.6569
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6161
+            ],
+            [
+              "vid_robot_demo",
+              0.5983
+            ]
+          ]
+        },
+        {
+          "query": "Video demonstrasi robot.",
+          "lang": "id",
+          "expected": "vid_robot_demo",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_robot_demo",
+              0.6506
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5826
+            ],
+            [
+              "vid_running",
+              0.5488
+            ]
+          ]
+        },
+        {
+          "query": "Video seseorang sedang berlari.",
+          "lang": "id",
+          "expected": "vid_running",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_running",
+              0.6869
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6066
+            ],
+            [
+              "vid_ocean_waves",
+              0.5874
+            ]
+          ]
+        },
+        {
+          "query": "Video deburan ombak laut di pantai.",
+          "lang": "id",
+          "expected": "vid_ocean_waves",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_ocean_waves",
+              0.6811
+            ],
+            [
+              "vid_running",
+              0.5627
+            ],
+            [
+              "vid_cooking",
+              0.5547
+            ]
+          ]
+        },
+        {
+          "query": "Video lalu lintas mobil di persimpangan jalan kota.",
+          "lang": "id",
+          "expected": "vid_city_traffic",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_city_traffic",
+              0.6633
+            ],
+            [
+              "vid_running",
+              0.5449
+            ],
+            [
+              "vid_ocean_waves",
+              0.5261
+            ]
+          ]
+        },
+        {
+          "query": "Video tangan mengetik cepat pada keyboard komputer.",
+          "lang": "id",
+          "expected": "vid_keyboard_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.6911
+            ],
+            [
+              "vid_robot_demo",
+              0.5787
+            ],
+            [
+              "vid_running",
+              0.5518
+            ]
+          ]
+        },
+        {
+          "query": "Video clip of cooking food in a pot on a gas stove",
+          "lang": "en",
+          "expected": "vid_cooking",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_cooking",
+              0.7017
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5475
+            ],
+            [
+              "vid_robot_demo",
+              0.53
+            ]
+          ]
+        },
+        {
+          "query": "Automated robot handling and moving packages demonstration video",
+          "lang": "en",
+          "expected": "vid_robot_demo",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_robot_demo",
+              0.6823
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5447
+            ],
+            [
+              "vid_city_traffic",
+              0.5386
+            ]
+          ]
+        },
+        {
+          "query": "Person jogging and running along a riverside path",
+          "lang": "en",
+          "expected": "vid_running",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_running",
+              0.6915
+            ],
+            [
+              "vid_ocean_waves",
+              0.55
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5453
+            ]
+          ]
+        },
+        {
+          "query": "Ocean waves crashing onto a sandy beach shoreline",
+          "lang": "en",
+          "expected": "vid_ocean_waves",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_ocean_waves",
+              0.6445
+            ],
+            [
+              "vid_running",
+              0.5471
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5421
+            ]
+          ]
+        },
+        {
+          "query": "City street intersection traffic with cars turning left",
+          "lang": "en",
+          "expected": "vid_city_traffic",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_city_traffic",
+              0.6993
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5257
+            ],
+            [
+              "vid_running",
+              0.5214
+            ]
+          ]
+        },
+        {
+          "query": "Close-up video of hands typing rapidly on a computer keyboard",
+          "lang": "en",
+          "expected": "vid_keyboard_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.723
+            ],
+            [
+              "vid_robot_demo",
+              0.5726
+            ],
+            [
+              "vid_running",
+              0.544
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 12,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "id": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "en": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1145,
+      "misses": []
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 12,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "id": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        },
+        "en": {
+          "count": 6,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1126,
+      "misses": []
+    }
+  },
+  "B4a_image_to_text": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 8,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "image": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1314,
+      "misses": [],
+      "details": [
+        {
+          "query": "[IMAGE] img_laptop_typing",
+          "lang": "image",
+          "expected": "doc_laptop_coding",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_laptop_coding",
+              0.6921
+            ],
+            [
+              "doc_keyboard_sound",
+              0.5622
+            ],
+            [
+              "doc_coffee",
+              0.5537
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_neural_net_diagram",
+          "lang": "image",
+          "expected": "doc_neural_net",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_neural_net",
+              0.7443
+            ],
+            [
+              "doc_laptop_coding",
+              0.5821
+            ],
+            [
+              "doc_rag",
+              0.5795
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_university_building",
+          "lang": "image",
+          "expected": "doc_university",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_university",
+              0.6253
+            ],
+            [
+              "doc_laptop_coding",
+              0.5623
+            ],
+            [
+              "doc_rag",
+              0.5412
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_soccer_match",
+          "lang": "image",
+          "expected": "doc_soccer",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_soccer",
+              0.6593
+            ],
+            [
+              "doc_running",
+              0.5257
+            ],
+            [
+              "doc_keyboard_sound",
+              0.5151
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_coffee_pour_over",
+          "lang": "image",
+          "expected": "doc_coffee",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_coffee",
+              0.7041
+            ],
+            [
+              "doc_laptop_coding",
+              0.5634
+            ],
+            [
+              "doc_cooking",
+              0.5516
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_cooking_wok",
+          "lang": "image",
+          "expected": "doc_cooking",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_cooking",
+              0.6247
+            ],
+            [
+              "doc_coffee",
+              0.5396
+            ],
+            [
+              "doc_running",
+              0.5144
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_robot_lab",
+          "lang": "image",
+          "expected": "doc_robot",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_robot",
+              0.673
+            ],
+            [
+              "doc_laptop_coding",
+              0.6173
+            ],
+            [
+              "doc_rag",
+              0.5554
+            ]
+          ]
+        },
+        {
+          "query": "[IMAGE] img_rag_architecture",
+          "lang": "image",
+          "expected": "doc_rag",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_rag",
+              0.8111
+            ],
+            [
+              "doc_neural_net",
+              0.53
+            ],
+            [
+              "doc_robot",
+              0.5119
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 8,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "image": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1322,
+      "misses": []
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 8,
+        "recall_at_1": 1.0,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 1.0,
+        "ndcg_at_5": 1.0
+      },
+      "by_lang": {
+        "image": {
+          "count": 8,
+          "recall_at_1": 1.0,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 1.0,
+          "ndcg_at_5": 1.0
+        }
+      },
+      "avg_top1_top2_margin": 0.1199,
+      "misses": []
+    }
+  },
+  "B4b_audio_to_text": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 6,
+        "recall_at_1": 0.8333,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.8889,
+        "ndcg_at_5": 0.9167
+      },
+      "by_lang": {
+        "audio": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.8889,
+          "ndcg_at_5": 0.9167
+        }
+      },
+      "avg_top1_top2_margin": 0.0535,
+      "misses": [
+        {
+          "query": "[AUDIO] aud_piano_music",
+          "lang": "audio",
+          "expected": "doc_piano",
+          "rank": 3,
+          "top3": [
+            [
+              "doc_dog",
+              0.5643
+            ],
+            [
+              "doc_indo_speech",
+              0.5589
+            ],
+            [
+              "doc_piano",
+              0.5456
+            ]
+          ]
+        }
+      ],
+      "details": [
+        {
+          "query": "[AUDIO] aud_indonesian_speech",
+          "lang": "audio",
+          "expected": "doc_indo_speech",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_indo_speech",
+              0.682
+            ],
+            [
+              "doc_running",
+              0.6276
+            ],
+            [
+              "doc_eng_speech",
+              0.6186
+            ]
+          ]
+        },
+        {
+          "query": "[AUDIO] aud_english_speech",
+          "lang": "audio",
+          "expected": "doc_eng_speech",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_eng_speech",
+              0.5489
+            ],
+            [
+              "doc_cooking",
+              0.4648
+            ],
+            [
+              "doc_robot",
+              0.4632
+            ]
+          ]
+        },
+        {
+          "query": "[AUDIO] aud_heavy_rain",
+          "lang": "audio",
+          "expected": "doc_rain",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_rain",
+              0.6294
+            ],
+            [
+              "doc_ocean_traffic_ocean",
+              0.5818
+            ],
+            [
+              "doc_running",
+              0.5752
+            ]
+          ]
+        },
+        {
+          "query": "[AUDIO] aud_keyboard_typing",
+          "lang": "audio",
+          "expected": "doc_keyboard_sound",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_keyboard_sound",
+              0.6305
+            ],
+            [
+              "doc_laptop_coding",
+              0.5848
+            ],
+            [
+              "doc_coffee",
+              0.5364
+            ]
+          ]
+        },
+        {
+          "query": "[AUDIO] aud_piano_music",
+          "lang": "audio",
+          "expected": "doc_piano",
+          "rank": 3,
+          "top3": [
+            [
+              "doc_dog",
+              0.5643
+            ],
+            [
+              "doc_indo_speech",
+              0.5589
+            ],
+            [
+              "doc_piano",
+              0.5456
+            ]
+          ]
+        },
+        {
+          "query": "[AUDIO] aud_dog_barking",
+          "lang": "audio",
+          "expected": "doc_dog",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_dog",
+              0.6059
+            ],
+            [
+              "doc_rain",
+              0.5701
+            ],
+            [
+              "doc_indo_speech",
+              0.5431
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 6,
+        "recall_at_1": 0.8333,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.8889,
+        "ndcg_at_5": 0.9167
+      },
+      "by_lang": {
+        "audio": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.8889,
+          "ndcg_at_5": 0.9167
+        }
+      },
+      "avg_top1_top2_margin": 0.0565,
+      "misses": [
+        {
+          "query": "[AUDIO] aud_piano_music",
+          "lang": "audio",
+          "expected": "doc_piano",
+          "rank": 3,
+          "top3": [
+            [
+              "doc_dog",
+              0.5795
+            ],
+            [
+              "doc_indo_speech",
+              0.5711
+            ],
+            [
+              "doc_piano",
+              0.5659
+            ]
+          ]
+        }
+      ]
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 6,
+        "recall_at_1": 0.8333,
+        "recall_at_3": 0.8333,
+        "recall_at_5": 1.0,
+        "mrr": 0.875,
+        "ndcg_at_5": 0.9051
+      },
+      "by_lang": {
+        "audio": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 0.8333,
+          "recall_at_5": 1.0,
+          "mrr": 0.875,
+          "ndcg_at_5": 0.9051
+        }
+      },
+      "avg_top1_top2_margin": 0.0595,
+      "misses": [
+        {
+          "query": "[AUDIO] aud_piano_music",
+          "lang": "audio",
+          "expected": "doc_piano",
+          "rank": 4,
+          "top3": [
+            [
+              "doc_dog",
+              0.6012
+            ],
+            [
+              "doc_indo_speech",
+              0.594
+            ],
+            [
+              "doc_rain",
+              0.581
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "B4c_video_to_text": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 6,
+        "recall_at_1": 0.8333,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.9167,
+        "ndcg_at_5": 0.9385
+      },
+      "by_lang": {
+        "video": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.9167,
+          "ndcg_at_5": 0.9385
+        }
+      },
+      "avg_top1_top2_margin": 0.0515,
+      "misses": [
+        {
+          "query": "[VIDEO] vid_keyboard_typing",
+          "lang": "video",
+          "expected": "doc_keyboard_sound",
+          "rank": 2,
+          "top3": [
+            [
+              "doc_laptop_coding",
+              0.6608
+            ],
+            [
+              "doc_keyboard_sound",
+              0.6045
+            ],
+            [
+              "doc_indo_speech",
+              0.5662
+            ]
+          ]
+        }
+      ],
+      "details": [
+        {
+          "query": "[VIDEO] vid_cooking",
+          "lang": "video",
+          "expected": "doc_cooking",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_cooking",
+              0.5858
+            ],
+            [
+              "doc_coffee",
+              0.5553
+            ],
+            [
+              "doc_indo_speech",
+              0.5337
+            ]
+          ]
+        },
+        {
+          "query": "[VIDEO] vid_robot_demo",
+          "lang": "video",
+          "expected": "doc_robot",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_robot",
+              0.6207
+            ],
+            [
+              "doc_laptop_coding",
+              0.5699
+            ],
+            [
+              "doc_running",
+              0.5379
+            ]
+          ]
+        },
+        {
+          "query": "[VIDEO] vid_running",
+          "lang": "video",
+          "expected": "doc_running",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_running",
+              0.625
+            ],
+            [
+              "doc_soccer",
+              0.5792
+            ],
+            [
+              "doc_laptop_coding",
+              0.5235
+            ]
+          ]
+        },
+        {
+          "query": "[VIDEO] vid_ocean_waves",
+          "lang": "video",
+          "expected": "doc_ocean_traffic_ocean",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_ocean_traffic_ocean",
+              0.5937
+            ],
+            [
+              "doc_indo_speech",
+              0.537
+            ],
+            [
+              "doc_running",
+              0.5359
+            ]
+          ]
+        },
+        {
+          "query": "[VIDEO] vid_city_traffic",
+          "lang": "video",
+          "expected": "doc_city_traffic",
+          "rank": 1,
+          "top3": [
+            [
+              "doc_city_traffic",
+              0.5997
+            ],
+            [
+              "doc_running",
+              0.5257
+            ],
+            [
+              "doc_rain",
+              0.516
+            ]
+          ]
+        },
+        {
+          "query": "[VIDEO] vid_keyboard_typing",
+          "lang": "video",
+          "expected": "doc_keyboard_sound",
+          "rank": 2,
+          "top3": [
+            [
+              "doc_laptop_coding",
+              0.6608
+            ],
+            [
+              "doc_keyboard_sound",
+              0.6045
+            ],
+            [
+              "doc_indo_speech",
+              0.5662
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 6,
+        "recall_at_1": 0.8333,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.9167,
+        "ndcg_at_5": 0.9385
+      },
+      "by_lang": {
+        "video": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.9167,
+          "ndcg_at_5": 0.9385
+        }
+      },
+      "avg_top1_top2_margin": 0.0511,
+      "misses": [
+        {
+          "query": "[VIDEO] vid_keyboard_typing",
+          "lang": "video",
+          "expected": "doc_keyboard_sound",
+          "rank": 2,
+          "top3": [
+            [
+              "doc_laptop_coding",
+              0.6693
+            ],
+            [
+              "doc_keyboard_sound",
+              0.6135
+            ],
+            [
+              "doc_indo_speech",
+              0.5737
+            ]
+          ]
+        }
+      ]
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 6,
+        "recall_at_1": 0.8333,
+        "recall_at_3": 1.0,
+        "recall_at_5": 1.0,
+        "mrr": 0.9167,
+        "ndcg_at_5": 0.9385
+      },
+      "by_lang": {
+        "video": {
+          "count": 6,
+          "recall_at_1": 0.8333,
+          "recall_at_3": 1.0,
+          "recall_at_5": 1.0,
+          "mrr": 0.9167,
+          "ndcg_at_5": 0.9385
+        }
+      },
+      "avg_top1_top2_margin": 0.0545,
+      "misses": [
+        {
+          "query": "[VIDEO] vid_keyboard_typing",
+          "lang": "video",
+          "expected": "doc_keyboard_sound",
+          "rank": 2,
+          "top3": [
+            [
+              "doc_laptop_coding",
+              0.6911
+            ],
+            [
+              "doc_keyboard_sound",
+              0.6412
+            ],
+            [
+              "doc_coffee",
+              0.6069
+            ]
+          ]
+        }
+      ]
+    }
+  },
+  "B4d_unified_text_to_all_media": {
+    "768d": {
+      "dims": 768,
+      "metrics": {
+        "count": 20,
+        "recall_at_1": 0.8,
+        "recall_at_3": 0.95,
+        "recall_at_5": 0.95,
+        "mrr": 0.875,
+        "ndcg_at_5": 0.8946
+      },
+      "by_lang": {
+        "id": {
+          "count": 20,
+          "recall_at_1": 0.8,
+          "recall_at_3": 0.95,
+          "recall_at_5": 0.95,
+          "mrr": 0.875,
+          "ndcg_at_5": 0.8946
+        }
+      },
+      "avg_top1_top2_margin": 0.0765,
+      "misses": [
+        {
+          "query": "Foto seseorang sedang mengetik di laptop.",
+          "lang": "id",
+          "expected": "img_laptop_typing",
+          "rank": 2,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.7196
+            ],
+            [
+              "img_laptop_typing",
+              0.6672
+            ],
+            [
+              "aud_keyboard_typing",
+              0.6524
+            ]
+          ]
+        },
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.615
+            ],
+            [
+              "aud_piano_music",
+              0.5916
+            ],
+            [
+              "aud_heavy_rain",
+              0.5837
+            ]
+          ]
+        },
+        {
+          "query": "Video seseorang sedang memasak.",
+          "lang": "id",
+          "expected": "vid_cooking",
+          "rank": 2,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.6697
+            ],
+            [
+              "vid_cooking",
+              0.6569
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6161
+            ]
+          ]
+        },
+        {
+          "query": "Video demonstrasi robot.",
+          "lang": "id",
+          "expected": "vid_robot_demo",
+          "rank": 2,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.6596
+            ],
+            [
+              "vid_robot_demo",
+              0.6506
+            ],
+            [
+              "aud_heavy_rain",
+              0.6251
+            ]
+          ]
+        }
+      ],
+      "details": [
+        {
+          "query": "Foto seseorang sedang mengetik di laptop.",
+          "lang": "id",
+          "expected": "img_laptop_typing",
+          "rank": 2,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.7196
+            ],
+            [
+              "img_laptop_typing",
+              0.6672
+            ],
+            [
+              "aud_keyboard_typing",
+              0.6524
+            ]
+          ]
+        },
+        {
+          "query": "Diagram arsitektur neural network.",
+          "lang": "id",
+          "expected": "img_neural_net_diagram",
+          "rank": 1,
+          "top3": [
+            [
+              "img_neural_net_diagram",
+              0.7645
+            ],
+            [
+              "aud_indonesian_speech",
+              0.6075
+            ],
+            [
+              "img_rag_architecture",
+              0.5945
+            ]
+          ]
+        },
+        {
+          "query": "Gambar gedung universitas.",
+          "lang": "id",
+          "expected": "img_university_building",
+          "rank": 1,
+          "top3": [
+            [
+              "img_university_building",
+              0.6457
+            ],
+            [
+              "aud_indonesian_speech",
+              0.6166
+            ],
+            [
+              "img_robot_lab",
+              0.5904
+            ]
+          ]
+        },
+        {
+          "query": "Seseorang sedang bermain sepak bola.",
+          "lang": "id",
+          "expected": "img_soccer_match",
+          "rank": 1,
+          "top3": [
+            [
+              "img_soccer_match",
+              0.6882
+            ],
+            [
+              "aud_indonesian_speech",
+              0.6275
+            ],
+            [
+              "aud_piano_music",
+              0.6249
+            ]
+          ]
+        },
+        {
+          "query": "Foto menyeduh kopi pour-over V60 menggunakan teko.",
+          "lang": "id",
+          "expected": "img_coffee_pour_over",
+          "rank": 1,
+          "top3": [
+            [
+              "img_coffee_pour_over",
+              0.6976
+            ],
+            [
+              "aud_heavy_rain",
+              0.5721
+            ],
+            [
+              "aud_keyboard_typing",
+              0.5488
+            ]
+          ]
+        },
+        {
+          "query": "Foto seseorang sedang memasak tumis sayuran dalam wajan di dapur.",
+          "lang": "id",
+          "expected": "img_cooking_wok",
+          "rank": 1,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.7264
+            ],
+            [
+              "vid_cooking",
+              0.6158
+            ],
+            [
+              "aud_indonesian_speech",
+              0.565
+            ]
+          ]
+        },
+        {
+          "query": "Foto lengan robot dan prototipe robot di meja laboratorium teknik.",
+          "lang": "id",
+          "expected": "img_robot_lab",
+          "rank": 1,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.7216
+            ],
+            [
+              "vid_robot_demo",
+              0.6239
+            ],
+            [
+              "img_laptop_typing",
+              0.5746
+            ]
+          ]
+        },
+        {
+          "query": "Diagram blok arsitektur Local Hybrid RAG dengan SQLite FTS5 dan vector index.",
+          "lang": "id",
+          "expected": "img_rag_architecture",
+          "rank": 1,
+          "top3": [
+            [
+              "img_rag_architecture",
+              0.8197
+            ],
+            [
+              "img_neural_net_diagram",
+              0.579
+            ],
+            [
+              "img_robot_lab",
+              0.5707
+            ]
+          ]
+        },
+        {
+          "query": "Rekaman seseorang sedang berbicara dalam bahasa Indonesia.",
+          "lang": "id",
+          "expected": "aud_indonesian_speech",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6438
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6033
+            ],
+            [
+              "aud_piano_music",
+              0.6016
+            ]
+          ]
+        },
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.615
+            ],
+            [
+              "aud_piano_music",
+              0.5916
+            ],
+            [
+              "aud_heavy_rain",
+              0.5837
+            ]
+          ]
+        },
+        {
+          "query": "Suara hujan deras.",
+          "lang": "id",
+          "expected": "aud_heavy_rain",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_heavy_rain",
+              0.709
+            ],
+            [
+              "aud_dog_barking",
+              0.6535
+            ],
+            [
+              "aud_piano_music",
+              0.6441
+            ]
+          ]
+        },
+        {
+          "query": "Suara keyboard sedang diketik.",
+          "lang": "id",
+          "expected": "aud_keyboard_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_keyboard_typing",
+              0.708
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6994
+            ],
+            [
+              "aud_piano_music",
+              0.6642
+            ]
+          ]
+        },
+        {
+          "query": "Suara alunan musik piano klasik solo.",
+          "lang": "id",
+          "expected": "aud_piano_music",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_piano_music",
+              0.6413
+            ],
+            [
+              "aud_indonesian_speech",
+              0.5987
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5958
+            ]
+          ]
+        },
+        {
+          "query": "Suara gonggongan anjing.",
+          "lang": "id",
+          "expected": "aud_dog_barking",
+          "rank": 1,
+          "top3": [
+            [
+              "aud_dog_barking",
+              0.7459
+            ],
+            [
+              "aud_piano_music",
+              0.649
+            ],
+            [
+              "aud_heavy_rain",
+              0.647
+            ]
+          ]
+        },
+        {
+          "query": "Video seseorang sedang memasak.",
+          "lang": "id",
+          "expected": "vid_cooking",
+          "rank": 2,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.6697
+            ],
+            [
+              "vid_cooking",
+              0.6569
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6161
+            ]
+          ]
+        },
+        {
+          "query": "Video demonstrasi robot.",
+          "lang": "id",
+          "expected": "vid_robot_demo",
+          "rank": 2,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.6596
+            ],
+            [
+              "vid_robot_demo",
+              0.6506
+            ],
+            [
+              "aud_heavy_rain",
+              0.6251
+            ]
+          ]
+        },
+        {
+          "query": "Video seseorang sedang berlari.",
+          "lang": "id",
+          "expected": "vid_running",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_running",
+              0.6869
+            ],
+            [
+              "aud_heavy_rain",
+              0.6284
+            ],
+            [
+              "aud_piano_music",
+              0.6216
+            ]
+          ]
+        },
+        {
+          "query": "Video deburan ombak laut di pantai.",
+          "lang": "id",
+          "expected": "vid_ocean_waves",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_ocean_waves",
+              0.6811
+            ],
+            [
+              "aud_heavy_rain",
+              0.6716
+            ],
+            [
+              "aud_dog_barking",
+              0.6046
+            ]
+          ]
+        },
+        {
+          "query": "Video lalu lintas mobil di persimpangan jalan kota.",
+          "lang": "id",
+          "expected": "vid_city_traffic",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_city_traffic",
+              0.6633
+            ],
+            [
+              "aud_heavy_rain",
+              0.587
+            ],
+            [
+              "aud_indonesian_speech",
+              0.5783
+            ]
+          ]
+        },
+        {
+          "query": "Video tangan mengetik cepat pada keyboard komputer.",
+          "lang": "id",
+          "expected": "vid_keyboard_typing",
+          "rank": 1,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.6911
+            ],
+            [
+              "aud_keyboard_typing",
+              0.6771
+            ],
+            [
+              "img_laptop_typing",
+              0.6263
+            ]
+          ]
+        }
+      ]
+    },
+    "512d_summary": {
+      "dims": 512,
+      "metrics": {
+        "count": 20,
+        "recall_at_1": 0.8,
+        "recall_at_3": 0.95,
+        "recall_at_5": 0.95,
+        "mrr": 0.875,
+        "ndcg_at_5": 0.8946
+      },
+      "by_lang": {
+        "id": {
+          "count": 20,
+          "recall_at_1": 0.8,
+          "recall_at_3": 0.95,
+          "recall_at_5": 0.95,
+          "mrr": 0.875,
+          "ndcg_at_5": 0.8946
+        }
+      },
+      "avg_top1_top2_margin": 0.076,
+      "misses": [
+        {
+          "query": "Foto seseorang sedang mengetik di laptop.",
+          "lang": "id",
+          "expected": "img_laptop_typing",
+          "rank": 2,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.7238
+            ],
+            [
+              "img_laptop_typing",
+              0.6776
+            ],
+            [
+              "aud_keyboard_typing",
+              0.6524
+            ]
+          ]
+        },
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6244
+            ],
+            [
+              "aud_piano_music",
+              0.6068
+            ],
+            [
+              "vid_keyboard_typing",
+              0.5931
+            ]
+          ]
+        },
+        {
+          "query": "Video seseorang sedang memasak.",
+          "lang": "id",
+          "expected": "vid_cooking",
+          "rank": 2,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.6854
+            ],
+            [
+              "vid_cooking",
+              0.6623
+            ],
+            [
+              "vid_keyboard_typing",
+              0.6206
+            ]
+          ]
+        },
+        {
+          "query": "Video demonstrasi robot.",
+          "lang": "id",
+          "expected": "vid_robot_demo",
+          "rank": 2,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.6729
+            ],
+            [
+              "vid_robot_demo",
+              0.6512
+            ],
+            [
+              "aud_heavy_rain",
+              0.6343
+            ]
+          ]
+        }
+      ]
+    },
+    "256d_summary": {
+      "dims": 256,
+      "metrics": {
+        "count": 20,
+        "recall_at_1": 0.8,
+        "recall_at_3": 0.95,
+        "recall_at_5": 0.95,
+        "mrr": 0.875,
+        "ndcg_at_5": 0.8946
+      },
+      "by_lang": {
+        "id": {
+          "count": 20,
+          "recall_at_1": 0.8,
+          "recall_at_3": 0.95,
+          "recall_at_5": 0.95,
+          "mrr": 0.875,
+          "ndcg_at_5": 0.8946
+        }
+      },
+      "avg_top1_top2_margin": 0.0722,
+      "misses": [
+        {
+          "query": "Foto seseorang sedang mengetik di laptop.",
+          "lang": "id",
+          "expected": "img_laptop_typing",
+          "rank": 2,
+          "top3": [
+            [
+              "vid_keyboard_typing",
+              0.7386
+            ],
+            [
+              "img_laptop_typing",
+              0.6982
+            ],
+            [
+              "aud_keyboard_typing",
+              0.682
+            ]
+          ]
+        },
+        {
+          "query": "Rekaman seseorang berbicara narasi dalam bahasa Inggris.",
+          "lang": "id",
+          "expected": "aud_english_speech",
+          "rank": null,
+          "top3": [
+            [
+              "aud_indonesian_speech",
+              0.6655
+            ],
+            [
+              "aud_dog_barking",
+              0.6302
+            ],
+            [
+              "aud_piano_music",
+              0.6246
+            ]
+          ]
+        },
+        {
+          "query": "Video seseorang sedang memasak.",
+          "lang": "id",
+          "expected": "vid_cooking",
+          "rank": 2,
+          "top3": [
+            [
+              "img_cooking_wok",
+              0.7054
+            ],
+            [
+              "vid_cooking",
+              0.6849
+            ],
+            [
+              "aud_heavy_rain",
+              0.6492
+            ]
+          ]
+        },
+        {
+          "query": "Video demonstrasi robot.",
+          "lang": "id",
+          "expected": "vid_robot_demo",
+          "rank": 2,
+          "top3": [
+            [
+              "img_robot_lab",
+              0.6922
+            ],
+            [
+              "vid_robot_demo",
+              0.6757
+            ],
+            [
+              "aud_heavy_rain",
+              0.6629
+            ]
+          ]
+        }
+      ]
+    }
+  }
+}

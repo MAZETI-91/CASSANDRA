@@ -93,6 +93,11 @@ class LlamaServerConfig:
     flash_attn: Optional[str] = "auto"
     no_webui: bool = True
     no_mmproj: bool = True
+    mmproj_path: Optional[str] = None
+    mmproj_sha256: Optional[str] = None
+    mmproj_offload: bool = True
+    image_max_tokens: Optional[int] = 512
+    image_min_tokens: Optional[int] = None
     log_verbosity: int = 4
     startup_timeout_s: float = 90.0
     shutdown_timeout_s: float = 10.0
@@ -126,6 +131,27 @@ class LlamaServerConfig:
             flash_attn=lc.get("flash_attn", cls.flash_attn),
             no_webui=bool(lc.get("no_webui", cls.no_webui)),
             no_mmproj=bool(lc.get("no_mmproj", cls.no_mmproj)),
+            mmproj_path=(
+                str(lc["mmproj_path"]).strip()
+                if lc.get("mmproj_path") is not None and str(lc["mmproj_path"]).strip()
+                else cls.mmproj_path
+            ),
+            mmproj_sha256=(
+                str(lc["mmproj_sha256"]).strip()
+                if lc.get("mmproj_sha256") is not None and str(lc["mmproj_sha256"]).strip()
+                else cls.mmproj_sha256
+            ),
+            mmproj_offload=bool(lc.get("mmproj_offload", cls.mmproj_offload)),
+            image_max_tokens=(
+                int(lc["image_max_tokens"])
+                if lc.get("image_max_tokens") is not None
+                else cls.image_max_tokens
+            ),
+            image_min_tokens=(
+                int(lc["image_min_tokens"])
+                if lc.get("image_min_tokens") is not None
+                else cls.image_min_tokens
+            ),
             log_verbosity=int(lc.get("log_verbosity", cls.log_verbosity)),
             startup_timeout_s=float(lc.get("startup_timeout_s", cls.startup_timeout_s)),
             shutdown_timeout_s=float(lc.get("shutdown_timeout_s", cls.shutdown_timeout_s)),
@@ -213,6 +239,8 @@ class LlamaServerManager:
         self._process: Any = None
         self._active_model_path: Optional[Path] = None
         self._active_model_alias: Optional[str] = None
+        self._active_mmproj_path: Optional[Path] = None
+        self._vision_enabled: bool = False
         self._active_launch_args: tuple[str, ...] = ()
         self._runtime_version: Optional[str] = None
         self._last_error: Optional[str] = None
@@ -288,6 +316,14 @@ class LlamaServerManager:
     def last_gguf_metadata(self) -> Optional[GGUFMetadata]:
         return self._last_gguf_metadata
 
+    @property
+    def vision_enabled(self) -> bool:
+        return self._vision_enabled and self.is_process_alive
+
+    @property
+    def active_mmproj_path(self) -> Optional[Path]:
+        return self._active_mmproj_path
+
     def recent_log_lines(self, limit: int = 40) -> list[str]:
         with self._lock:
             return list(self._log_lines)[-max(1, int(limit)) :]
@@ -354,6 +390,9 @@ class LlamaServerManager:
         model_alias: Optional[str] = None,
         context_length: Optional[int] = None,
         n_gpu_layers: Optional[int] = None,
+        mmproj_path: Optional[str | Path] = None,
+        no_mmproj: Optional[bool] = None,
+        mmproj_offload: Optional[bool] = None,
     ) -> list[str]:
         """Construct the exact validated CLI arguments for llama-server."""
         host = validate_loopback_host(self._config.host)
@@ -362,6 +401,13 @@ class LlamaServerManager:
         ctx = int(context_length if context_length is not None else self._config.context_length)
         ngl = int(n_gpu_layers if n_gpu_layers is not None else self._config.n_gpu_layers)
         alias = (model_alias or self._config.model_alias or "").strip()
+        disable_mmproj = self._config.no_mmproj if no_mmproj is None else bool(no_mmproj)
+        raw_mmproj = mmproj_path if mmproj_path is not None else self._config.mmproj_path
+        use_mmproj_offload = (
+            self._config.mmproj_offload
+            if mmproj_offload is None
+            else bool(mmproj_offload)
+        )
 
         args = [
             str(binary),
@@ -394,7 +440,15 @@ class LlamaServerManager:
             args.extend(["-fa", str(self._config.flash_attn)])
         if self._config.no_webui:
             args.append("--no-webui")
-        if self._config.no_mmproj:
+        if not disable_mmproj and raw_mmproj:
+            resolved_mmproj = self.resolve_path(raw_mmproj)
+            args.extend(["-mm", str(resolved_mmproj)])
+            args.append("--mmproj-offload" if use_mmproj_offload else "--no-mmproj-offload")
+            if self._config.image_min_tokens is not None and int(self._config.image_min_tokens) > 0:
+                args.extend(["--image-min-tokens", str(int(self._config.image_min_tokens))])
+            if self._config.image_max_tokens is not None and int(self._config.image_max_tokens) > 0:
+                args.extend(["--image-max-tokens", str(int(self._config.image_max_tokens))])
+        elif disable_mmproj:
             args.append("--no-mmproj")
         args.extend(["--log-verbosity", str(int(self._config.log_verbosity))])
         if self._config.extra_args:
@@ -479,6 +533,9 @@ class LlamaServerManager:
         n_gpu_layers: Optional[int] = None,
         expected_architecture: Optional[str] = None,
         expected_sha256: Optional[str] = None,
+        mmproj_path: Optional[str | Path] = None,
+        no_mmproj: Optional[bool] = None,
+        mmproj_offload: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Start the local llama-server (or reuse healthy owned instance for same model)."""
         with self._lock:
@@ -570,11 +627,47 @@ class LlamaServerManager:
             if self._runtime_version is None:
                 self.probe_version()
 
+            # Resolve optional multimodal vision projector (mmproj) cleanly
+            disable_mmproj = self._config.no_mmproj if no_mmproj is None else bool(no_mmproj)
+            raw_mmproj = mmproj_path if mmproj_path is not None else self._config.mmproj_path
+            resolved_mmproj: Optional[Path] = None
+            if not disable_mmproj and raw_mmproj:
+                cand_mmproj = self.resolve_path(raw_mmproj)
+                if self._popen_factory is not None or cand_mmproj.is_file():
+                    resolved_mmproj = cand_mmproj
+                    if (
+                        self._verify_gguf_header
+                        and cand_mmproj.is_file()
+                        and self._config.mmproj_sha256
+                    ):
+                        try:
+                            from core.gguf_inspector import compute_file_sha256
+
+                            actual_mm_sha = compute_file_sha256(cand_mmproj)
+                            if actual_mm_sha.lower() != self._config.mmproj_sha256.lower():
+                                logger.warning(
+                                    "mmproj SHA-256 mismatch for '%s'; falling back to text-only (--no-mmproj).",
+                                    cand_mmproj.name,
+                                )
+                                resolved_mmproj = None
+                                disable_mmproj = True
+                        except Exception as exc:
+                            logger.warning("Could not verify mmproj SHA-256 (%s); continuing.", exc)
+                else:
+                    logger.warning(
+                        "Configured mmproj not found at '%s'; starting text-only (--no-mmproj).",
+                        cand_mmproj,
+                    )
+                    disable_mmproj = True
+
             launch_args = self.build_launch_args(
                 model_path=resolved_model,
                 model_alias=model_alias,
                 context_length=context_length,
                 n_gpu_layers=n_gpu_layers,
+                mmproj_path=resolved_mmproj,
+                no_mmproj=disable_mmproj,
+                mmproj_offload=mmproj_offload,
             )
             self._log_lines.clear()
             self._offloaded_layers = None
@@ -631,6 +724,8 @@ class LlamaServerManager:
             self._process = proc
             self._active_model_path = resolved_model
             self._active_model_alias = effective_alias
+            self._active_mmproj_path = resolved_mmproj if not disable_mmproj else None
+            self._vision_enabled = bool(resolved_mmproj is not None and not disable_mmproj)
             self._active_launch_args = tuple(launch_args)
             self._started_at = time.monotonic()
 
@@ -697,6 +792,8 @@ class LlamaServerManager:
             self._process = None
             self._active_model_path = None
             self._active_model_alias = None
+            self._active_mmproj_path = None
+            self._vision_enabled = False
             self._started_at = None
             if proc is None:
                 return True
@@ -753,6 +850,9 @@ class LlamaServerManager:
             "port": self._port,
             "endpoint": self.api_base_url,
             "model_path": str(self._active_model_path) if self._active_model_path else None,
+            "vision_enabled": bool(self._vision_enabled and alive),
+            "mmproj_path": str(self._active_mmproj_path) if self._active_mmproj_path else None,
+            "mmproj_offload": bool(self._config.mmproj_offload),
             "runtime_version": self._runtime_version,
             "offloaded_layers": self._offloaded_layers,
             "total_layers": self._total_layers,

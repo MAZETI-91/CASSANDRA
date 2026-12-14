@@ -508,30 +508,48 @@ class LlamaCppBackend:
                 if fb_ngl < initial_ngl and fb_ngl not in ngl_candidates:
                     ngl_candidates.append(fb_ngl)
 
+            # Build launch attempt schedule: try configured mmproj_offload first, then CPU mmproj
+            # before dropping LLM GPU layers if VRAM OOM happens with vision enabled.
+            attempts: list[tuple[int, Optional[bool]]] = [(initial_ngl, None)]
+            if (
+                not self._manager.config.no_mmproj
+                and self._manager.config.mmproj_path
+                and self._manager.config.mmproj_offload
+            ):
+                attempts.append((initial_ngl, False))
+            for fb_ngl in ngl_candidates[1:]:
+                attempts.append((fb_ngl, False if not self._manager.config.no_mmproj else None))
+
             last_exc: Optional[Exception] = None
-            for idx, ngl in enumerate(ngl_candidates):
+            for idx, (ngl, mm_offload) in enumerate(attempts):
                 try:
-                    status = self._manager.start(
-                        model_path=self._model_path,
-                        model_alias=self._active_model_id,
-                        context_length=self._context_length,
-                        n_gpu_layers=ngl,
-                        expected_sha256=None,
-                    )
+                    start_kwargs: dict[str, Any] = {
+                        "model_path": self._model_path,
+                        "model_alias": self._active_model_id,
+                        "context_length": self._context_length,
+                        "n_gpu_layers": ngl,
+                        "expected_sha256": None,
+                    }
+                    if mm_offload is not None:
+                        start_kwargs["mmproj_offload"] = mm_offload
+                    status = self._manager.start(**start_kwargs)
                     self._active_ngl = ngl
                     self._state = ModelState.READY
                     return status
                 except LlamaServerStartupError as exc:
                     last_exc = exc
-                    # Only try a lower GPU layer offload if logs explicitly indicate VRAM OOM
+                    # Only try a lower GPU offload if logs explicitly indicate VRAM OOM
                     if (
-                        idx + 1 < len(ngl_candidates)
+                        idx + 1 < len(attempts)
                         and self._manager._detected_vram_oom_in_logs()
                     ):
+                        next_ngl, next_mm = attempts[idx + 1]
                         logger.warning(
-                            "llama-server VRAM OOM with -ngl %d; retrying with -ngl %d.",
+                            "llama-server VRAM OOM with -ngl %d (mmproj_offload=%s); retrying with -ngl %d (mmproj_offload=%s).",
                             ngl,
-                            ngl_candidates[idx + 1],
+                            mm_offload,
+                            next_ngl,
+                            next_mm,
                         )
                         continue
                     break

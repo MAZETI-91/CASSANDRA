@@ -246,6 +246,9 @@ class RetrievalResult:
     sensitive_used: bool = False
     focused_single_person: Optional[Any] = None
     diagnostic_trace: Optional[RetrievalDiagnosticTrace] = None
+    used_vector: bool = False
+    used_rrf: bool = False
+    hybrid_stats: Optional[dict[str, Any]] = None
 
     @property
     def memory_ids(self) -> tuple[str, ...]:
@@ -494,15 +497,55 @@ class MemoryRetriever:
         top_k: int = 4,
         max_context_tokens: int = 220,
         max_diagnostic_traces: int = 50,
+        rag_store: Optional[Any] = None,
+        embedding_backend: Optional[Any] = None,
     ) -> None:
         self._manager = manager
-        self._backend: MemoryRetrievalBackend = backend or SQLiteFTS5RetrievalBackend(manager)
+        if backend is not None:
+            self._backend: MemoryRetrievalBackend = backend
+        elif rag_store is not None and embedding_backend is not None:
+            from continual_learning.memory.hybrid_memory_backend import HybridPersonalMemoryBackend
+
+            self._backend = HybridPersonalMemoryBackend(
+                manager,
+                rag_store=rag_store,
+                embedding_backend=embedding_backend,
+            )
+        else:
+            self._backend = SQLiteFTS5RetrievalBackend(manager)
         self._ranker = ranker or MemoryRanker()
         self._top_k = max(1, int(top_k))
         self._max_context_tokens = max(48, int(max_context_tokens))
         self._diagnostic_traces: deque[RetrievalDiagnosticTrace] = deque(
             maxlen=max(5, int(max_diagnostic_traces))
         )
+
+    def attach_hybrid_vector_index(
+        self,
+        *,
+        rag_store: Optional[Any],
+        embedding_backend: Optional[Any],
+    ) -> None:
+        """Attach or update derived rag_index.db + EmbeddingGemma-300M for M6.2 hybrid recall."""
+        from continual_learning.memory.hybrid_memory_backend import HybridPersonalMemoryBackend
+
+        if isinstance(self._backend, HybridPersonalMemoryBackend):
+            self._backend.attach_vector_components(
+                rag_store=rag_store,
+                embedding_backend=embedding_backend,
+            )
+        elif rag_store is not None and embedding_backend is not None:
+            lexical = (
+                self._backend
+                if isinstance(self._backend, SQLiteFTS5RetrievalBackend)
+                else SQLiteFTS5RetrievalBackend(self._manager)
+            )
+            self._backend = HybridPersonalMemoryBackend(
+                self._manager,
+                rag_store=rag_store,
+                embedding_backend=embedding_backend,
+                lexical_backend=lexical,
+            )
 
     @property
     def manager(self) -> MemoryManager:
@@ -826,6 +869,27 @@ class MemoryRetriever:
                 if th.thread_id not in seen_th_ids:
                     seen_th_ids.add(th.thread_id)
                     raw_threads.append(th)
+
+            # Merge M6.2 revalidated semantic vector hits (all still filtered by Stage 2 guards below!)
+            if hasattr(self._backend, "get_revalidated_longitudinal_hits"):
+                try:
+                    sem_hits = self._backend.get_revalidated_longitudinal_hits(query, limit=3)
+                    for p in sem_hits.get("people", ()):
+                        if (
+                            all(existing.person_id != p.person_id for existing in matched_people)
+                            and all(existing.person_id != p.person_id for existing in raw_fts_people)
+                        ):
+                            raw_fts_people.append(p)
+                    for ep in sem_hits.get("episodes", ()):
+                        if ep.episode_id not in seen_ep_ids:
+                            seen_ep_ids.add(ep.episode_id)
+                            raw_episodes.append(ep)
+                    for th in sem_hits.get("threads", ()):
+                        if th.thread_id not in seen_th_ids:
+                            seen_th_ids.add(th.thread_id)
+                            raw_threads.append(th)
+                except Exception as exc:
+                    logger.debug("Semantic longitudinal merge skipped safely: %s", exc)
 
         # Build raw unfiltered longitudinal preview for honest "before filtering" token measurement
         for person in matched_people[:3]:
@@ -1910,6 +1974,12 @@ class MemoryRetriever:
                 logger.warning("Failed to record memory access metadata: %s", exc)
 
         used_fts5 = bool(getattr(self._backend, "last_used_fts5", False))
+        used_vector = bool(getattr(self._backend, "last_used_vector", False))
+        used_rrf = bool(getattr(self._backend, "last_used_rrf", False))
+        last_hybrid_obj = getattr(self._backend, "last_stats", None)
+        hybrid_stats = (
+            last_hybrid_obj.to_dict() if hasattr(last_hybrid_obj, "to_dict") else None
+        )
         ambiguous_entity = bool(long_data["ambiguous_entity"])
         focused_single = (
             resolved_people[0]
@@ -1931,4 +2001,7 @@ class MemoryRetriever:
             sensitive_used=bool(long_data["sensitive_used"]),
             focused_single_person=focused_single,
             diagnostic_trace=trace,
+            used_vector=used_vector,
+            used_rrf=used_rrf,
+            hybrid_stats=hybrid_stats,
         )

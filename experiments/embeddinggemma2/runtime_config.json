@@ -1,0 +1,62 @@
+{
+  "experiment_id": "M6.1.1-embeddinggemma2-multimodal-feasibility",
+  "branch": "RAG",
+  "isolation": {
+    "venv_path": "experiments/embeddinggemma2/.venv",
+    "benchmark_index_db": "experiments/embeddinggemma2/benchmark_index.db",
+    "production_db_touched": false,
+    "production_rag_index_touched": false,
+    "production_venv_touched": false,
+    "production_chat_model_touched": false
+  },
+  "model": {
+    "repo_id": "google/embeddinggemma-2",
+    "revision": "f9972ac22e696a105c482202646979e33e4b5a1e",
+    "license": "apache-2.0",
+    "local_dir": "D:\\Experiment Area\\cache\\huggingface\\cassandra_m611_embeddinggemma2",
+    "model_safetensors_mb": 1419.94,
+    "model_safetensors_sha256": "197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79",
+    "total_download_mb": 1455.13,
+    "native_dims": 768,
+    "mrl_tested_dims": [768, 512, 256],
+    "context_window_tokens": 8192
+  },
+  "libraries_isolated_venv": {
+    "python": "3.13.17",
+    "torch": "2.11.0+cu128",
+    "torchvision": "0.26.0+cu128",
+    "torchaudio": "2.11.1",
+    "transformers": "5.27.1",
+    "sentence_transformers": "6.3.0",
+    "av_pyav": "19.1.0",
+    "soundfile": "0.14.0",
+    "pillow": "13.0.0",
+    "sqlite_vec": "0.1.9",
+    "accelerate": "1.16.0",
+    "safetensors": "0.8.0"
+  },
+  "configurations_tested": {
+    "text_only_270m": {
+      "config_kwargs": {"vision_config": null, "audio_config": null},
+      "parameters": 271002624,
+      "devices_and_dtypes": ["cpu/float32", "cpu/bfloat16", "cuda/bfloat16"]
+    },
+    "full_multimodal_740m": {
+      "config_kwargs": {},
+      "parameters": 744370000,
+      "devices_and_dtypes": ["cpu/bfloat16", "cuda/bfloat16"],
+      "video_decoding": {
+        "backend": "PyAV (av 19.1.0)",
+        "sampling_fps": 1.0,
+        "max_frames": 8,
+        "reason": "torchvision 0.26 removed read_video and torchcodec is unavailable by default on Windows/Python 3.13"
+      }
+    }
+  },
+  "hardware": {
+    "os": "Windows 11",
+    "cpu": "Intel 14-core / 20-thread (Raptor Lake)",
+    "ram_usable_gb": 11.71,
+    "gpu": "NVIDIA GeForce RTX 3050 6GB Laptop GPU (6144 MiB VRAM, BF16 supported)"
+  }
+}

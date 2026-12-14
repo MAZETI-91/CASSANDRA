@@ -14,12 +14,14 @@ from __future__ import annotations
 import logging
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -134,6 +136,7 @@ class ChatPanel(QWidget):
     review_feedback_requested = Signal()
     monitoring_requested = Signal()
     memory_requested = Signal()
+    knowledge_requested = Signal()
     owner_confirm_requested = Signal()
 
     def __init__(
@@ -164,6 +167,8 @@ class ChatPanel(QWidget):
         self._turn_feedback_badges: dict[str, QLabel] = {}
         self._turn_feedback_buttons: dict[str, dict[str, QPushButton]] = {}
         self._turn_metadata: dict[str, dict[str, Optional[str]]] = {}
+        self._pending_image_paths: list[str] = []
+        self._external_search_active: bool = False
 
         self.setObjectName("chatPanel")
         self._build_ui()
@@ -199,6 +204,57 @@ class ChatPanel(QWidget):
         allow_input = self._startup_ready and not self._is_loading
         self._input_field.setEnabled(allow_input)
         self._send_button.setEnabled(allow_input)
+        if hasattr(self, "_attach_image_button"):
+            self._attach_image_button.setEnabled(allow_input)
+
+    def set_external_search_active(self, active: bool) -> None:
+        """Show/hide visible indicator pill when opt-in Exa External Search is active."""
+        self._external_search_active = bool(active)
+        if hasattr(self, "_external_web_badge"):
+            self._external_web_badge.setVisible(self._external_search_active)
+
+    def pending_image_paths(self) -> list[str]:
+        return list(self._pending_image_paths)
+
+    def attach_image_path(self, path: str) -> None:
+        p = Path(path)
+        if not p.is_file():
+            return
+        s = str(p)
+        if s not in self._pending_image_paths:
+            self._pending_image_paths = (self._pending_image_paths + [s])[-2:]
+        self._refresh_attached_images_bar()
+
+    def clear_pending_images(self) -> None:
+        self._pending_image_paths.clear()
+        self._refresh_attached_images_bar()
+
+    def consume_pending_images(self) -> list[str]:
+        imgs = list(self._pending_image_paths)
+        self._pending_image_paths.clear()
+        self._refresh_attached_images_bar()
+        return imgs
+
+    def _on_pick_image_clicked(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Lampirkan Gambar untuk Qwen3.5-4B Vision",
+            "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        for p in paths[:2]:
+            self.attach_image_path(p)
+
+    def _refresh_attached_images_bar(self) -> None:
+        if not hasattr(self, "_attached_images_frame"):
+            return
+        if not self._pending_image_paths:
+            self._attached_images_frame.setVisible(False)
+            self._attached_images_label.setText("")
+            return
+        names = ", ".join(Path(p).name for p in self._pending_image_paths)
+        self._attached_images_label.setText(f"Lampiran Vision ({len(self._pending_image_paths)}): {names}")
+        self._attached_images_frame.setVisible(True)
 
     @property
     def error_message(self) -> Optional[str]:
@@ -284,6 +340,14 @@ class ChatPanel(QWidget):
         self._status_label = QLabel(self._status_text, status_row)
         self._status_label.setObjectName("statusLabel")
         status_header.addWidget(self._status_label, 1)
+
+        self._external_web_badge = QLabel("Web Exa: AKTIF", status_row)
+        self._external_web_badge.setObjectName("externalWebBadge")
+        self._external_web_badge.setToolTip(
+            "Pencarian Web Eksternal (Exa) aktif atas izin pemilik. Query disanitasi tanpa memori personal."
+        )
+        self._external_web_badge.setVisible(False)
+        status_header.addWidget(self._external_web_badge)
 
         status_layout.addLayout(status_header)
 
@@ -378,12 +442,39 @@ class ChatPanel(QWidget):
         mem_notice_layout.addWidget(mem_manage_btn)
         root_layout.addWidget(self._memory_notice_frame)
 
+        # Attached image preview bar (hidden until user attaches an image for Qwen3.5-4B Vision)
+        self._attached_images_frame = QFrame(self)
+        self._attached_images_frame.setObjectName("memoryNoticeBar")
+        self._attached_images_frame.setVisible(False)
+        att_layout = QHBoxLayout(self._attached_images_frame)
+        att_layout.setContentsMargins(9, 4, 9, 4)
+        att_layout.setSpacing(6)
+        self._attached_images_label = QLabel("", self._attached_images_frame)
+        self._attached_images_label.setObjectName("memoryNoticeLabel")
+        self._attached_images_label.setWordWrap(True)
+        att_layout.addWidget(self._attached_images_label, 1)
+        clear_att_btn = QPushButton("Hapus", self._attached_images_frame)
+        clear_att_btn.setObjectName("footerActionButton")
+        clear_att_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_att_btn.clicked.connect(self.clear_pending_images)
+        att_layout.addWidget(clear_att_btn)
+        root_layout.addWidget(self._attached_images_frame)
+
         # Active local chat composer (Enter = send, Shift+Enter = newline)
         composer_frame = QFrame(self)
         composer_frame.setObjectName("composerFrame")
         composer_layout = QHBoxLayout(composer_frame)
         composer_layout.setContentsMargins(8, 6, 8, 6)
-        composer_layout.setSpacing(8)
+        composer_layout.setSpacing(6)
+
+        self._attach_image_button = QPushButton("+Img", composer_frame)
+        self._attach_image_button.setObjectName("footerActionButton")
+        self._attach_image_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._attach_image_button.setToolTip("Lampirkan gambar lokal untuk dianalisis Qwen3.5-4B Vision")
+        self._attach_image_button.clicked.connect(self._on_pick_image_clicked)
+        composer_layout.addWidget(
+            self._attach_image_button, 0, Qt.AlignmentFlag.AlignBottom
+        )
 
         self._input_field = _ChatInput(composer_frame)
         self._input_field.setToolTip("Enter untuk kirim · Shift+Enter untuk baris baru")
@@ -423,6 +514,15 @@ class ChatPanel(QWidget):
         )
         self._memory_button.clicked.connect(self.memory_requested.emit)
         footer_row.addWidget(self._memory_button)
+
+        self._knowledge_button = QPushButton("RAG", self)
+        self._knowledge_button.setObjectName("footerActionButton")
+        self._knowledge_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._knowledge_button.setToolTip(
+            "Kelola basis pengetahuan lokal (PDF/DOCX/Gambar/Video) dan pencarian web Exa (opt-in)"
+        )
+        self._knowledge_button.clicked.connect(self.knowledge_requested.emit)
+        footer_row.addWidget(self._knowledge_button)
 
         self._monitoring_button = QPushButton("Monitoring", self)
         self._monitoring_button.setObjectName("footerActionButton")
@@ -506,6 +606,15 @@ class ChatPanel(QWidget):
                 color: #CBD5E1;
                 font-size: 11px;
                 font-weight: 500;
+            }
+            QLabel#externalWebBadge {
+                background-color: rgba(14, 165, 233, 0.22);
+                color: #7DD3FC;
+                border: 1px solid rgba(56, 189, 248, 0.45);
+                border-radius: 6px;
+                padding: 1px 6px;
+                font-size: 9.5px;
+                font-weight: 600;
             }
             QProgressBar#loadingBar {
                 background-color: rgba(51, 65, 85, 0.7);
@@ -1033,6 +1142,8 @@ class ChatPanel(QWidget):
         self._memory_button.setEnabled(view.may_open_memory)
         self._review_feedback_button.setEnabled(view.may_open_memory)
         self._monitoring_button.setEnabled(view.may_administer)
+        if hasattr(self, "_knowledge_button"):
+            self._knowledge_button.setEnabled(view.may_administer)
 
     def switch_thread(
         self,
