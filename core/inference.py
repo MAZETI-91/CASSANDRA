@@ -1455,6 +1455,16 @@ class InferenceEngine:
                     response_scope=det_strategy.response_scope.value,
                     explicit_user_override=det_strategy.explicit_user_override,
                     people_learned=len(told.learned_ids or told.person_ids) if keep_message else 0,
+                    rag_route="personal_only",
+                    rag_used_external_web=False,
+                    rag_diagnostics={
+                        "route": "personal_only",
+                        "knowledge_mode": "PERSONAL_ONLY",
+                        "knowledge_intent": "personal_owner_recall",
+                        "source_classes": ["PERSONAL_MEMORY"],
+                        "evidence_found": True,
+                        "used_external_web": False,
+                    },
                 )
 
         # 1b. Priority 2 & 3 (M5.3.4 / M5.3.5): Persistent InteractionRuleEngine (Pre-Inference)
@@ -2311,19 +2321,71 @@ class InferenceEngine:
         if status_callback is not None:
             status_callback("CASSANDRA sedang menyusun respons...")
 
-        # Determine adaptive conversation strategy (M5.1) & retrieve relevant personal memories
+        # Determine adaptive conversation strategy (M5.1) & M6.7 knowledge domain classification
         strategy = self._decide_conversation_strategy(
             cleaned_message, history=history, may_ask=may_ask, talked_before=talked_before
         )
+        m67_decision: Optional[Any] = None
+        m67_known_names: list[str] = []
+        if self._rag_orchestrator is not None and hasattr(self._rag_orchestrator, "_collect_known_person_names"):
+            try:
+                m67_known_names = list(self._rag_orchestrator._collect_known_person_names())
+            except Exception:
+                m67_known_names = []
+        elif self._memory_retriever is not None and hasattr(self._memory_retriever, "manager"):
+            try:
+                long_store = getattr(self._memory_retriever.manager, "longitudinal", None)
+                if long_store is not None and hasattr(long_store, "list_people"):
+                    for p in long_store.list_people(limit=60):
+                        for nm in (
+                            getattr(p, "canonical_name", None),
+                            getattr(p, "preferred_reference", None),
+                            *(getattr(p, "aliases", ()) or ()),
+                        ):
+                            c_nm = str(nm or "").strip()
+                            if len(c_nm) >= 2 and c_nm not in m67_known_names:
+                                m67_known_names.append(c_nm)
+            except Exception:
+                pass
+        try:
+            from rag.knowledge_router import KnowledgeRetrievalMode, classify_knowledge_domain
+
+            m67_decision = classify_knowledge_domain(
+                cleaned_message,
+                known_person_names=m67_known_names,
+                has_history=bool(history),
+            )
+        except Exception:
+            m67_decision = None
+
+        # M6.7 Domain Independence:
+        # - PERSONAL_ONLY: preserve existing Personal Memory retrieval identically.
+        # - HYBRID_PERSONAL_AND_EXTERNAL: ALWAYS retrieve Personal Memory independently alongside Exa.
+        # - GENERAL_EXTERNAL / MODEL_KNOWLEDGE: skip unrelated Personal Memory injection so world
+        #   knowledge answers stay crisp and zero personal facts bleed into general replies.
+        if m67_decision is not None and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL":
+            should_retrieve_personal = True
+        elif m67_decision is not None and m67_decision.mode.value in ("GENERAL_EXTERNAL", "MODEL_KNOWLEDGE"):
+            should_retrieve_personal = False
+        else:
+            should_retrieve_personal = bool(strategy.memory_relevance_allowed)
+
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
         resolved_people_for_turn: Sequence[Any] = ()
         retrieval_trace: Optional[Any] = None
         turn_guidance = strategy.instruction_block
-        if self._memory_retriever is not None and strategy.memory_relevance_allowed:
+        if self._memory_retriever is not None and should_retrieve_personal:
             try:
+                mem_query = cleaned_message
+                if (
+                    m67_decision is not None
+                    and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL"
+                    and m67_decision.needs_personal_topic_derivation
+                ):
+                    mem_query = f"{cleaned_message} kuliah jurusan magang proyek"
                 retrieval = self._memory_retriever.retrieve(
-                    cleaned_message,
+                    mem_query,
                     request_id=request_id,
                     max_context_tokens=self._max_memory_context_tokens,
                     tokenizer=None,
@@ -2610,6 +2672,8 @@ class InferenceEngine:
                     cleaned_message,
                     user_attached_images=tuple(image_paths or ()),
                     status_callback=status_callback,
+                    history=history,
+                    known_person_names=m67_known_names,
                 )
                 if getattr(rag_res, "evidence_context_block", ""):
                     rag_context_block = rag_res.evidence_context_block
@@ -2728,7 +2792,16 @@ class InferenceEngine:
                 or getattr(rag_res, "used_video_frames", False)
             ):
                 if override != "concise":
-                    effective_max_new = max(effective_max_new, 320)
+                    k_intent = str(getattr(rag_res, "knowledge_intent", "") or "")
+                    if (
+                        getattr(rag_res, "knowledge_mode", "") == "GENERAL_EXTERNAL"
+                        and k_intent in ("current_public_figure", "live_market_weather")
+                        and override != "detailed"
+                    ):
+                        # M6.7 Section 7: Simple current fact -> concise answer with web evidence
+                        effective_max_new = min(max(effective_max_new, 140), 192)
+                    else:
+                        effective_max_new = max(effective_max_new, 320)
                     effective_temp = min(effective_temp, 0.35)
 
         # Attach actual local/retrieved images to the final user turn when Qwen3.5-4B Vision is active
@@ -3033,6 +3106,26 @@ class InferenceEngine:
                 "provider_call_completed": provider_call_completed,
                 "provider_error_code": provider_error_code,
                 "evidence_count": evidence_count,
+                "knowledge_mode": (
+                    getattr(rag_res, "knowledge_mode", None)
+                    if rag_res is not None
+                    else (m67_decision.mode.value if m67_decision is not None else "PERSONAL_ONLY")
+                ),
+                "knowledge_intent": (
+                    getattr(rag_res, "knowledge_intent", "")
+                    if rag_res is not None
+                    else (m67_decision.intent_type if m67_decision is not None else "")
+                ),
+                "source_classes": list(
+                    getattr(rag_res, "source_classes", ())
+                    if rag_res is not None and getattr(rag_res, "source_classes", ())
+                    else (
+                        ["PERSONAL_MEMORY"]
+                        if retrieved_memory_ids
+                        else ["MODEL_KNOWLEDGE"]
+                    )
+                ),
+                "evidence_sufficiency": getattr(rag_res, "evidence_sufficiency", None) if rag_res is not None else None,
             }
             logger.info(
                 "EXA_TURN_DIAGNOSTICS %s",
