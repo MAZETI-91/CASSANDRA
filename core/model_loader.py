@@ -64,6 +64,7 @@ class SwitchResult:
     loaded_now: bool
     message: str
     error: Optional[str] = None
+    telemetry: Optional[dict[str, Any]] = None
 
 
 @dataclass(frozen=True)

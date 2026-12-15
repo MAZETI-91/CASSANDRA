@@ -28,8 +28,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
-from core.gguf_inspector import GGUFInspectError, GGUFMetadata, inspect_gguf_metadata
-from core.model_loader import ModelLoaderError
+from core.gguf_inspector import (
+    GGUFInspectError,
+    GGUFMetadata,
+    compute_file_sha256,
+    inspect_gguf_metadata,
+)
+from core.model_loader import ModelLoaderError, _measure_windows_ram_mb
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +89,8 @@ class LlamaServerConfig:
     port: int = 12345
     n_gpu_layers: int = 99
     context_length: int = 4096
+    batch_size: Optional[int] = None
+    ubatch_size: Optional[int] = None
     parallel_slots: int = 1
     jinja: bool = True
     reasoning_mode: Optional[str] = "off"
@@ -91,6 +98,7 @@ class LlamaServerConfig:
     spec_type: Optional[str] = "none"
     cache_ram_mib: Optional[int] = 512
     flash_attn: Optional[str] = "auto"
+    lazy_mode: Optional[str] = None
     no_webui: bool = True
     no_mmproj: bool = True
     mmproj_path: Optional[str] = None
@@ -98,10 +106,12 @@ class LlamaServerConfig:
     mmproj_offload: bool = True
     image_max_tokens: Optional[int] = 512
     image_min_tokens: Optional[int] = None
+    strict_mmproj: bool = False
     log_verbosity: int = 4
     startup_timeout_s: float = 90.0
     shutdown_timeout_s: float = 10.0
     health_poll_interval_s: float = 0.25
+    startup_min_free_ram_mb: float = 180.0
     extra_args: tuple[str, ...] = ()
 
     @classmethod
@@ -118,6 +128,12 @@ class LlamaServerConfig:
             port=int(lc.get("port", cls.port)),
             n_gpu_layers=int(lc.get("n_gpu_layers", cls.n_gpu_layers)),
             context_length=int(lc.get("context_length", cls.context_length)),
+            batch_size=(
+                int(lc["batch_size"]) if lc.get("batch_size") is not None else cls.batch_size
+            ),
+            ubatch_size=(
+                int(lc["ubatch_size"]) if lc.get("ubatch_size") is not None else cls.ubatch_size
+            ),
             parallel_slots=max(1, int(lc.get("parallel_slots", cls.parallel_slots))),
             jinja=bool(lc.get("jinja", cls.jinja)),
             reasoning_mode=lc.get("reasoning_mode", cls.reasoning_mode),
@@ -129,6 +145,7 @@ class LlamaServerConfig:
                 else cls.cache_ram_mib
             ),
             flash_attn=lc.get("flash_attn", cls.flash_attn),
+            lazy_mode=lc.get("lazy_mode", cls.lazy_mode),
             no_webui=bool(lc.get("no_webui", cls.no_webui)),
             no_mmproj=bool(lc.get("no_mmproj", cls.no_mmproj)),
             mmproj_path=(
@@ -152,11 +169,15 @@ class LlamaServerConfig:
                 if lc.get("image_min_tokens") is not None
                 else cls.image_min_tokens
             ),
+            strict_mmproj=bool(lc.get("strict_mmproj", cls.strict_mmproj)),
             log_verbosity=int(lc.get("log_verbosity", cls.log_verbosity)),
             startup_timeout_s=float(lc.get("startup_timeout_s", cls.startup_timeout_s)),
             shutdown_timeout_s=float(lc.get("shutdown_timeout_s", cls.shutdown_timeout_s)),
             health_poll_interval_s=float(
                 lc.get("health_poll_interval_s", cls.health_poll_interval_s)
+            ),
+            startup_min_free_ram_mb=float(
+                lc.get("startup_min_free_ram_mb", cls.startup_min_free_ram_mb)
             ),
             extra_args=tuple(str(x) for x in (lc.get("extra_args") or ())),
         )
@@ -251,6 +272,7 @@ class LlamaServerManager:
         self._reader_thread: Optional[threading.Thread] = None
         self._started_at: Optional[float] = None
         self._last_startup_ms: Optional[float] = None
+        self._sha256_cache: dict[tuple[str, int, int], str] = {}
 
         atexit.register(_cleanup_weak_manager, weakref.ref(self))
 
@@ -424,6 +446,10 @@ class LlamaServerManager:
             "-np",
             str(max(1, int(self._config.parallel_slots))),
         ]
+        if self._config.batch_size is not None and int(self._config.batch_size) > 0:
+            args.extend(["-b", str(int(self._config.batch_size))])
+        if self._config.ubatch_size is not None and int(self._config.ubatch_size) > 0:
+            args.extend(["-ub", str(int(self._config.ubatch_size))])
         if self._config.jinja:
             args.append("--jinja")
         if alias:
@@ -438,6 +464,8 @@ class LlamaServerManager:
             args.extend(["-cram", str(int(self._config.cache_ram_mib))])
         if self._config.flash_attn:
             args.extend(["-fa", str(self._config.flash_attn)])
+        if self._config.lazy_mode:
+            args.extend(["--lazy-mode", str(self._config.lazy_mode)])
         if self._config.no_webui:
             args.append("--no-webui")
         if not disable_mmproj and raw_mmproj:
@@ -524,6 +552,16 @@ class LlamaServerManager:
         joined = "\n".join(self.recent_log_lines(60)).lower()
         return any(pat in joined for pat in _VRAM_OOM_PATTERNS)
 
+    def _get_cached_sha256(self, file_path: Path) -> str:
+        st = file_path.stat()
+        key = (str(file_path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+        cached = self._sha256_cache.get(key)
+        if cached is not None:
+            return cached
+        digest = compute_file_sha256(file_path)
+        self._sha256_cache[key] = digest
+        return digest
+
     def start(
         self,
         *,
@@ -537,7 +575,7 @@ class LlamaServerManager:
         no_mmproj: Optional[bool] = None,
         mmproj_offload: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Start the local llama-server (or reuse healthy owned instance for same model)."""
+        """Start the local llama-server (or reuse healthy owned instance for identical profile)."""
         with self._lock:
             resolved_model = self.resolve_path(model_path or self._config.model_path)
             resolved_binary = self.resolve_path(self._config.binary_path)
@@ -551,20 +589,42 @@ class LlamaServerManager:
                 if expected_sha256 is not None
                 else self._config.expected_sha256
             )
+            effective_alias = (model_alias or self._config.model_alias or "qwen35-4b-q4-k-m").strip()
+            disable_mmproj_pre = self._config.no_mmproj if no_mmproj is None else bool(no_mmproj)
+            raw_mmproj_pre = mmproj_path if mmproj_path is not None else self._config.mmproj_path
+            resolved_mmproj_pre = (
+                self.resolve_path(raw_mmproj_pre)
+                if (not disable_mmproj_pre and raw_mmproj_pre)
+                else None
+            )
+            planned_args_pre = tuple(
+                self.build_launch_args(
+                    model_path=resolved_model,
+                    model_alias=effective_alias,
+                    context_length=context_length,
+                    n_gpu_layers=n_gpu_layers,
+                    mmproj_path=resolved_mmproj_pre,
+                    no_mmproj=disable_mmproj_pre,
+                    mmproj_offload=mmproj_offload,
+                )
+            )
 
-            # Reuse running CASSANDRA-owned server if already healthy for the same model
+            # Reuse running CASSANDRA-owned server ONLY when model, alias, vision mode, and flags match
             if (
                 self._process is not None
                 and self._process.poll() is None
                 and self._active_model_path is not None
                 and self._active_model_path.resolve() == resolved_model.resolve()
+                and self._active_model_alias == effective_alias
+                and self._active_launch_args == planned_args_pre
             ):
                 ok, reason = self.check_health(timeout_s=2.0)
                 if ok:
                     logger.info(
-                        "Reusing healthy CASSANDRA llama-server (pid=%s, port=%d).",
+                        "Reusing healthy CASSANDRA llama-server (pid=%s, port=%d, alias=%s).",
                         getattr(self._process, "pid", None),
                         self._port,
+                        effective_alias,
                     )
                     return self.status_summary()
                 logger.warning(
@@ -572,7 +632,7 @@ class LlamaServerManager:
                 )
                 self.stop()
             elif self._process is not None:
-                # Owned server is dead or serving a different model -> stop cleanly first
+                # Owned server is dead or serving a different model/profile -> stop cleanly first
                 self.stop()
 
             # Verify binary & model paths exist (unless mocked popen_factory is injected for unit tests)
@@ -586,12 +646,13 @@ class LlamaServerManager:
                     self._last_error = msg
                     raise LlamaServerStartupError(msg)
 
-            # Verify GGUF metadata/architecture (and optional SHA-256) before spawning
+            # Verify GGUF metadata/architecture (and cached SHA-256 when expected_sha256 is set)
             if self._verify_gguf_header and resolved_model.is_file():
                 try:
+                    use_custom_inspector = self._gguf_inspector is not inspect_gguf_metadata
                     meta = self._gguf_inspector(
                         resolved_model,
-                        compute_sha256=bool(want_sha),
+                        compute_sha256=bool(want_sha) if use_custom_inspector else False,
                     )
                     self._last_gguf_metadata = meta
                 except GGUFInspectError as exc:
@@ -606,12 +667,18 @@ class LlamaServerManager:
                     )
                     self._last_error = msg
                     raise LlamaServerStartupError(msg)
-                if want_sha and (meta.sha256 or "").lower() != want_sha.lower():
-                    msg = (
-                        f"SHA-256 file GGUF tidak cocok untuk '{resolved_model.name}'."
+                if want_sha:
+                    actual_sha = (
+                        meta.sha256
+                        if meta.sha256
+                        else self._get_cached_sha256(resolved_model)
                     )
-                    self._last_error = msg
-                    raise LlamaServerStartupError(msg)
+                    if actual_sha.lower() != want_sha.lower():
+                        msg = (
+                            f"SHA-256 file GGUF tidak cocok untuk '{resolved_model.name}'."
+                        )
+                        self._last_error = msg
+                        raise LlamaServerStartupError(msg)
 
             # Never kill an external process already using the configured port
             if self._port_probe(self._host, self._port):
@@ -628,8 +695,8 @@ class LlamaServerManager:
                 self.probe_version()
 
             # Resolve optional multimodal vision projector (mmproj) cleanly
-            disable_mmproj = self._config.no_mmproj if no_mmproj is None else bool(no_mmproj)
-            raw_mmproj = mmproj_path if mmproj_path is not None else self._config.mmproj_path
+            disable_mmproj = disable_mmproj_pre
+            raw_mmproj = raw_mmproj_pre
             resolved_mmproj: Optional[Path] = None
             if not disable_mmproj and raw_mmproj:
                 cand_mmproj = self.resolve_path(raw_mmproj)
@@ -641,19 +708,33 @@ class LlamaServerManager:
                         and self._config.mmproj_sha256
                     ):
                         try:
-                            from core.gguf_inspector import compute_file_sha256
-
-                            actual_mm_sha = compute_file_sha256(cand_mmproj)
+                            actual_mm_sha = self._get_cached_sha256(cand_mmproj)
                             if actual_mm_sha.lower() != self._config.mmproj_sha256.lower():
+                                if self._config.strict_mmproj:
+                                    msg = (
+                                        f"SHA-256 projector multimodal '{cand_mmproj.name}' tidak cocok "
+                                        "dengan checksum terverifikasi profil Vision."
+                                    )
+                                    self._last_error = msg
+                                    raise LlamaServerStartupError(msg)
                                 logger.warning(
                                     "mmproj SHA-256 mismatch for '%s'; falling back to text-only (--no-mmproj).",
                                     cand_mmproj.name,
                                 )
                                 resolved_mmproj = None
                                 disable_mmproj = True
+                        except LlamaServerStartupError:
+                            raise
                         except Exception as exc:
                             logger.warning("Could not verify mmproj SHA-256 (%s); continuing.", exc)
                 else:
+                    if self._config.strict_mmproj:
+                        msg = (
+                            f"File multimodal projector tidak ditemukan di '{cand_mmproj}'. "
+                            "Profil Vision memerlukan file mmproj yang valid."
+                        )
+                        self._last_error = msg
+                        raise LlamaServerStartupError(msg)
                     logger.warning(
                         "Configured mmproj not found at '%s'; starting text-only (--no-mmproj).",
                         cand_mmproj,
@@ -662,7 +743,7 @@ class LlamaServerManager:
 
             launch_args = self.build_launch_args(
                 model_path=resolved_model,
-                model_alias=model_alias,
+                model_alias=effective_alias,
                 context_length=context_length,
                 n_gpu_layers=n_gpu_layers,
                 mmproj_path=resolved_mmproj,
@@ -759,6 +840,22 @@ class LlamaServerManager:
                     self._last_error = msg
                     raise LlamaServerStartupError(msg)
 
+                # Live host RAM safety floor during real subprocess loading (prevents Windows freeze/OOM)
+                if self._popen_factory is None and self._config.startup_min_free_ram_mb > 0:
+                    _, ram_avail_now, _ = _measure_windows_ram_mb()
+                    if (
+                        ram_avail_now is not None
+                        and ram_avail_now < float(self._config.startup_min_free_ram_mb)
+                    ):
+                        self.stop()
+                        msg = (
+                            f"Pemuatan '{effective_alias}' dibatalkan otomatis demi keamanan: "
+                            f"RAM bebas turun ke {ram_avail_now:.0f} MiB "
+                            f"(< batas aman {self._config.startup_min_free_ram_mb:.0f} MiB)."
+                        )
+                        self._last_error = msg
+                        raise LlamaServerStartupError(msg)
+
                 ok, reason = self.check_health(timeout_s=min(2.0, max(0.2, deadline - time.monotonic())))
                 if ok:
                     self._last_startup_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -838,6 +935,11 @@ class LlamaServerManager:
                     "Stopped CASSANDRA llama-server (pid=%s).",
                     getattr(proc, "pid", None),
                 )
+                # Wait briefly for loopback port to release cleanly before another profile starts
+                if self._popen_factory is None:
+                    port_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < port_deadline and self._port_probe(self._host, self._port):
+                        time.sleep(0.1)
             return True
 
     def status_summary(self) -> dict[str, Any]:

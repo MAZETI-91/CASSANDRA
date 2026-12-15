@@ -336,10 +336,12 @@ class QwenVisionService:
         cancel_event: Optional[threading.Event] = None,
         system_prompt: Optional[str] = None,
     ) -> VisionAnalysisResult:
-        """Analyze one image using Qwen3.5-4B Vision through the shared priority GPU gate."""
+        """Analyze one image using the active local Vision model through the shared priority GPU gate."""
+        active_id = getattr(self._backend, "active_model_id", "qwen35-4b-q4-k-m")
         if not self.is_vision_configured:
             raise VisionUnavailableError(
-                "Mode vision Qwen3.5-4B belum aktif (mmproj tidak terkonfigurasi atau tidak ditemukan)."
+                f"Mode vision belum aktif pada model aktif '{active_id}' "
+                "(profil Text-Only atau mmproj tidak tersedia)."
             )
 
         encoded = encode_image_to_data_url(
@@ -383,7 +385,7 @@ class QwenVisionService:
             except BackendError:
                 raise
             except Exception as exc:
-                raise BackendError(f"Analisis visual Qwen3.5-4B gagal: {exc}") from exc
+                raise BackendError(f"Analisis visual lokal ({active_id}) gagal: {exc}") from exc
 
         return VisionAnalysisResult(
             description=(resp.content or "").strip(),

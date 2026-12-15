@@ -47,10 +47,19 @@ data/memory/
 data/rag_secrets.json
 data/rag_assets/
 data/rag_external_cache/
+data/runtime_model_pref.json
+data/runtime_pids.json
+data/monitor_logs/
 data/knowledge/*
 !data/knowledge/.gitkeep
 experiments/embeddinggemma2/.venv_eg2/
 experiments/embeddinggemma2/models/
+
+# Tauri & Frontend build outputs
+apps/*/node_modules/
+apps/*/dist/
+apps/*/src-tauri/target/
+apps/*/src-tauri/gen/
 
 # Logs & OS artifacts
 *.log

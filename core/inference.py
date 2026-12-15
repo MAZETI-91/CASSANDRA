@@ -39,6 +39,11 @@ from core.model_loader import (
     measure_memory_snapshot,
 )
 from core.model_monitor import ModelMonitor
+from core.model_profiles import (
+    ModelProfile,
+    ModelProfileCatalog,
+    check_profile_artifacts,
+)
 from core.model_registry import (
     ModelRegistry,
     ModelVersion,
@@ -407,6 +412,7 @@ class InferenceEngine:
         deep_max_new_tokens: int = 448,
         rag_orchestrator: Optional[Any] = None,
         gpu_gate: Optional[Any] = None,
+        profile_catalog: Optional[ModelProfileCatalog] = None,
     ) -> None:
         self._loader = model_loader
         self._transformers_backend = TransformersBackend(model_loader)
@@ -461,6 +467,7 @@ class InferenceEngine:
         self._inference_lock = threading.Lock()
         self._rag_orchestrator = rag_orchestrator
         self._gpu_gate = gpu_gate
+        self._profile_catalog = profile_catalog
 
     def attach_rag_orchestrator(
         self,
@@ -533,6 +540,7 @@ class InferenceEngine:
         registry: Optional[ModelRegistry] = None,
         fallback_version: Optional[ModelVersion] = None,
         tool_orchestrator: Optional[ToolOrchestrator] = None,
+        profile_catalog: Optional[ModelProfileCatalog] = None,
     ) -> "InferenceEngine":
         """Create an InferenceEngine configured from app_config.json."""
         cfg = config or {}
@@ -579,6 +587,7 @@ class InferenceEngine:
             presence_penalty=float(inf_cfg.get("presence_penalty", 0.0)),
             enable_thinking=bool(model_cfg.get("enable_thinking", False)),
             deep_max_new_tokens=int(conv_cfg.get("deep_max_new_tokens", 448)),
+            profile_catalog=profile_catalog,
         )
 
     @property
@@ -606,6 +615,23 @@ class InferenceEngine:
     @property
     def active_model_id(self) -> str:
         return str(self.active_backend.active_model_id)
+
+    @property
+    def profile_catalog(self) -> Optional[ModelProfileCatalog]:
+        return self._profile_catalog
+
+    @property
+    def active_profile(self) -> Optional[ModelProfile]:
+        if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
+            prof = getattr(self._llama_backend, "active_profile", None)
+            if prof is not None:
+                return prof
+        if self._profile_catalog is not None:
+            return self._profile_catalog.get_profile(self.active_model_id)
+        return None
+
+    def attach_profile_catalog(self, catalog: Optional[ModelProfileCatalog]) -> None:
+        self._profile_catalog = catalog
 
     @property
     def tool_orchestrator(self) -> Optional[ToolOrchestrator]:
@@ -639,14 +665,22 @@ class InferenceEngine:
                 raise ModelLoaderError(
                     "Backend llama.cpp belum diinisialisasi untuk model GGUF."
                 )
-            self._llama_backend.configure_model(
-                model_id=version.model_id,
-                base_model=version.base_model,
-                model_path=version.model_path or self._llama_backend.server_manager.config.model_path,
-                quantization=version.quantization or "Q4_K_M",
-                model_sha256=version.model_sha256,
-                context_length=version.context_length,
+            matched_profile = (
+                self._profile_catalog.get_profile(version.model_id)
+                if self._profile_catalog is not None
+                else None
             )
+            if matched_profile is not None:
+                self._llama_backend.apply_profile(matched_profile)
+            else:
+                self._llama_backend.configure_model(
+                    model_id=version.model_id,
+                    base_model=version.base_model,
+                    model_path=version.model_path or self._llama_backend.server_manager.config.model_path,
+                    quantization=version.quantization or "Q4_K_M",
+                    model_sha256=version.model_sha256,
+                    context_length=version.context_length,
+                )
             self._active_backend_name = "llama.cpp"
         else:
             self._loader.configure_version(
@@ -695,16 +729,43 @@ class InferenceEngine:
         fallback_version: Optional[ModelVersion] = None,
         *,
         load_now: bool = True,
+        status_callback: Optional[Callable[[str], None]] = None,
     ) -> SwitchResult:
-        """Safely switch across Transformers and llama.cpp backends (single-model guard).
+        """Safely switch across backends and llama.cpp model profiles (single-model guard).
 
-        Guarantees the previous backend is completely unloaded/stopped BEFORE starting
-        the target backend, and automatically falls back to a stable model on failure.
+        Guarantees the previous server/model is completely stopped and GPU VRAM released
+        BEFORE running target preflight guards and starting the target profile, and
+        automatically restores the previous stable profile (or Qwen Production) on failure.
         """
+        def _emit(msg: str) -> None:
+            if callable(status_callback):
+                try:
+                    status_callback(msg)
+                except Exception:
+                    pass
+
         with self._inference_lock:
+            t_switch_start = time.perf_counter()
             prev_id = self.active_model_id
             prev_backend_name = self._active_backend_name
             was_loaded = self.is_model_loaded
+            prev_llama_profile: Optional[ModelProfile] = (
+                self._llama_backend.active_profile
+                if self._llama_backend is not None
+                else None
+            )
+            prev_llama_spec = (
+                (
+                    self._llama_backend.active_model_id,
+                    self._llama_backend.base_model,
+                    self._llama_backend._model_path,
+                    self._llama_backend.quantization,
+                    self._llama_backend.model_sha256,
+                    self._llama_backend._context_length,
+                )
+                if self._llama_backend is not None
+                else None
+            )
             prev_transformers_spec = (
                 self._loader.active_model_id,
                 self._loader.model_id,
@@ -731,6 +792,11 @@ class InferenceEngine:
                 )
 
             target_backend_name = (target_version.runtime_backend or "transformers").strip().lower()
+            target_profile: Optional[ModelProfile] = (
+                self._profile_catalog.get_profile(target_version.model_id)
+                if self._profile_catalog is not None
+                else None
+            )
             fb = fallback_version or self._fallback_version
 
             # Fast path: pure Transformers -> Transformers switch (preserves exact M4 behavior)
@@ -754,7 +820,7 @@ class InferenceEngine:
                     load_now=load_now,
                 )
 
-            # No-op if exact target is already active and loaded
+            # No-op if exact target profile is already active and loaded
             if (
                 target_version.model_id == prev_id
                 and target_backend_name == prev_backend_name
@@ -769,20 +835,57 @@ class InferenceEngine:
                     message=f"Model '{prev_id}' sudah aktif.",
                 )
 
+            # Pre-check artifact existence BEFORE stopping active model (real subprocesses only)
+            if (
+                target_backend_name == "llama.cpp"
+                and target_profile is not None
+                and self._llama_backend is not None
+                and getattr(self._llama_backend.server_manager, "_popen_factory", None) is None
+            ):
+                art_ok, art_msg = check_profile_artifacts(
+                    target_profile,
+                    project_root=self._llama_backend.server_manager._project_root,
+                )
+                if not art_ok:
+                    return SwitchResult(
+                        success=False,
+                        active_model_id=prev_id,
+                        previous_model_id=prev_id,
+                        fell_back=False,
+                        loaded_now=was_loaded,
+                        message=f"Artefak '{target_profile.display_name}' tidak tersedia atau tidak cocok.",
+                        error=art_msg,
+                    )
+
             # 1. Always stop/unload BOTH backends FIRST so two models NEVER coexist in RAM/VRAM
+            _emit(f"Menghentikan model aktif ({prev_id}) dan membebaskan VRAM...")
+            post_unload_snap = None
             if self._llama_backend is not None and (
                 self._llama_backend.is_loaded
                 or self._llama_backend.server_manager.is_process_alive
             ):
-                self._llama_backend.unload()
+                post_unload_snap = self._llama_backend.unload()
             if self._transformers_backend.is_loaded or getattr(self._loader, "_model", None) is not None:
                 self._transformers_backend.unload()
+            self._drop_prompt_cache = True
 
-            # 2. Configure & load target backend
+            # 2. Measure post-shutdown RAM/VRAM & run target preflight guard before launch
+            preflight_dict: Optional[dict[str, Any]] = None
             try:
                 self.configure_active_version(target_version)
                 if load_now:
                     if self._active_backend_name == "llama.cpp" and self._llama_backend is not None:
+                        _emit(f"Memeriksa ketersediaan RAM/VRAM untuk {target_version.display_name}...")
+                        pf = self._llama_backend.run_preflight_check(target_profile)
+                        preflight_dict = pf.to_dict()
+                        if not pf.ok:
+                            reason_full = (
+                                f"{pf.blocking_reason} {pf.recovery_hint}"
+                                if pf.recovery_hint
+                                else (pf.blocking_reason or "RAM/VRAM tidak mencukupi.")
+                            )
+                            raise ModelOOMError(reason_full)
+                        _emit(f"Memuat {target_version.display_name}...")
                         self._llama_backend.load()
                         if self._registry is not None:
                             try:
@@ -799,23 +902,49 @@ class InferenceEngine:
                         if headroom_err is not None:
                             raise ModelOOMError(headroom_err)
                         self._transformers_backend.load()
+
+                post_load_snap = (
+                    self._llama_backend._memory_probe()
+                    if self._active_backend_name == "llama.cpp" and self._llama_backend is not None
+                    else None
+                )
+                elapsed_ms = round((time.perf_counter() - t_switch_start) * 1000.0, 2)
                 return SwitchResult(
                     success=True,
                     active_model_id=self.active_model_id,
                     previous_model_id=prev_id,
                     fell_back=False,
                     loaded_now=self.is_model_loaded,
-                    message=f"Berhasil beralih ke model '{self.active_model_id}' ({self._active_backend_name}).",
+                    message=f"Berhasil beralih ke '{target_version.display_name}' ({self._active_backend_name}).",
+                    telemetry={
+                        "switch_latency_ms": elapsed_ms,
+                        "post_unload_ram_avail_mb": (
+                            post_unload_snap.ram_available_mb if post_unload_snap else None
+                        ),
+                        "post_unload_vram_free_mb": (
+                            post_unload_snap.vram_free_mb if post_unload_snap else None
+                        ),
+                        "post_load_ram_avail_mb": (
+                            post_load_snap.ram_available_mb if post_load_snap else None
+                        ),
+                        "post_load_vram_used_mb": (
+                            post_load_snap.vram_allocated_mb if post_load_snap else None
+                        ),
+                        "post_load_vram_free_mb": (
+                            post_load_snap.vram_free_mb if post_load_snap else None
+                        ),
+                        "preflight": preflight_dict,
+                    },
                 )
             except Exception as exc:
                 err_msg = str(exc)
                 logger.warning(
-                    "Cross-backend switch to '%s' (%s) failed: %s; rolling back safely.",
+                    "Model switch to '%s' (%s) failed: %s; rolling back safely.",
                     target_version.model_id,
                     target_backend_name,
                     err_msg,
                 )
-                # Ensure failed backend is fully stopped/unloaded (without needlessly importing torch)
+                # Ensure ONLY the attempted failed backend is completely stopped
                 if self._llama_backend is not None and (
                     self._llama_backend.is_loaded
                     or self._llama_backend.server_manager.is_process_alive
@@ -827,7 +956,57 @@ class InferenceEngine:
                 ):
                     self._transformers_backend.unload()
 
-                # Restore explicit configured fallback or previous active backend without silently re-activating legacy models
+                fail_telemetry = {
+                    "switch_latency_ms": round((time.perf_counter() - t_switch_start) * 1000.0, 2),
+                    "post_unload_ram_avail_mb": (
+                        post_unload_snap.ram_available_mb if post_unload_snap else None
+                    ),
+                    "post_unload_vram_free_mb": (
+                        post_unload_snap.vram_free_mb if post_unload_snap else None
+                    ),
+                    "preflight": preflight_dict,
+                }
+
+                # 3a. Restore previous llama.cpp profile (or Production Qwen3.5-4B) when safe
+                restore_llama_profile: Optional[ModelProfile] = None
+                if prev_backend_name == "llama.cpp" and self._llama_backend is not None:
+                    if prev_llama_profile is not None and prev_llama_profile.model_id != target_version.model_id:
+                        restore_llama_profile = prev_llama_profile
+                    elif self._profile_catalog is not None and (
+                        self._profile_catalog.production_profile.model_id != target_version.model_id
+                    ):
+                        restore_llama_profile = self._profile_catalog.production_profile
+
+                if restore_llama_profile is not None and self._llama_backend is not None:
+                    _emit(f"Memulihkan model stabil '{restore_llama_profile.display_name}'...")
+                    self._llama_backend.apply_profile(restore_llama_profile)
+                    self._active_backend_name = "llama.cpp"
+                    restored_loaded = False
+                    if was_loaded and load_now:
+                        try:
+                            self._llama_backend.load()
+                            restored_loaded = self.is_model_loaded
+                        except Exception as fb_exc:
+                            logger.warning(
+                                "Could not eagerly reload restored llama.cpp profile '%s': %s",
+                                restore_llama_profile.model_id,
+                                fb_exc,
+                            )
+                    return SwitchResult(
+                        success=False,
+                        active_model_id=self.active_model_id,
+                        previous_model_id=prev_id,
+                        fell_back=True,
+                        loaded_now=restored_loaded,
+                        message=(
+                            f"Gagal memuat '{target_version.display_name}'. "
+                            f"Dipulihkan ke '{restore_llama_profile.display_name}'."
+                        ),
+                        error=err_msg,
+                        telemetry=fail_telemetry,
+                    )
+
+                # 3b. Restore explicit configured Transformers fallback or previous Transformers model
                 if fb is not None and (fb.runtime_backend or "transformers").strip().lower() == "transformers":
                     self.configure_active_version(fb)
                     if was_loaded and load_now:
@@ -850,6 +1029,7 @@ class InferenceEngine:
                             f"Kembali otomatis ke model stabil '{self.active_model_id}'."
                         ),
                         error=err_msg,
+                        telemetry=fail_telemetry,
                     )
 
                 if prev_backend_name == "transformers":
@@ -880,10 +1060,21 @@ class InferenceEngine:
                             f"Kembali otomatis ke model stabil '{self.active_model_id}'."
                         ),
                         error=err_msg,
+                        telemetry=fail_telemetry,
                     )
 
-                # Single-model llama.cpp mode with no fallback configured: remain on llama.cpp and surface error cleanly
-                self._active_backend_name = "llama.cpp"
+                # 3c. Restore raw previous llama_spec if no ModelProfileCatalog was attached
+                if prev_backend_name == "llama.cpp" and prev_llama_spec is not None and self._llama_backend is not None:
+                    self._llama_backend.configure_model(
+                        model_id=prev_llama_spec[0],
+                        base_model=prev_llama_spec[1],
+                        model_path=prev_llama_spec[2],
+                        quantization=prev_llama_spec[3],
+                        model_sha256=prev_llama_spec[4],
+                        context_length=prev_llama_spec[5],
+                    )
+                    self._active_backend_name = "llama.cpp"
+
                 return SwitchResult(
                     success=False,
                     active_model_id=self.active_model_id,
@@ -892,6 +1083,7 @@ class InferenceEngine:
                     loaded_now=False,
                     message=f"Gagal memuat '{target_version.model_id}' pada backend llama.cpp.",
                     error=err_msg,
+                    telemetry=fail_telemetry,
                 )
 
     @property
@@ -2804,9 +2996,29 @@ class InferenceEngine:
                         effective_max_new = max(effective_max_new, 320)
                     effective_temp = min(effective_temp, 0.35)
 
-        # Attach actual local/retrieved images to the final user turn when Qwen3.5-4B Vision is active
+        # Attach actual local/retrieved images to the final user turn when Vision is active
         payload_messages: list[dict[str, Any]] = [dict(m) for m in built.messages]
         attached_visual_count = 0
+        if image_paths:
+            srv_mgr = getattr(llama, "server_manager", None)
+            srv_cfg = getattr(srv_mgr, "config", None) if srv_mgr is not None else None
+            vision_allowed = bool(
+                (srv_mgr is not None and getattr(srv_mgr, "vision_enabled", False))
+                or (
+                    srv_cfg is not None
+                    and not getattr(srv_cfg, "no_mmproj", True)
+                    and bool(getattr(srv_cfg, "mmproj_path", None))
+                )
+            )
+            if not vision_allowed:
+                active_prof = self.active_profile
+                prof_label = active_prof.display_name if active_prof is not None else active_model_id
+                raise InferenceError(
+                    f"Mode Vision tidak aktif pada profil '{prof_label}' (Text-Only). "
+                    "Buka menu Monitoring / Model Switcher lalu pilih 'Gemma 4 E4B — Experimental / Vision' "
+                    "atau kembali ke 'Qwen3.5-4B — Production' untuk mengirim gambar."
+                )
+
         if rag_attach_images and payload_messages and payload_messages[-1].get("role") == "user":
             vision_ready = bool(getattr(llama.server_manager, "vision_enabled", False))
             if vision_ready:

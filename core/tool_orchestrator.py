@@ -31,6 +31,56 @@ from core.backends.base_backend import (
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS: int = 3
+DEFAULT_MAX_TOOL_RESULT_CHARS: int = 2800
+
+
+def _bound_tool_payload(raw_result: Any, *, max_chars: int = DEFAULT_MAX_TOOL_RESULT_CHARS) -> str:
+    """Serialize a tool result and compact oversized lists/strings to protect 4096-token contexts."""
+    if isinstance(raw_result, str):
+        serialized = raw_result
+    else:
+        serialized = json.dumps(raw_result, ensure_ascii=False)
+    if len(serialized) <= max_chars:
+        return serialized
+
+    if isinstance(raw_result, dict):
+        compact = dict(raw_result)
+        for list_key in ("results", "pages", "items"):
+            entries = compact.get(list_key)
+            if not isinstance(entries, list):
+                continue
+            trimmed_entries: list[Any] = []
+            for item in entries[:4]:
+                if isinstance(item, dict):
+                    c_item = dict(item)
+                    for txt_key in ("text", "snippet", "content", "summary"):
+                        if isinstance(c_item.get(txt_key), str) and len(c_item[txt_key]) > 320:
+                            c_item[txt_key] = c_item[txt_key][:320].rstrip() + "..."
+                    hl = c_item.get("highlights")
+                    if isinstance(hl, list):
+                        c_item["highlights"] = [
+                            (str(h)[:220].rstrip() + "...") if len(str(h)) > 220 else str(h)
+                            for h in hl[:2]
+                        ]
+                    trimmed_entries.append(c_item)
+                else:
+                    trimmed_entries.append(item)
+            compact[list_key] = trimmed_entries
+        compact["payload_compacted"] = True
+        serialized = json.dumps(compact, ensure_ascii=False)
+        if len(serialized) <= max_chars:
+            return serialized
+
+        # Secondary tightening if still over budget
+        for list_key in ("results", "pages", "items"):
+            entries = compact.get(list_key)
+            if isinstance(entries, list) and len(entries) > 2:
+                compact[list_key] = entries[:2]
+        serialized = json.dumps(compact, ensure_ascii=False)
+        if len(serialized) <= max_chars:
+            return serialized
+
+    return serialized[: max(256, max_chars - 32)].rstrip() + "... [truncated]"
 
 _JSON_TYPE_VALIDATORS: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -407,10 +457,7 @@ class ToolOrchestrator:
                             tc.name,
                             dur_ms,
                         )
-                        if isinstance(raw_result, str):
-                            tool_payload = raw_result
-                        else:
-                            tool_payload = json.dumps(raw_result, ensure_ascii=False)
+                        tool_payload = _bound_tool_payload(raw_result)
                     except Exception as exc:
                         dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                         traces.append(
