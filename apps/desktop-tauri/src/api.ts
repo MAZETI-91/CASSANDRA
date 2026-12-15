@@ -1,0 +1,158 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import type {
+  AppSettings,
+  CompanionSession,
+  CoreBridgeStatus,
+  EpisodeItem,
+  InteractionRuleItem,
+  KnowledgeDoc,
+  KnowledgeHit,
+  MemoryItem,
+  PersonItem,
+  ProfilesResponse,
+  ResearchStatus,
+  RuntimeStatus,
+  WindowMode,
+  WindowUiState,
+} from "./types";
+
+export const windowApi = {
+  getState: () => invoke<WindowUiState>("get_window_ui_state"),
+  setMode: (mode: WindowMode) => invoke<WindowUiState>("set_window_mode", { mode }),
+  setPinned: (pinned: boolean) => invoke<WindowUiState>("set_always_on_top", { pinned }),
+  startDrag: () => invoke<void>("start_window_drag"),
+  minimize: () => invoke<void>("minimize_window"),
+  close: () => invoke<void>("close_window"),
+};
+
+export async function getCoreStatus(): Promise<CoreBridgeStatus> {
+  return invoke<CoreBridgeStatus>("get_core_status");
+}
+
+async function api<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  return invoke<T>("api_request", {
+    method,
+    path,
+    body: body ?? null,
+  });
+}
+
+export const coreApi = {
+  runtimeStatus: () => api<RuntimeStatus>("GET", "/v1/runtime/status"),
+  runtimeProfiles: () => api<ProfilesResponse>("GET", "/v1/runtime/profiles"),
+  runtimeEvents: () => api<{ events: Array<{ ts_utc: string; type: string; detail: string }>; session_metrics: Record<string, unknown> }>("GET", "/v1/runtime/events"),
+  triggerStartup: () => api<unknown>("POST", "/v1/runtime/startup", {}),
+  switchModel: (model_id: string, remember?: boolean) =>
+    api<{ success: boolean; active_model_id: string; message: string; error?: string; fell_back?: boolean; runtime: RuntimeStatus }>(
+      "POST",
+      "/v1/runtime/switch",
+      { model_id, remember },
+    ),
+  enterVision: () =>
+    api<{ success: boolean; active_model_id: string; message: string; error?: string; runtime: RuntimeStatus }>("POST", "/v1/runtime/vision/enter", {}),
+  exitVision: () =>
+    api<{ success: boolean; active_model_id: string; message: string; error?: string; runtime: RuntimeStatus }>("POST", "/v1/runtime/vision/exit", {}),
+  unloadModels: () => api<{ ok: boolean; runtime: RuntimeStatus }>("POST", "/v1/runtime/unload", {}),
+
+  getCurrentSession: () => api<CompanionSession>("GET", "/v1/session/current"),
+  resetSession: () =>
+    api<{ previous_consolidation: { consolidated: boolean; turn_count?: number; memories_saved_count?: number }; session: CompanionSession }>(
+      "POST",
+      "/v1/session/reset",
+      {},
+    ),
+
+  listMemories: (q?: string, category?: string) => {
+    const params = new URLSearchParams();
+    if (q?.trim()) params.set("q", q.trim());
+    if (category && category !== "all") params.set("category", category);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return api<{ items: MemoryItem[] }>("GET", `/v1/memory/items${qs}`);
+  },
+  addMemory: (category: string, memory_key: string, memory_value: string) =>
+    api<{ action: string; reason: string }>("POST", "/v1/memory/items", { category, memory_key, memory_value }),
+  deleteMemory: (id: string) => api<{ deleted: boolean }>("DELETE", `/v1/memory/items/${encodeURIComponent(id)}`),
+
+  listEpisodes: () => api<{ episodes: EpisodeItem[] }>("GET", "/v1/memory/episodes"),
+  listRules: () => api<{ rules: InteractionRuleItem[] }>("GET", "/v1/memory/rules"),
+  toggleRule: (id: string, enabled: boolean) =>
+    api<{ ok: boolean }>("PATCH", `/v1/memory/rules/${encodeURIComponent(id)}`, { enabled }),
+  deleteRule: (id: string) => api<{ deleted: boolean }>("DELETE", `/v1/memory/rules/${encodeURIComponent(id)}`),
+
+  listPeople: () => api<{ people: PersonItem[] }>("GET", "/v1/people"),
+
+  listKnowledgeDocs: () => api<{ knowledge_dir: string; documents: KnowledgeDoc[] }>("GET", "/v1/knowledge/documents"),
+  ingestKnowledgeFile: (file_path: string) =>
+    api<{ ok: boolean; status: string; chunks: number; message: string }>("POST", "/v1/knowledge/ingest", { file_path }),
+  deleteKnowledgeDoc: (doc_id: string) =>
+    api<{ deleted: boolean }>("DELETE", `/v1/knowledge/documents/${encodeURIComponent(doc_id)}`),
+  searchKnowledge: (query: string, top_k = 6) =>
+    api<{ query: string; hits: KnowledgeHit[] }>("POST", "/v1/knowledge/search", { query, top_k }),
+
+  researchStatus: () => api<ResearchStatus>("GET", "/v1/research/status"),
+  updateResearchConfig: (payload: { enabled?: boolean; ask_every_time?: boolean; api_key?: string }) =>
+    api<ResearchStatus & { ok: boolean }>("POST", "/v1/research/config", payload),
+  testExa: () =>
+    api<{ ok: boolean; status_code: string; status_label: string; message: string; latency_ms?: number; http_status?: number }>(
+      "POST",
+      "/v1/research/test",
+      {},
+    ),
+  exaSearch: (query: string, num_results = 5, search_type = "auto") =>
+    api<{ ok?: boolean; results?: Array<{ title: string; url: string; snippet?: string; highlights?: string[]; published_date?: string }>; error?: string }>(
+      "POST",
+      "/v1/research/search",
+      { query, num_results, search_type },
+    ),
+
+  getSettings: () => api<AppSettings>("GET", "/v1/settings"),
+  patchSettings: (payload: Partial<{ auto_memory_enabled: boolean; adaptive_greeting_enabled: boolean; remember_model_selection: boolean; model_id: string }>) =>
+    api<{ ok: boolean }>("PATCH", "/v1/settings", payload),
+};
+
+export interface ChatStreamPayload {
+  message: string;
+  image_paths: string[];
+  auto_vision_switch: boolean;
+  return_to_primary_after_vision: boolean;
+}
+
+export interface ChatStreamEvent {
+  event: "status" | "token" | "done" | "error";
+  data: Record<string, unknown>;
+}
+
+export async function listenChatEvents(cb: (ev: ChatStreamEvent) => void): Promise<UnlistenFn> {
+  return listen<ChatStreamEvent>("cassandra://chat-event", (event) => cb(event.payload));
+}
+
+export async function startChatStream(payload: ChatStreamPayload): Promise<void> {
+  return invoke<void>("chat_stream", { payload });
+}
+
+export async function pickImageFiles(): Promise<string[]> {
+  const selected = await open({
+    multiple: true,
+    title: "Pilih Gambar untuk Analisis Vision",
+    filters: [{ name: "Gambar", extensions: ["png", "jpg", "jpeg", "webp", "bmp"] }],
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function pickKnowledgeFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    title: "Pilih Dokumen untuk Knowledge Base Lokal",
+    filters: [
+      {
+        name: "Dokumen & Media",
+        extensions: ["txt", "md", "pdf", "docx", "json", "csv", "png", "jpg", "jpeg", "webp"],
+      },
+    ],
+  });
+  if (!selected) return null;
+  return Array.isArray(selected) ? selected[0] ?? null : selected;
+}

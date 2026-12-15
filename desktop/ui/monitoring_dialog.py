@@ -287,8 +287,8 @@ class ModelMonitoringDialog(QDialog):
         mc_layout.addWidget(self._experimental_warn_frame)
 
         self._remember_model_cb = QCheckBox(
-            "Ingat pilihan model eksperimental saat aplikasi dibuka ulang "
-            "(default: Qwen3.5-4B Production setiap peluncuran baru)",
+            "Ingat pilihan model non-default saat aplikasi dibuka ulang "
+            "(default: Gemma 4 E4B Full-VRAM Text setiap peluncuran baru, fallback Qwen3.5-4B)",
             model_card,
         )
         self._remember_model_cb.setVisible(self._profile_catalog is not None)

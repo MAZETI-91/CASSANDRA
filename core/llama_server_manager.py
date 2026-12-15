@@ -44,6 +44,18 @@ _ALLOWED_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost"})
 _OFFLOAD_RE = re.compile(
     r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers\s+to\s+GPU", re.IGNORECASE
 )
+_CUDA_MODEL_BUF_RE = re.compile(
+    r"CUDA0\s+model\s+buffer\s+size\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*MiB", re.IGNORECASE
+)
+_CPU_MAPPED_BUF_RE = re.compile(
+    r"CPU_Mapped\s+model\s+buffer\s+size\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*MiB", re.IGNORECASE
+)
+_CUDA_HOST_MODEL_BUF_RE = re.compile(
+    r"CUDA_Host\s+model\s+buffer\s+size\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*MiB", re.IGNORECASE
+)
+_GRAPH_SPLITS_RE = re.compile(
+    r"graph:\s*nodes\s*=\s*\d+,\s*splits\s*=\s*(\d+)", re.IGNORECASE
+)
 _VRAM_OOM_PATTERNS: tuple[str, ...] = (
     "cuda error: out of memory",
     "failed to allocate",
@@ -99,6 +111,9 @@ class LlamaServerConfig:
     cache_ram_mib: Optional[int] = 512
     flash_attn: Optional[str] = "auto"
     lazy_mode: Optional[str] = None
+    load_mode: Optional[str] = None
+    fit_mode: Optional[str] = None
+    override_tensor: Optional[str] = None
     no_webui: bool = True
     no_mmproj: bool = True
     mmproj_path: Optional[str] = None
@@ -257,6 +272,7 @@ class LlamaServerManager:
         self._verify_gguf_header = bool(verify_gguf_header)
 
         self._lock = threading.RLock()
+        self._log_lock = threading.Lock()
         self._process: Any = None
         self._active_model_path: Optional[Path] = None
         self._active_model_alias: Optional[str] = None
@@ -267,6 +283,10 @@ class LlamaServerManager:
         self._last_error: Optional[str] = None
         self._offloaded_layers: Optional[int] = None
         self._total_layers: Optional[int] = None
+        self._cuda_model_buffer_mb: float = 0.0
+        self._cpu_mapped_buffer_mb: float = 0.0
+        self._cuda_host_model_buffer_mb: float = 0.0
+        self._graph_splits: Optional[int] = None
         self._last_gguf_metadata: Optional[GGUFMetadata] = None
         self._log_lines: collections.deque[str] = collections.deque(maxlen=400)
         self._reader_thread: Optional[threading.Thread] = None
@@ -347,7 +367,7 @@ class LlamaServerManager:
         return self._active_mmproj_path
 
     def recent_log_lines(self, limit: int = 40) -> list[str]:
-        with self._lock:
+        with self._log_lock:
             return list(self._log_lines)[-max(1, int(limit)) :]
 
     def resolve_path(self, raw_path: str | Path) -> Path:
@@ -466,6 +486,12 @@ class LlamaServerManager:
             args.extend(["-fa", str(self._config.flash_attn)])
         if self._config.lazy_mode:
             args.extend(["--lazy-mode", str(self._config.lazy_mode)])
+        if self._config.load_mode:
+            args.extend(["--load-mode", str(self._config.load_mode)])
+        if self._config.fit_mode:
+            args.extend(["-fit", str(self._config.fit_mode)])
+        if self._config.override_tensor:
+            args.extend(["-ot", str(self._config.override_tensor)])
         if self._config.no_webui:
             args.append("--no-webui")
         if not disable_mmproj and raw_mmproj:
@@ -539,12 +565,28 @@ class LlamaServerManager:
                 )
                 if not text:
                     continue
-                with self._lock:
+                with self._log_lock:
                     self._log_lines.append(text)
                     m = _OFFLOAD_RE.search(text)
                     if m:
                         self._offloaded_layers = int(m.group(1))
                         self._total_layers = int(m.group(2))
+                    m_cuda = _CUDA_MODEL_BUF_RE.search(text)
+                    if m_cuda:
+                        self._cuda_model_buffer_mb = round(float(m_cuda.group(1)), 2)
+                    m_cpu = _CPU_MAPPED_BUF_RE.search(text)
+                    if m_cpu:
+                        self._cpu_mapped_buffer_mb = round(
+                            self._cpu_mapped_buffer_mb + float(m_cpu.group(1)), 2
+                        )
+                    m_host = _CUDA_HOST_MODEL_BUF_RE.search(text)
+                    if m_host:
+                        self._cuda_host_model_buffer_mb = round(
+                            self._cuda_host_model_buffer_mb + float(m_host.group(1)), 2
+                        )
+                    m_sp = _GRAPH_SPLITS_RE.search(text)
+                    if m_sp:
+                        self._graph_splits = int(m_sp.group(1))
         except Exception:
             pass
 
@@ -750,8 +792,13 @@ class LlamaServerManager:
                 no_mmproj=disable_mmproj,
                 mmproj_offload=mmproj_offload,
             )
-            self._log_lines.clear()
-            self._offloaded_layers = None
+            with self._log_lock:
+                self._log_lines.clear()
+                self._offloaded_layers = None
+                self._cuda_model_buffer_mb = 0.0
+                self._cpu_mapped_buffer_mb = 0.0
+                self._cuda_host_model_buffer_mb = 0.0
+                self._graph_splits = None
             self._total_layers = (
                 self._last_gguf_metadata.block_count
                 if self._last_gguf_metadata is not None
@@ -958,6 +1005,16 @@ class LlamaServerManager:
             "runtime_version": self._runtime_version,
             "offloaded_layers": self._offloaded_layers,
             "total_layers": self._total_layers,
+            "cuda_model_buffer_mb": self._cuda_model_buffer_mb,
+            "cpu_mapped_buffer_mb": self._cpu_mapped_buffer_mb,
+            "cuda_host_model_buffer_mb": self._cuda_host_model_buffer_mb,
+            "graph_splits": self._graph_splits,
+            "full_vram_resident": bool(
+                alive
+                and self._cuda_model_buffer_mb > 0.0
+                and self._cpu_mapped_buffer_mb == 0.0
+                and self._cuda_host_model_buffer_mb == 0.0
+            ),
             "last_startup_ms": self._last_startup_ms,
             "last_error": self._last_error,
             "launch_args": list(self._active_launch_args),

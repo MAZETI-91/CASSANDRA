@@ -292,42 +292,42 @@ class StartupManager(QObject):
         return "\n".join(lines)
 
     def _try_fallback_from_experimental_startup(self, exc: Exception) -> Optional[str]:
-        """Automatically fall back to Production Qwen3.5-4B when an experimental startup profile fails.
+        """Automatically fall back to the stable fallback profile (Qwen3.5-4B) when primary/experimental startup fails.
 
-        Prevents locking the owner out on the startup error screen if a remembered experimental
-        profile (e.g. Gemma 4 E4B Vision) cannot pass RAM/VRAM preflight on launch.
+        Prevents locking the owner out on the startup error screen if Gemma Full-VRAM Text
+        (e.g., VRAM < 5,200 MiB) or a remembered Hybrid Vision profile cannot pass preflight.
         """
         active_prof = getattr(self._engine, "active_profile", None)
         catalog = getattr(self._engine, "profile_catalog", None)
-        if active_prof is None or not getattr(active_prof, "is_experimental", False):
+        if active_prof is None or catalog is None:
             return None
-        prod_prof = getattr(catalog, "production_profile", None) if catalog is not None else None
-        if prod_prof is None or prod_prof.model_id == active_prof.model_id:
+        fb_prof = getattr(catalog, "fallback_profile", None) or getattr(catalog, "production_profile", None)
+        if fb_prof is None or fb_prof.model_id == active_prof.model_id:
             return None
 
         failed_name = str(getattr(active_prof, "display_name", active_prof.model_id))
         short_err = str(exc).split("Cara membebaskan")[0].strip().rstrip(".")
         logger.warning(
-            "Experimental startup model '%s' could not load (%s); falling back automatically to '%s'.",
+            "Startup model '%s' could not load (%s); falling back automatically to '%s'.",
             active_prof.model_id,
             short_err,
-            prod_prof.model_id,
+            fb_prof.model_id,
         )
         self._safe_stop_partial_runtime()
         self._emit_stage(
             3,
             StartupStage.START_RUNTIME,
-            f"RAM/VRAM belum cukup untuk {failed_name} — otomatis memuat {prod_prof.display_name}...",
+            f"RAM/VRAM belum cukup untuk {failed_name} — otomatis memuat {fb_prof.display_name}...",
         )
-        prod_ver = prod_prof.to_model_version(active_status=True)
+        fb_ver = fb_prof.to_model_version(active_status=True)
         if hasattr(self._engine, "configure_active_version"):
-            self._engine.configure_active_version(prod_ver)
+            self._engine.configure_active_version(fb_ver)
         if hasattr(self._engine, "load_active_model"):
             self._engine.load_active_model()
         else:
             self._engine.model_loader.load()
         return (
-            f"Startup otomatis beralih ke {prod_prof.display_name} karena {failed_name} "
+            f"Startup otomatis beralih ke {fb_prof.display_name} karena {failed_name} "
             f"belum dapat dimuat ({short_err})."
         )
 
@@ -382,19 +382,22 @@ class StartupManager(QObject):
                     if not mod_path.is_file():
                         active_prof = getattr(self._engine, "active_profile", None)
                         catalog = getattr(self._engine, "profile_catalog", None)
+                        fb_prof = (
+                            (getattr(catalog, "fallback_profile", None) or getattr(catalog, "production_profile", None))
+                            if catalog is not None
+                            else None
+                        )
                         if (
                             active_prof is not None
-                            and getattr(active_prof, "is_experimental", False)
-                            and catalog is not None
-                            and getattr(catalog, "production_profile", None) is not None
+                            and fb_prof is not None
+                            and fb_prof.model_id != active_prof.model_id
                         ):
-                            prod_prof = catalog.production_profile
                             self._engine.configure_active_version(
-                                prod_prof.to_model_version(active_status=True)
+                                fb_prof.to_model_version(active_status=True)
                             )
                             fallback_notice = (
-                                f"File model eksperimental '{active_prof.display_name}' tidak ditemukan — "
-                                f"startup otomatis menggunakan {prod_prof.display_name}."
+                                f"File model '{active_prof.display_name}' tidak ditemukan — "
+                                f"startup otomatis menggunakan {fb_prof.display_name}."
                             )
                             mod_path = srv.resolve_path(
                                 getattr(llama, "model_path", None) or srv.config.model_path

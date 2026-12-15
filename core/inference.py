@@ -967,15 +967,17 @@ class InferenceEngine:
                     "preflight": preflight_dict,
                 }
 
-                # 3a. Restore previous llama.cpp profile (or Production Qwen3.5-4B) when safe
+                # 3a. Restore previous llama.cpp profile (or stable fallback profile) when safe
                 restore_llama_profile: Optional[ModelProfile] = None
                 if prev_backend_name == "llama.cpp" and self._llama_backend is not None:
                     if prev_llama_profile is not None and prev_llama_profile.model_id != target_version.model_id:
                         restore_llama_profile = prev_llama_profile
-                    elif self._profile_catalog is not None and (
-                        self._profile_catalog.production_profile.model_id != target_version.model_id
-                    ):
-                        restore_llama_profile = self._profile_catalog.production_profile
+                    elif self._profile_catalog is not None:
+                        fb_cand = self._profile_catalog.fallback_profile
+                        if fb_cand.model_id != target_version.model_id:
+                            restore_llama_profile = fb_cand
+                        elif self._profile_catalog.production_profile.model_id != target_version.model_id:
+                            restore_llama_profile = self._profile_catalog.production_profile
 
                 if restore_llama_profile is not None and self._llama_backend is not None:
                     _emit(f"Memulihkan model stabil '{restore_llama_profile.display_name}'...")
@@ -1085,6 +1087,87 @@ class InferenceEngine:
                     error=err_msg,
                     telemetry=fail_telemetry,
                 )
+
+    def switch_to_vision_profile(
+        self,
+        *,
+        status_callback: Optional[Callable[[str], None]] = None,
+        allow_fallback_to_qwen_vision: bool = True,
+    ) -> SwitchResult:
+        """Stop Text-Only runtime cleanly, check RAM/VRAM, and load Gemma Hybrid Vision (or Qwen Vision fallback)."""
+        if self._profile_catalog is None:
+            return SwitchResult(
+                success=False,
+                active_model_id=self.active_model_id,
+                previous_model_id=self.active_model_id,
+                fell_back=False,
+                loaded_now=self.is_model_loaded,
+                message="Katalog profil model tidak tersedia.",
+                error="profile_catalog is None",
+            )
+        vision_prof = self._profile_catalog.vision_profile
+        if vision_prof is None:
+            return SwitchResult(
+                success=False,
+                active_model_id=self.active_model_id,
+                previous_model_id=self.active_model_id,
+                fell_back=False,
+                loaded_now=self.is_model_loaded,
+                message="Profil Vision tidak terdaftar.",
+                error="no vision profile configured",
+            )
+        res = self.switch_model(
+            vision_prof.to_model_version(active_status=True),
+            fallback_version=self._profile_catalog.fallback_profile.to_model_version(active_status=True),
+            load_now=True,
+            status_callback=status_callback,
+        )
+        if not res.success and allow_fallback_to_qwen_vision:
+            fb_prof = self._profile_catalog.fallback_profile
+            if fb_prof.supports_vision and fb_prof.model_id != vision_prof.model_id:
+                fb_res = self.switch_model(
+                    fb_prof.to_model_version(active_status=True),
+                    load_now=True,
+                    status_callback=status_callback,
+                )
+                if fb_res.success:
+                    return SwitchResult(
+                        success=True,
+                        active_model_id=fb_res.active_model_id,
+                        previous_model_id=res.previous_model_id,
+                        fell_back=True,
+                        loaded_now=fb_res.loaded_now,
+                        message=(
+                            f"Gemma Hybrid Vision dilewati ({res.error or res.message}); "
+                            f"aktif menggunakan {fb_prof.display_name} untuk analisis gambar."
+                        ),
+                        telemetry=fb_res.telemetry,
+                    )
+        return res
+
+    def switch_to_primary_profile(
+        self,
+        *,
+        status_callback: Optional[Callable[[str], None]] = None,
+    ) -> SwitchResult:
+        """Stop active model cleanly and return to the primary profile (Gemma Full-VRAM Text)."""
+        if self._profile_catalog is None:
+            return SwitchResult(
+                success=False,
+                active_model_id=self.active_model_id,
+                previous_model_id=self.active_model_id,
+                fell_back=False,
+                loaded_now=self.is_model_loaded,
+                message="Katalog profil model tidak tersedia.",
+                error="profile_catalog is None",
+            )
+        primary_prof = self._profile_catalog.primary_profile
+        return self.switch_model(
+            primary_prof.to_model_version(active_status=True),
+            fallback_version=self._profile_catalog.fallback_profile.to_model_version(active_status=True),
+            load_now=True,
+            status_callback=status_callback,
+        )
 
     @property
     def memory_retriever(self) -> Optional[Any]:

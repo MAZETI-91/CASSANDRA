@@ -1029,7 +1029,7 @@ class ChatSessionController(QObject):
             )
             return
         fallback = (
-            self._profile_catalog.production_profile.to_model_version(active_status=True)
+            self._profile_catalog.fallback_profile.to_model_version(active_status=True)
             if self._profile_catalog is not None
             else (self._registry.get_fallback_model(self._config) if self._registry is not None else None)
         )
@@ -1795,8 +1795,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     startup_profile = profile_catalog.resolve_startup_profile()
     active_model = startup_profile.to_model_version(active_status=True)
     fallback_model = (
-        profile_catalog.production_profile.to_model_version(active_status=True)
-        if startup_profile.is_experimental
+        profile_catalog.fallback_profile.to_model_version(active_status=True)
+        if profile_catalog.fallback_profile.model_id != startup_profile.model_id
         else model_registry.get_fallback_model(config)
     )
 

@@ -42,6 +42,7 @@ from core.llama_server_manager import LlamaServerConfig, LlamaServerManager
 from core.model_loader import MemorySnapshot, ModelLoader
 from core.model_monitor import ModelMonitor
 from core.model_profiles import (
+    DEFAULT_EXPERIMENTAL_PROFILES_PATH,
     GEMMA4_EXPECTED_MMPROJ_SHA256,
     GEMMA4_EXPECTED_MODEL_SHA256,
     GEMMA4_TEXT_MODEL_ID,
@@ -152,6 +153,7 @@ def test_profile_catalog_registers_qwen_default_and_gemma_experimental_profiles(
     catalog = ModelProfileCatalog.from_app_config(
         cfg,
         project_root=PROJECT_ROOT,
+        experimental_config_path=DEFAULT_EXPERIMENTAL_PROFILES_PATH,
         pref_path=tmp_path / "runtime_pref.json",
     )
 
@@ -196,7 +198,11 @@ def test_profile_catalog_registers_qwen_default_and_gemma_experimental_profiles(
 def test_per_profile_server_args_and_strict_flag_isolation() -> None:
     cfg = load_app_config()
     base_srv_cfg = LlamaServerConfig.from_app_config(cfg)
-    catalog = ModelProfileCatalog.from_app_config(cfg, project_root=PROJECT_ROOT)
+    catalog = ModelProfileCatalog.from_app_config(
+        cfg,
+        project_root=PROJECT_ROOT,
+        experimental_config_path=DEFAULT_EXPERIMENTAL_PROFILES_PATH,
+    )
 
     mgr = LlamaServerManager(config=base_srv_cfg, project_root=PROJECT_ROOT)
     backend = LlamaCppBackend(server_manager=mgr, active_profile=catalog.production_profile)
@@ -263,7 +269,11 @@ def test_gemma4_thought_channel_stripping() -> None:
 
 def test_ram_and_vram_preflight_blocks_safely_with_clear_guidance() -> None:
     cfg = load_app_config()
-    catalog = ModelProfileCatalog.from_app_config(cfg, project_root=PROJECT_ROOT)
+    catalog = ModelProfileCatalog.from_app_config(
+        cfg,
+        project_root=PROJECT_ROOT,
+        experimental_config_path=DEFAULT_EXPERIMENTAL_PROFILES_PATH,
+    )
     g_text = catalog.get_profile(GEMMA4_TEXT_MODEL_ID)
     g_vis = catalog.get_profile(GEMMA4_VISION_MODEL_ID)
     assert g_text is not None and g_vis is not None
@@ -599,10 +609,11 @@ def test_desktop_ui_selector_badges_vision_gating_and_fresh_launch_default(tmp_p
     assert panel._vision_badge.text() == "Vision: ON"
     assert panel._attach_image_button.isEnabled() is True
 
-    # Fresh launch WITHOUT opting into remember_selection ALWAYS defaults to Qwen3.5-4B!
+    # Fresh launch WITHOUT opting into remember_selection ALWAYS defaults to the catalog's primary profile
     fresh_catalog = ModelProfileCatalog.from_app_config(
         cfg,
         project_root=PROJECT_ROOT,
+        experimental_config_path=DEFAULT_EXPERIMENTAL_PROFILES_PATH,
         pref_path=tmp_path / "runtime_pref.json",
     )
     assert fresh_catalog.resolve_startup_profile().model_id == PRODUCTION_QWEN_MODEL_ID

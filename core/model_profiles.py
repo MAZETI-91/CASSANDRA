@@ -29,12 +29,18 @@ from core.model_registry import ModelVersion, resolve_local_path
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RUNTIME_PROFILES_PATH = PROJECT_ROOT / "configs" / "runtime_profiles.json"
 DEFAULT_EXPERIMENTAL_PROFILES_PATH = PROJECT_ROOT / "configs" / "experimental_model_profiles.json"
 DEFAULT_RUNTIME_PREF_PATH = PROJECT_ROOT / "data" / "runtime_model_pref.json"
 
+GEMMA4_FULL_VRAM_MODEL_ID = "gemma4-e4b-q4-k-m-text-fullvram"
 PRODUCTION_QWEN_MODEL_ID = "qwen35-4b-q4-k-m"
 GEMMA4_TEXT_MODEL_ID = "gemma4-e4b-q4-k-m-text"
 GEMMA4_VISION_MODEL_ID = "gemma4-e4b-q4-k-m-vision"
+
+PRIMARY_MODEL_ID = GEMMA4_FULL_VRAM_MODEL_ID
+FALLBACK_MODEL_ID = PRODUCTION_QWEN_MODEL_ID
+GEMMA4_D3_OVERRIDE_TENSOR = r"token_embd\.weight=CUDA0,per_layer_token_embd\.weight=CUDA0"
 
 # Verified local Gemma 4 E4B artifacts from RUNTIME benchmark reports
 GEMMA4_EXPECTED_MODEL_SIZE_BYTES = 4977171584
@@ -77,6 +83,9 @@ class ModelProfile:
     cache_ram_mib: Optional[int] = 512
     flash_attn: Optional[str] = "auto"
     lazy_mode: Optional[str] = None
+    load_mode: Optional[str] = None
+    fit_mode: Optional[str] = None
+    override_tensor: Optional[str] = None
     no_webui: bool = True
     no_mmproj: bool = True
     mmproj_path: Optional[str] = None
@@ -98,11 +107,28 @@ class ModelProfile:
 
     @property
     def is_experimental(self) -> bool:
-        return self.tier.strip().lower() == "experimental" or self.status.strip().lower() == "experimental"
+        return self.tier.strip().lower() in ("experimental", "vision") or self.status.strip().lower() == "experimental"
+
+    @property
+    def is_primary(self) -> bool:
+        return self.tier.strip().lower() in ("primary", "production") and self.status.strip().lower() == "stable"
+
+    @property
+    def is_fallback(self) -> bool:
+        return self.tier.strip().lower() == "fallback"
 
     @property
     def is_production(self) -> bool:
         return not self.is_experimental
+
+    @property
+    def is_full_vram(self) -> bool:
+        return bool(
+            self.load_mode == "dio"
+            and self.lazy_mode == "off"
+            and self.override_tensor
+            and "per_layer_token_embd" in self.override_tensor
+        )
 
     @property
     def supports_vision(self) -> bool:
@@ -110,20 +136,27 @@ class ModelProfile:
 
     def format_status_badge(self, *, online: bool, vision_active: Optional[bool] = None) -> str:
         """Build clear active-model badge for UI status bar and monitoring dialog."""
-        tier_tag = "EXPERIMENTAL" if self.is_experimental else "PRODUCTION"
+        t_low = self.tier.strip().lower()
         state_tag = "ONLINE" if online else "OFFLINE"
+        if t_low == "primary":
+            mode_tag = "FULL-VRAM TEXT" if self.is_full_vram else ("VISION" if self.supports_vision else "TEXT MODE")
+            return f"{self.short_label} | PRIMARY | {mode_tag} | {state_tag}"
+        if t_low == "fallback":
+            if online and vision_active:
+                return f"{self.short_label} | FALLBACK | VISION | {state_tag}"
+            return f"{self.short_label} | FALLBACK | {state_tag}"
+        if t_low == "vision":
+            mode_tag = "VISION UNAVAILABLE" if (online and vision_active is False) else "HYBRID VISION"
+            return f"{self.short_label} | {mode_tag} | {state_tag}"
         if self.is_experimental:
             if self.supports_vision:
-                if online and vision_active is False:
-                    mode_tag = "VISION UNAVAILABLE"
-                else:
-                    mode_tag = "VISION MODE"
+                mode_tag = "VISION UNAVAILABLE" if (online and vision_active is False) else "VISION MODE"
             else:
                 mode_tag = "TEXT MODE"
-            return f"{self.short_label} | {tier_tag} | {mode_tag} | {state_tag}"
+            return f"{self.short_label} | EXPERIMENTAL | {mode_tag} | {state_tag}"
         if online and vision_active:
-            return f"{self.short_label} | {tier_tag} | VISION | {state_tag}"
-        return f"{self.short_label} | {tier_tag} | {state_tag}"
+            return f"{self.short_label} | PRODUCTION | VISION | {state_tag}"
+        return f"{self.short_label} | PRODUCTION | {state_tag}"
 
     def to_model_version(self, *, active_status: bool = False) -> ModelVersion:
         """Represent this profile as a ModelVersion compatible with existing controllers."""
@@ -169,6 +202,9 @@ class ModelProfile:
             cache_ram_mib=self.cache_ram_mib,
             flash_attn=self.flash_attn,
             lazy_mode=self.lazy_mode,
+            load_mode=self.load_mode,
+            fit_mode=self.fit_mode,
+            override_tensor=self.override_tensor,
             no_webui=bool(self.no_webui),
             no_mmproj=bool(self.no_mmproj),
             mmproj_path=None if self.no_mmproj else self.mmproj_path,
@@ -459,6 +495,9 @@ def _profile_from_dict(raw: dict[str, Any]) -> ModelProfile:
         ),
         flash_attn=raw.get("flash_attn", "auto"),
         lazy_mode=raw.get("lazy_mode"),
+        load_mode=raw.get("load_mode"),
+        fit_mode=raw.get("fit_mode"),
+        override_tensor=raw.get("override_tensor"),
         no_webui=bool(raw.get("no_webui", True)),
         no_mmproj=bool(raw.get("no_mmproj", True)),
         mmproj_path=raw.get("mmproj_path"),
@@ -599,16 +638,22 @@ class ModelProfileCatalog:
         production_profile: ModelProfile,
         experimental_profiles: tuple[ModelProfile, ...] = (),
         *,
+        fallback_profile: Optional[ModelProfile] = None,
+        vision_profile_id: Optional[str] = GEMMA4_VISION_MODEL_ID,
         project_root: Optional[Path] = None,
         pref_path: Optional[Path] = None,
     ) -> None:
         self._project_root = project_root or PROJECT_ROOT
         self._pref_path = pref_path or (self._project_root / "data" / "runtime_model_pref.json")
         self._production = production_profile
+        self._fallback = fallback_profile or production_profile
+        self._vision_profile_id = vision_profile_id
         self._profiles: dict[str, ModelProfile] = {production_profile.model_id: production_profile}
         for prof in experimental_profiles:
             if prof.model_id and prof.model_id not in self._profiles:
                 self._profiles[prof.model_id] = prof
+        if self._fallback.model_id not in self._profiles:
+            self._profiles[self._fallback.model_id] = self._fallback
 
     @classmethod
     def from_app_config(
@@ -617,12 +662,56 @@ class ModelProfileCatalog:
         *,
         project_root: Optional[Path] = None,
         experimental_config_path: Optional[Path] = None,
+        runtime_profiles_path: Optional[Path] = None,
         pref_path: Optional[Path] = None,
     ) -> "ModelProfileCatalog":
         root = project_root or PROJECT_ROOT
-        prod = build_production_qwen_profile(app_config)
-        exp_path = experimental_config_path or (root / "configs" / "experimental_model_profiles.json")
+        qwen_base = build_production_qwen_profile(app_config)
 
+        # Milestone 1 Gemma-First Runtime: load configs/runtime_profiles.json when no
+        # explicit legacy experimental_config_path override is provided.
+        rt_path = runtime_profiles_path or (root / "configs" / "runtime_profiles.json")
+        if experimental_config_path is None and rt_path.is_file():
+            try:
+                raw = json.loads(rt_path.read_text(encoding="utf-8"))
+                items = raw.get("profiles") if isinstance(raw, dict) else None
+                if isinstance(items, list) and items:
+                    parsed = [
+                        _profile_from_dict(item)
+                        for item in items
+                        if isinstance(item, dict) and item.get("model_id") and item.get("model_path")
+                    ]
+                    primary_id = str(raw.get("primary_model_id") or GEMMA4_FULL_VRAM_MODEL_ID).strip()
+                    vision_id = str(raw.get("vision_model_id") or GEMMA4_VISION_MODEL_ID).strip()
+                    qwen_fb = replace(
+                        qwen_base,
+                        display_name="Qwen3.5-4B — Fallback",
+                        tier="fallback",
+                        status="stable",
+                        notes="Preserved stable Qwen3.5-4B Q4_K_M fallback profile (Vision + Text, 33/33 GPU layers, ctx=4096).",
+                    )
+                    by_id = {p.model_id: p for p in parsed}
+                    primary = by_id.get(primary_id) or qwen_fb
+                    ordered_others: list[ModelProfile] = []
+                    for p in parsed:
+                        if p.model_id != primary.model_id:
+                            ordered_others.append(p)
+                    if qwen_fb.model_id != primary.model_id:
+                        # Place Qwen fallback right after Vision profile for clear UX hierarchy
+                        insert_at = 1 if (ordered_others and ordered_others[0].model_id == vision_id) else 0
+                        ordered_others.insert(insert_at, qwen_fb)
+                    return cls(
+                        production_profile=primary,
+                        experimental_profiles=tuple(ordered_others),
+                        fallback_profile=qwen_fb,
+                        vision_profile_id=vision_id,
+                        project_root=root,
+                        pref_path=pref_path,
+                    )
+            except Exception as exc:
+                logger.warning("Could not parse runtime_profiles.json (%s); falling back to legacy profiles.", exc)
+
+        exp_path = experimental_config_path or (root / "configs" / "experimental_model_profiles.json")
         exp_profiles: list[ModelProfile] = []
         if exp_path.is_file():
             try:
@@ -639,8 +728,10 @@ class ModelProfileCatalog:
             exp_profiles = list(default_experimental_profiles())
 
         return cls(
-            production_profile=prod,
+            production_profile=qwen_base,
             experimental_profiles=tuple(exp_profiles),
+            fallback_profile=qwen_base,
+            vision_profile_id=GEMMA4_VISION_MODEL_ID,
             project_root=root,
             pref_path=pref_path,
         )
@@ -650,11 +741,30 @@ class ModelProfileCatalog:
         return self._project_root
 
     @property
+    def primary_profile(self) -> ModelProfile:
+        return self._production
+
+    @property
     def production_profile(self) -> ModelProfile:
         return self._production
 
+    @property
+    def fallback_profile(self) -> ModelProfile:
+        return self._fallback
+
+    @property
+    def vision_profile(self) -> Optional[ModelProfile]:
+        if self._vision_profile_id:
+            p = self.get_profile(self._vision_profile_id)
+            if p is not None:
+                return p
+        for p in self._profiles.values():
+            if p.supports_vision:
+                return p
+        return None
+
     def list_profiles(self) -> list[ModelProfile]:
-        """Return ordered profiles: Production first, then Experimental Text, Vision."""
+        """Return ordered profiles: Primary first, then Vision, Fallback, and optional profiles."""
         return list(self._profiles.values())
 
     def get_profile(self, model_id: Optional[str]) -> Optional[ModelProfile]:
@@ -663,7 +773,7 @@ class ModelProfileCatalog:
         return self._profiles.get(str(model_id).strip())
 
     def resolve_startup_profile(self) -> ModelProfile:
-        """Resolve which profile to boot on fresh launch (always Production unless explicitly remembered)."""
+        """Resolve which profile to boot on fresh launch (Primary default unless explicitly remembered)."""
         remembered, model_id = self.read_remembered_selection()
         if remembered and model_id:
             prof = self.get_profile(model_id)
@@ -671,7 +781,10 @@ class ModelProfileCatalog:
                 avail, _ = check_profile_artifacts(prof, project_root=self._project_root)
                 if avail:
                     return prof
-        return self._production
+        avail_primary, _ = check_profile_artifacts(self._production, project_root=self._project_root)
+        if avail_primary:
+            return self._production
+        return self._fallback
 
     def read_remembered_selection(self) -> tuple[bool, Optional[str]]:
         """Read optional opt-in remembered model choice (default: False -> always Production)."""
