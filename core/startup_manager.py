@@ -95,6 +95,7 @@ class StartupResult:
     preferred_name: Optional[str] = None
     greeting_safe_thread_count: int = 0
     retired_stale_threads: int = 0
+    fallback_notice: Optional[str] = None
 
 
 class StartupStageError(RuntimeError):
@@ -290,6 +291,46 @@ class StartupManager(QObject):
                 lines.extend(tail[-12:])
         return "\n".join(lines)
 
+    def _try_fallback_from_experimental_startup(self, exc: Exception) -> Optional[str]:
+        """Automatically fall back to the stable fallback profile (Qwen3.5-4B) when primary/experimental startup fails.
+
+        Prevents locking the owner out on the startup error screen if Gemma Full-VRAM Text
+        (e.g., VRAM < 5,200 MiB) or a remembered Hybrid Vision profile cannot pass preflight.
+        """
+        active_prof = getattr(self._engine, "active_profile", None)
+        catalog = getattr(self._engine, "profile_catalog", None)
+        if active_prof is None or catalog is None:
+            return None
+        fb_prof = getattr(catalog, "fallback_profile", None) or getattr(catalog, "production_profile", None)
+        if fb_prof is None or fb_prof.model_id == active_prof.model_id:
+            return None
+
+        failed_name = str(getattr(active_prof, "display_name", active_prof.model_id))
+        short_err = str(exc).split("Cara membebaskan")[0].strip().rstrip(".")
+        logger.warning(
+            "Startup model '%s' could not load (%s); falling back automatically to '%s'.",
+            active_prof.model_id,
+            short_err,
+            fb_prof.model_id,
+        )
+        self._safe_stop_partial_runtime()
+        self._emit_stage(
+            3,
+            StartupStage.START_RUNTIME,
+            f"RAM/VRAM belum cukup untuk {failed_name} — otomatis memuat {fb_prof.display_name}...",
+        )
+        fb_ver = fb_prof.to_model_version(active_status=True)
+        if hasattr(self._engine, "configure_active_version"):
+            self._engine.configure_active_version(fb_ver)
+        if hasattr(self._engine, "load_active_model"):
+            self._engine.load_active_model()
+        else:
+            self._engine.model_loader.load()
+        return (
+            f"Startup otomatis beralih ke {fb_prof.display_name} karena {failed_name} "
+            f"belum dapat dimuat ({short_err})."
+        )
+
     def _run_pipeline(self, attempt_no: int) -> None:
         t_start_all = time.perf_counter()
         stage_timings: dict[str, float] = {}
@@ -303,6 +344,7 @@ class StartupManager(QObject):
         preferred_name: Optional[str] = None
         safe_thread_count = 0
         retired_count = 0
+        fallback_notice: Optional[str] = None
 
         try:
             # --- STAGE 1: APP_INIT ---
@@ -338,11 +380,35 @@ class StartupManager(QObject):
                             f"Missing binary: {bin_path}",
                         )
                     if not mod_path.is_file():
-                        raise StartupStageError(
-                            "model_validation_error",
-                            "File model Qwen3.5-4B GGUF tidak ditemukan. Pastikan model tersedia di models/gguf/qwen35-4b/.",
-                            f"Missing GGUF model: {mod_path}",
+                        active_prof = getattr(self._engine, "active_profile", None)
+                        catalog = getattr(self._engine, "profile_catalog", None)
+                        fb_prof = (
+                            (getattr(catalog, "fallback_profile", None) or getattr(catalog, "production_profile", None))
+                            if catalog is not None
+                            else None
                         )
+                        if (
+                            active_prof is not None
+                            and fb_prof is not None
+                            and fb_prof.model_id != active_prof.model_id
+                        ):
+                            self._engine.configure_active_version(
+                                fb_prof.to_model_version(active_status=True)
+                            )
+                            fallback_notice = (
+                                f"File model '{active_prof.display_name}' tidak ditemukan — "
+                                f"startup otomatis menggunakan {fb_prof.display_name}."
+                            )
+                            mod_path = srv.resolve_path(
+                                getattr(llama, "model_path", None) or srv.config.model_path
+                            )
+                        if not mod_path.is_file():
+                            active_id = str(getattr(self._engine, "active_model_id", "qwen35-4b-q4-k-m"))
+                            raise StartupStageError(
+                                "model_validation_error",
+                                f"File model GGUF untuk '{active_id}' tidak ditemukan di '{mod_path}'.",
+                                f"Missing GGUF model: {mod_path}",
+                            )
             stage_timings[StartupStage.MODEL_VALIDATION.value] = round(
                 (time.perf_counter() - t0) * 1000.0, 2
             )
@@ -368,24 +434,41 @@ class StartupManager(QObject):
                 else:
                     self._engine.model_loader.load()
             except (LlamaServerConfigError, LlamaServerTimeoutError, LlamaServerStartupError) as exc:
-                msg_low = str(exc).lower()
-                if any(k in msg_low for k in ("oom", "vram", "cuda", "gguf", "arsitektur", "sha-256")):
+                fb_notice = None
+                try:
+                    fb_notice = self._try_fallback_from_experimental_startup(exc)
+                except Exception as fb_exc:
+                    exc = fb_exc  # surface real production fallback failure
+                if fb_notice is not None:
+                    fallback_notice = fb_notice
+                else:
+                    msg_low = str(exc).lower()
+                    if any(k in msg_low for k in ("oom", "vram", "cuda", "gguf", "arsitektur", "sha-256", "ram")):
+                        active_id = str(getattr(self._engine, "active_model_id", "qwen35-4b-q4-k-m"))
+                        raise StartupStageError(
+                            "model_loading_error",
+                            f"Model '{active_id}' gagal dimuat ke GPU/memori: {exc}",
+                            str(exc),
+                        ) from exc
                     raise StartupStageError(
-                        "model_loading_error",
-                        f"Model Qwen3.5-4B gagal dimuat ke GPU/memori: {exc}",
+                        "server_startup_error",
+                        f"Mesin lokal llama-server gagal dijalankan: {exc}",
                         str(exc),
                     ) from exc
-                raise StartupStageError(
-                    "server_startup_error",
-                    f"Mesin lokal llama-server gagal dijalankan: {exc}",
-                    str(exc),
-                ) from exc
             except (ModelOOMError, ModelLoaderError) as exc:
-                raise StartupStageError(
-                    "model_loading_error",
-                    f"Gagal memuat model AI lokal: {exc}",
-                    str(exc),
-                ) from exc
+                fb_notice = None
+                try:
+                    fb_notice = self._try_fallback_from_experimental_startup(exc)
+                except Exception as fb_exc:
+                    exc = fb_exc
+                if fb_notice is not None:
+                    fallback_notice = fb_notice
+                else:
+                    raise StartupStageError(
+                        "model_loading_error",
+                        f"Gagal memuat model AI lokal: {exc}",
+                        str(exc),
+                    ) from exc
 
             self._check_cancelled()
             stage_timings[StartupStage.START_RUNTIME.value] = round(
@@ -541,6 +624,7 @@ class StartupManager(QObject):
                 preferred_name=preferred_name,
                 greeting_safe_thread_count=safe_thread_count,
                 retired_stale_threads=retired_count,
+                fallback_notice=fallback_notice,
             )
 
             with self._lock:

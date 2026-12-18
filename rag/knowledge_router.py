@@ -42,9 +42,11 @@ class KnowledgeRetrievalMode(str, Enum):
 
 
 class KnowledgeSourceClass(str, Enum):
-    """Explicit 4-class source attribution taxonomy (M6.7 Section 6)."""
+    """Explicit 6-class source attribution taxonomy (M6.7 + P0 Memory Restoration)."""
 
     PERSONAL_MEMORY = "PERSONAL_MEMORY"
+    PERSON_FACT = "PERSON_FACT"
+    SOCIAL_MEMORY = "SOCIAL_MEMORY"
     LOCAL_KNOWLEDGE = "LOCAL_KNOWLEDGE"
     EXTERNAL_WEB = "EXTERNAL_WEB"
     MODEL_KNOWLEDGE = "MODEL_KNOWLEDGE"
@@ -138,9 +140,12 @@ _EXPLICIT_WEB_CMD_RE = re.compile(
 
 # Personal self / relationship / recall cues
 _PERSONAL_SELF_RE = re.compile(
-    r"\b(?:aku|akunya|saya|gue|gw|diriku|namaku|kuliah(?:ku)?|kampus(?:ku)?|jurusan(?:ku)?|prodi(?:ku)?"
-    r"|semester(?:ku)?|magang(?:ku)?|pekerjaan(?:ku)?|proyek(?:ku)?|projek(?:ku)?|skripsi(?:ku)?"
-    r"|bidang(?:ku)?|hobi(?:ku)?|alamat(?:ku)?|keluargaku|temanku|ceritaku|pacar(?:ku)?|pasangan(?:ku)?)\b",
+    r"\b(?:aku|akunya|saya|gue|gw|diriku|namaku|lengkap(?:ku)?|panjangku|lahirku|ultahku|umurku|usiaku"
+    r"|nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))?|tanggal\s+lahir(?:ku|\s+(?:saya|aku))?|ulang\s*tahun(?:ku|\s+(?:saya|aku))?"
+    r"|panggilan(?:ku)?|kuliah(?:ku)?|kampus(?:ku)?|jurusan(?:ku)?|prodi(?:ku)?"
+    r"|semester(?:ku)?|magang(?:ku)?|peran(?:ku)?|pekerjaan(?:ku)?|profesi(?:ku)?|proyek(?:ku)?|projek(?:ku)?|skripsi(?:ku)?"
+    r"|bidang(?:ku)?|hobi(?:ku)?|domisili(?:ku)?|asalku|alamat(?:ku)?|rutinitas(?:ku)?|kebiasaan(?:ku)?|target(?:ku)?|tujuan(?:ku)?"
+    r"|keluargaku|temanku|ceritaku|pacar(?:ku)?|pasangan(?:ku)?)\b",
     re.IGNORECASE,
 )
 _PERSONAL_RECALL_RE = re.compile(

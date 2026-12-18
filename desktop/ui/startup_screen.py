@@ -298,7 +298,7 @@ class StartupScreen(QWidget):
         card_layout.addWidget(self._shimmer_bar)
 
         self._hint_lbl = QLabel(
-            "Menyiapkan Qwen3.5-4B lokal di GPU agar percakapan langsung responsif.",
+            "Menyiapkan model AI lokal di GPU agar percakapan langsung responsif.",
             status_card,
         )
         self._hint_lbl.setObjectName("startupHint")
@@ -438,6 +438,13 @@ class StartupScreen(QWidget):
                 padding: 6px;
             }
             """
+        )
+
+    def set_model_hint(self, model_display_name: str) -> None:
+        """Show the actual startup model name instead of a hardcoded model string."""
+        clean = (model_display_name or "").strip() or "model AI"
+        self._hint_lbl.setText(
+            f"Menyiapkan {clean} lokal di GPU agar percakapan langsung responsif."
         )
 
     def start_animation(self) -> None:

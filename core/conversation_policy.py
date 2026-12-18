@@ -53,9 +53,14 @@ def build_response_relevance_guidance(
         )
     if override == "detailed" or override.startswith("explanatory_persona") or scope in ("ANALYSIS", "ACTION_PLANNING", "EXPLANATION"):
         if length in ("medium", "deep"):
+            q_tail = (
+                " Akhiri dengan tuntas tanpa pertanyaan penutup atau basa-basi bantuan generik."
+                if int(max_questions) == 0
+                else " Hindari penutup generik."
+            )
             return (
                 f"PROPORSIONALITAS ({scope or 'TERSTRUKTUR'}): "
-                "Uraikan komprehensif & terstruktur sesuai permintaan, hubungkan fakta memori relevan, hindari penutup generik."
+                f"Uraikan komprehensif & terstruktur sesuai permintaan, hubungkan fakta memori relevan.{q_tail}"
             )
     if scope == "SIMPLE_SOCIAL" and (length == "very_short" or "casual" in lvl):
         q_hint = (
@@ -100,6 +105,90 @@ _RHETORICAL_TAG_Q_RE = re.compile(
     r"(,\s*(?:kan|bukan|ya|nggak|gak|sama\s+nggak|iya\s+kan|iya\s+nggak))\?",
     re.IGNORECASE,
 )
+
+# Repetitive chatbot/helpdesk closing questions & generic filler offers (ACI-POLISH-1).
+# Intentionally narrow so genuine reflective follow-ups and ambiguity clarifications are NEVER stripped.
+_ROBOTIC_CLOSING_HELP_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:apakah\s+)?ada\s+(?:hal\s+|sesuatu\s+)?lagi\s+yang\s+(?:bisa|dapat)\s+(?:aku|saya|ku)\s*bantu\b"
+    r"|(?:apakah\s+)?ada\s+(?:yang|hal\s+lain\s+yang)\s+(?:bisa|dapat)\s+(?:aku|saya|ku)\s*bantu(?:\s+lagi)?\b"
+    r"|(?:apakah\s+)?ada\s+(?:hal|pertanyaan|topik|info(?:rmasi)?)\s+lain\s+yang\s+(?:ingin|mau|perlu)\s+(?:kamu|anda)\s+(?:tanyakan|bahas|ketahui|diskusikan|cek)\b"
+    r"|(?:apakah\s+)?ada\s+lagi\s+yang\s+(?:ingin|mau|perlu)\s+(?:kamu|anda)\s+(?:tanyakan|bahas|ketahui|diskusikan|bantu)\b"
+    r"|is\s+there\s+anything\s+else\s+i\s+can\s+help(?:\s+you)?\s+with\b"
+    r"|anything\s+else\s+i\s+can\s+help\s+with\b"
+    r"|do\s+you\s+have\s+any\s+(?:other|more)\s+questions\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_GENERIC_CLOSING_OFFER_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:kalau|jika|bila)\s+ada\s+(?:hal|pertanyaan|kode|topik|sesuatu|info(?:rmasi)?|bantuan)?\s*lain\b[^.!?]{0,90}\b(?:beri\s+tahu|kasih\s+tahu|bilang|tanya(?:kan)?|hubungi|sampaikan)\b"
+    r"|(?:kalau|jika|bila)\s+(?:kamu|anda)\s+(?:butuh|perlu|ingin)\s+bantuan\s+lain\b"
+    r"|jangan\s+ragu\s+(?:untuk\s+)?(?:bertanya|tanya|menghubungi|bilang)\b"
+    r"|silakan\s+(?:bertanya|tanyakan|beri\s+tahu|kasih\s+tahu)\s+(?:jika|kalau|bila)\s+ada\s+(?:hal|pertanyaan)?\s*lain\b"
+    r"|(?:beri\s+tahu|kasih\s+tahu)\s+(?:aku|saya)\s+(?:ya\s+)?(?:kalau|jika|bila)\s+ada\s+(?:hal|pertanyaan|kode|lagi)\b"
+    r"|(?:mau|kita\s+mau)\s+(?:ngobrol(?:in)?|bahas)\s+apa\s+lagi(?:\s+(?:nih|ya|hari\s+ini|sekarang))?\s*\??\s*$"
+    r"|let\s+me\s+know\s+if\s+(?:you\s+need|there\s+is)\s+anything\s+else\b"
+    r"|feel\s+free\s+to\s+ask\s+if\s+you\s+have\s+any\s+(?:other|more)\s+questions\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def strip_generic_closing_questions(
+    text: str,
+    *,
+    preserve_reflective: bool = False,
+) -> str:
+    """Remove repetitive robotic closing questions/offers at the tail of a completed answer.
+
+    Guarantees:
+    - Never erases the entire reply (only trims trailing boilerplate when substantive text precedes it).
+    - Never touches code blocks or genuine reflective/empathic/clarification questions.
+    - When ``preserve_reflective=True``, only strips ultra-robotic helpdesk closings
+      ('Ada lagi yang bisa aku bantu hari ini?'), keeping warm reflective invitations intact.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+
+    def _is_generic_closing(sent: str) -> bool:
+        s = sent.strip()
+        if not s or "```" in s:
+            return False
+        if _ROBOTIC_CLOSING_HELP_RE.search(s):
+            return True
+        if not preserve_reflective and _GENERIC_CLOSING_OFFER_RE.search(s):
+            return True
+        return False
+
+    paragraphs = [p.strip() for p in cleaned.split("\n\n") if p.strip()]
+    if not paragraphs:
+        return cleaned
+
+    # Iteratively trim generic closing sentences ONLY from the end of the reply
+    while paragraphs:
+        last_para = paragraphs[-1]
+        if "```" in last_para:
+            break
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", last_para) if s.strip()]
+        trimmed_any = False
+        while sents and _is_generic_closing(sents[-1]):
+            # Ensure we still have substantive content left in this paragraph or earlier paragraphs
+            if len(sents) == 1 and len(paragraphs) == 1:
+                break
+            sents.pop()
+            trimmed_any = True
+        if not trimmed_any:
+            break
+        if sents:
+            paragraphs[-1] = " ".join(sents)
+            break
+        paragraphs.pop()
+
+    result = "\n\n".join(paragraphs).strip()
+    return result or cleaned
 
 
 def enforce_question_budget(text: str, max_questions: int) -> str:

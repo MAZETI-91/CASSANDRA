@@ -231,6 +231,7 @@ class PersonExtractor:
         skip: frozenset[str] = frozenset(),
     ) -> list[PersonNews]:
         mentioned, statements = self._mentioned(text, people)
+        own_keys = {name_key(n) for n in self._own_names}
         loose: list[NameStatement] = []
         for statement in statements:
             if name_key(statement.name) in skip:
@@ -238,6 +239,29 @@ class PersonExtractor:
             whom = self._whom(statement, text, mentioned)
             if whom is not None:
                 whom.statements.append(statement)
+            elif (
+                statement.kind is NameKind.FULL
+                and statement.about
+                and name_key(statement.about) not in own_keys
+                and len(statement.name.split()) >= 2
+            ):
+                # Explicit full-name definition for a named alias ("Nama lengkap Cici adalah Cinta Dina Puspita.")
+                # creates a grounded person record with canonical full name + alias even before a separate intro turn.
+                alias_stmt = NameStatement(
+                    NameKind.NICKNAME,
+                    statement.about,
+                    statement.start,
+                    statement.end,
+                    about=statement.about,
+                )
+                mentioned.append(
+                    _Mentioned(
+                        [(statement.start, statement.end)],
+                        name=statement.name,
+                        relationship=None,
+                        statements=[statement, alias_stmt],
+                    )
+                )
             elif not (statement.about or statement.about_relation or any(m.can_be_meant for m in mentioned)):
                 loose.append(statement)
         unclear = not any(m.can_be_meant for m in mentioned)

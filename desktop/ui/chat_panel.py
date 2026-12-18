@@ -169,6 +169,12 @@ class ChatPanel(QWidget):
         self._turn_metadata: dict[str, dict[str, Optional[str]]] = {}
         self._pending_image_paths: list[str] = []
         self._external_search_active: bool = False
+        self._vision_available: bool = True
+        self._active_profile_tier: str = "production"
+        self._active_profile_display: str = "Qwen3.5-4B Q4_K_M"
+        self._active_profile_modality: str = "vision"
+        self._experimental_warning_text: str = ""
+        self._runtime_warning_text: str = ""
 
         self.setObjectName("chatPanel")
         self._build_ui()
@@ -205,13 +211,85 @@ class ChatPanel(QWidget):
         self._input_field.setEnabled(allow_input)
         self._send_button.setEnabled(allow_input)
         if hasattr(self, "_attach_image_button"):
-            self._attach_image_button.setEnabled(allow_input)
+            self._attach_image_button.setEnabled(allow_input and self._vision_available)
 
     def set_external_search_active(self, active: bool) -> None:
         """Show/hide visible indicator pill when opt-in Exa External Search is active."""
         self._external_search_active = bool(active)
         if hasattr(self, "_external_web_badge"):
             self._external_web_badge.setVisible(self._external_search_active)
+
+    def set_runtime_profile_state(
+        self,
+        *,
+        display_name: str,
+        status_badge: str,
+        loaded: bool,
+        tier: str = "production",
+        modality: str = "vision",
+        vision_available: bool = True,
+        experimental_warning: str = "",
+        runtime_memory_warning: Optional[str] = None,
+    ) -> None:
+        """Update ChatPanel runtime badge, vision availability, footer, and warnings."""
+        self._active_profile_display = (display_name or "Qwen3.5-4B Q4_K_M").strip()
+        self._active_profile_tier = (tier or "production").strip().lower()
+        self._active_profile_modality = (modality or "text").strip().lower()
+        self._vision_available = bool(vision_available)
+        self._experimental_warning_text = (experimental_warning or "").strip()
+        self._runtime_warning_text = (runtime_memory_warning or "").strip()
+
+        if not self._vision_available and self._pending_image_paths:
+            self.clear_pending_images()
+
+        if hasattr(self, "_vision_badge"):
+            if self._vision_available:
+                self._vision_badge.setText("Vision: ON")
+                self._vision_badge.setObjectName("visionOnBadge")
+                self._vision_badge.setToolTip(
+                    f"Input gambar aktif pada {self._active_profile_display} (audio tidak diaktifkan)."
+                )
+            else:
+                self._vision_badge.setText("Vision: OFF")
+                self._vision_badge.setObjectName("visionOffBadge")
+                self._vision_badge.setToolTip(
+                    f"Profil {self._active_profile_display} berjalan dalam mode Text-Only. "
+                    "Ganti ke Gemma Vision atau Qwen3.5-4B untuk mengirim gambar."
+                )
+            self._vision_badge.style().unpolish(self._vision_badge)
+            self._vision_badge.style().polish(self._vision_badge)
+            self._vision_badge.setVisible(True)
+
+        if hasattr(self, "_attach_image_button"):
+            if self._vision_available:
+                self._attach_image_button.setToolTip(
+                    f"Lampirkan gambar lokal untuk dianalisis {self._active_profile_display}"
+                )
+            else:
+                self._attach_image_button.setToolTip(
+                    "Vision tidak aktif pada profil Text-Only — ganti ke Gemma Vision atau Qwen3.5-4B"
+                )
+        self._refresh_input_enabled()
+
+        if hasattr(self, "_runtime_notice_frame"):
+            warn_parts = [p for p in (self._experimental_warning_text, self._runtime_warning_text) if p]
+            if warn_parts:
+                self._runtime_notice_label.setText(" · ".join(warn_parts))
+                self._runtime_notice_frame.setVisible(True)
+            else:
+                self._runtime_notice_label.setText("")
+                self._runtime_notice_frame.setVisible(False)
+
+        self._model_loaded = bool(loaded)
+        self._idle_status_text = status_badge
+        tier_lbl = "Experimental" if self._active_profile_tier == "experimental" else "Production"
+        mode_lbl = "Vision" if self._vision_available else "Text"
+        state_lbl = "aktif" if loaded else "belum dimuat"
+        self._footer_meta.setText(
+            f"Lokal · {self._active_profile_display} ({tier_lbl} · {mode_lbl}, {state_lbl})"
+        )
+        if not self._is_loading and not self._error_message:
+            self.set_status(self._idle_status_text, level="ok" if loaded else "info")
 
     def pending_image_paths(self) -> list[str]:
         return list(self._pending_image_paths)
@@ -236,9 +314,15 @@ class ChatPanel(QWidget):
         return imgs
 
     def _on_pick_image_clicked(self) -> None:
+        if not self._vision_available:
+            self.set_error(
+                f"Mode Vision tidak aktif pada '{self._active_profile_display}' (Text-Only). "
+                "Klik tombol Model untuk beralih ke Gemma Vision atau Qwen3.5-4B."
+            )
+            return
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "Lampirkan Gambar untuk Qwen3.5-4B Vision",
+            f"Lampirkan Gambar untuk {self._active_profile_display}",
             "",
             "Images (*.png *.jpg *.jpeg *.webp *.bmp)",
         )
@@ -341,6 +425,12 @@ class ChatPanel(QWidget):
         self._status_label.setObjectName("statusLabel")
         status_header.addWidget(self._status_label, 1)
 
+        self._vision_badge = QLabel("Vision: ON", status_row)
+        self._vision_badge.setObjectName("visionOnBadge")
+        self._vision_badge.setToolTip("Status kemampuan Vision profil model aktif")
+        self._vision_badge.setVisible(False)
+        status_header.addWidget(self._vision_badge)
+
         self._external_web_badge = QLabel("Web Exa: AKTIF", status_row)
         self._external_web_badge.setObjectName("externalWebBadge")
         self._external_web_badge.setToolTip(
@@ -348,6 +438,15 @@ class ChatPanel(QWidget):
         )
         self._external_web_badge.setVisible(False)
         status_header.addWidget(self._external_web_badge)
+
+        self._model_switch_btn = QPushButton("Model", status_row)
+        self._model_switch_btn.setObjectName("footerActionButton")
+        self._model_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._model_switch_btn.setToolTip(
+            "Buka pemilih model lokal (Qwen3.5-4B Production / Gemma 4 E4B Experimental) & status RAM/VRAM"
+        )
+        self._model_switch_btn.clicked.connect(self.monitoring_requested.emit)
+        status_header.addWidget(self._model_switch_btn)
 
         status_layout.addLayout(status_header)
 
@@ -360,6 +459,18 @@ class ChatPanel(QWidget):
         status_layout.addWidget(self._loading_bar)
 
         root_layout.addWidget(status_row)
+
+        # Experimental / low-memory runtime warning banner (hidden until active)
+        self._runtime_notice_frame = QFrame(self)
+        self._runtime_notice_frame.setObjectName("runtimeWarningBanner")
+        self._runtime_notice_frame.setVisible(False)
+        rt_notice_layout = QHBoxLayout(self._runtime_notice_frame)
+        rt_notice_layout.setContentsMargins(10, 6, 10, 6)
+        self._runtime_notice_label = QLabel("", self._runtime_notice_frame)
+        self._runtime_notice_label.setObjectName("runtimeWarningLabel")
+        self._runtime_notice_label.setWordWrap(True)
+        rt_notice_layout.addWidget(self._runtime_notice_label, 1)
+        root_layout.addWidget(self._runtime_notice_frame)
 
         # Error banner (hidden by default)
         self._error_frame = QFrame(self)
@@ -615,6 +726,34 @@ class ChatPanel(QWidget):
                 padding: 1px 6px;
                 font-size: 9.5px;
                 font-weight: 600;
+            }
+            QLabel#visionOnBadge {
+                background-color: rgba(16, 185, 129, 0.18);
+                color: #6EE7B7;
+                border: 1px solid rgba(52, 211, 153, 0.40);
+                border-radius: 6px;
+                padding: 1px 6px;
+                font-size: 9.5px;
+                font-weight: 600;
+            }
+            QLabel#visionOffBadge {
+                background-color: rgba(71, 85, 105, 0.35);
+                color: #CBD5E1;
+                border: 1px solid rgba(100, 116, 139, 0.42);
+                border-radius: 6px;
+                padding: 1px 6px;
+                font-size: 9.5px;
+                font-weight: 600;
+            }
+            QFrame#runtimeWarningBanner {
+                background-color: rgba(120, 53, 15, 0.38);
+                border: 1px solid rgba(251, 191, 36, 0.46);
+                border-radius: 8px;
+            }
+            QLabel#runtimeWarningLabel {
+                color: #FDE68A;
+                font-size: 10px;
+                line-height: 1.3;
             }
             QProgressBar#loadingBar {
                 background-color: rgba(51, 65, 85, 0.7);
@@ -1142,6 +1281,8 @@ class ChatPanel(QWidget):
         self._memory_button.setEnabled(view.may_open_memory)
         self._review_feedback_button.setEnabled(view.may_open_memory)
         self._monitoring_button.setEnabled(view.may_administer)
+        if hasattr(self, "_model_switch_btn"):
+            self._model_switch_btn.setEnabled(view.may_administer)
         if hasattr(self, "_knowledge_button"):
             self._knowledge_button.setEnabled(view.may_administer)
 

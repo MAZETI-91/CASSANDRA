@@ -53,12 +53,25 @@ from core.model_loader import (
     ModelState,
     _measure_windows_ram_mb,
 )
+from core.model_profiles import (
+    ModelProfile,
+    PreflightCheckResult,
+    build_production_qwen_profile,
+    evaluate_profile_preflight,
+    evaluate_runtime_memory_warning,
+)
 from core.prompt_manager import PromptManager
 
 logger = logging.getLogger(__name__)
 
 _THINK_EXTRACT_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
+_GEMMA4_THOUGHT_RE = re.compile(
+    r"<\|channel>thought\s*(.*?)<channel\|>", re.DOTALL | re.IGNORECASE
+)
+_UNCLOSED_GEMMA4_THOUGHT_RE = re.compile(
+    r"<\|channel>thought.*$", re.DOTALL | re.IGNORECASE
+)
 
 
 def query_nvidia_smi_vram_mb(
@@ -113,7 +126,7 @@ def strip_reasoning_from_content(
     raw_content: Optional[str],
     existing_reasoning: Optional[str] = None,
 ) -> tuple[str, Optional[str]]:
-    """Separate any <think>...</think> blocks from final user-facing content."""
+    """Separate any <think>...</think> or Gemma 4 <|channel>thought...<channel|> blocks."""
     text = str(raw_content or "")
     reasoning_parts: list[str] = []
     if existing_reasoning and str(existing_reasoning).strip():
@@ -125,7 +138,13 @@ def strip_reasoning_from_content(
             reasoning_parts.append(thought)
     cleaned = _THINK_EXTRACT_RE.sub("", text)
 
-    # Defensively remove unclosed <think>... if generation hit max_tokens mid-thought
+    for match in _GEMMA4_THOUGHT_RE.finditer(cleaned):
+        thought = match.group(1).strip()
+        if thought:
+            reasoning_parts.append(thought)
+    cleaned = _GEMMA4_THOUGHT_RE.sub("", cleaned)
+
+    # Defensively remove unclosed <think>... or <|channel>thought... if generation hit max_tokens
     unclosed = _UNCLOSED_THINK_RE.search(cleaned)
     if unclosed:
         tail_thought = unclosed.group(0).replace("<think>", "").strip()
@@ -133,7 +152,14 @@ def strip_reasoning_from_content(
             reasoning_parts.append(tail_thought)
         cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
 
-    cleaned = cleaned.replace("</think>", "").strip()
+    unclosed_g4 = _UNCLOSED_GEMMA4_THOUGHT_RE.search(cleaned)
+    if unclosed_g4:
+        tail_thought = re.sub(r"^<\|channel>thought\s*", "", unclosed_g4.group(0), flags=re.IGNORECASE).strip()
+        if tail_thought:
+            reasoning_parts.append(tail_thought)
+        cleaned = _UNCLOSED_GEMMA4_THOUGHT_RE.sub("", cleaned)
+
+    cleaned = cleaned.replace("</think>", "").replace("<channel|>", "").strip()
     merged_reasoning = "\n".join(reasoning_parts).strip() or None
     return cleaned, merged_reasoning
 
@@ -332,8 +358,11 @@ class LlamaCppBackend:
             ]
         ] = None,
         memory_probe: Optional[Callable[[], MemorySnapshot]] = None,
+        active_profile: Optional[ModelProfile] = None,
     ) -> None:
         self._manager = server_manager
+        self._base_server_config: LlamaServerConfig = server_manager.config
+        self._active_profile: Optional[ModelProfile] = active_profile
         self._active_model_id = active_model_id.strip()
         self._base_model = base_model.strip()
         self._quantization = (quantization or "Q4_K_M").strip()
@@ -355,6 +384,8 @@ class LlamaCppBackend:
         self._state: ModelState = ModelState.UNLOADED
         self._last_error: Optional[str] = None
         self._active_ngl: int = int(server_manager.config.n_gpu_layers)
+        self._last_preflight: Optional[PreflightCheckResult] = None
+        self._last_runtime_warning: Optional[str] = None
 
     @classmethod
     def from_app_config(
@@ -368,6 +399,7 @@ class LlamaCppBackend:
         reg_cfg = cfg.get("model_registry", {}) if isinstance(cfg.get("model_registry"), dict) else {}
         server_cfg = LlamaServerConfig.from_app_config(cfg)
         manager = LlamaServerManager(config=server_cfg, project_root=project_root)
+        prod_profile = build_production_qwen_profile(cfg)
         return cls(
             server_manager=manager,
             active_model_id=str(lc_cfg.get("model_alias", "qwen35-4b-q4-k-m")),
@@ -379,6 +411,7 @@ class LlamaCppBackend:
             request_timeout_s=float(lc_cfg.get("request_timeout_s", 120.0)),
             min_free_ram_mb=float(reg_cfg.get("min_free_ram_mb", 512.0)),
             min_free_vram_mb=float(reg_cfg.get("min_free_vram_mb", 1600.0)),
+            active_profile=prod_profile,
         )
 
     @property
@@ -438,6 +471,38 @@ class LlamaCppBackend:
     def last_error(self) -> Optional[str]:
         return self._last_error or self._manager.last_error
 
+    @property
+    def active_profile(self) -> Optional[ModelProfile]:
+        return self._active_profile
+
+    @property
+    def last_preflight(self) -> Optional[PreflightCheckResult]:
+        return self._last_preflight
+
+    @property
+    def last_runtime_warning(self) -> Optional[str]:
+        return self._last_runtime_warning
+
+    def apply_profile(self, profile: ModelProfile) -> None:
+        """Apply an isolated ModelProfile strictly to this backend and its LlamaServerManager.
+
+        Never leaks flags (such as --lazy-mode, mmproj, or reasoning_format) across profiles.
+        """
+        with self._lock:
+            self._active_profile = profile
+            self._active_model_id = profile.model_id
+            self._base_model = profile.base_model
+            self._quantization = profile.quantization
+            self._model_path = profile.model_path
+            self._model_sha256 = profile.model_sha256
+            self._context_length = max(512, int(profile.context_length))
+            self._min_free_ram_mb = float(profile.min_free_ram_mb)
+            self._min_free_vram_mb = float(profile.min_free_vram_mb)
+            self._active_ngl = int(profile.n_gpu_layers)
+            self._last_runtime_warning = None
+            scoped_cfg = profile.to_server_config(self._base_server_config)
+            self._manager.update_config(scoped_cfg)
+
     def configure_model(
         self,
         *,
@@ -459,24 +524,43 @@ class LlamaCppBackend:
             if context_length is not None:
                 self._context_length = max(512, int(context_length))
 
-    def _check_memory_headroom(self) -> Optional[str]:
+    def run_preflight_check(
+        self,
+        profile: Optional[ModelProfile] = None,
+    ) -> PreflightCheckResult:
+        """Measure actual Windows RAM and NVIDIA GPU VRAM against target profile thresholds."""
         snap = self._memory_probe()
-        if (
-            snap.vram_free_mb is not None
-            and snap.vram_free_mb < self._min_free_vram_mb
-        ):
-            return (
-                f"VRAM bebas tidak mencukupi untuk memuat Qwen3.5 GGUF "
-                f"({snap.vram_free_mb:.0f} MiB bebas, minimum {self._min_free_vram_mb:.0f} MiB)."
+        target = profile or self._active_profile
+        if target is None:
+            target = ModelProfile(
+                model_id=self._active_model_id,
+                display_name=self._active_model_id,
+                short_label=self._active_model_id.upper(),
+                tier="production",
+                status="stable",
+                modality="vision" if not self._manager.config.no_mmproj else "text",
+                base_model=self._base_model,
+                base_model_revision=None,
+                runtime_backend="llama.cpp",
+                quantization=self._quantization,
+                expected_architecture=self._manager.config.expected_architecture,
+                model_path=self._model_path,
+                model_sha256=self._model_sha256,
+                context_length=self._context_length,
+                min_free_ram_mb=self._min_free_ram_mb,
+                min_free_vram_mb=self._min_free_vram_mb,
+                preflight_provisional=False,
             )
-        if (
-            snap.ram_available_mb is not None
-            and snap.ram_available_mb < self._min_free_ram_mb
-        ):
-            return (
-                f"RAM sistem bebas terlalu rendah untuk menjalankan llama-server "
-                f"({snap.ram_available_mb:.0f} MiB bebas, minimum {self._min_free_ram_mb:.0f} MiB)."
-            )
+        result = evaluate_profile_preflight(target, snap)
+        self._last_preflight = result
+        return result
+
+    def _check_memory_headroom(self) -> Optional[str]:
+        res = self.run_preflight_check(self._active_profile)
+        if not res.ok:
+            if res.recovery_hint:
+                return f"{res.blocking_reason} {res.recovery_hint}"
+            return res.blocking_reason
         return None
 
     def load(self) -> dict[str, Any]:
@@ -521,6 +605,11 @@ class LlamaCppBackend:
                 attempts.append((fb_ngl, False if not self._manager.config.no_mmproj else None))
 
             last_exc: Optional[Exception] = None
+            enforce_real_sha = (
+                self._model_sha256
+                if getattr(self._manager, "_popen_factory", None) is None
+                else None
+            )
             for idx, (ngl, mm_offload) in enumerate(attempts):
                 try:
                     start_kwargs: dict[str, Any] = {
@@ -528,13 +617,17 @@ class LlamaCppBackend:
                         "model_alias": self._active_model_id,
                         "context_length": self._context_length,
                         "n_gpu_layers": ngl,
-                        "expected_sha256": None,
+                        "expected_sha256": enforce_real_sha,
                     }
                     if mm_offload is not None:
                         start_kwargs["mmproj_offload"] = mm_offload
                     status = self._manager.start(**start_kwargs)
                     self._active_ngl = ngl
                     self._state = ModelState.READY
+                    post_snap = self._memory_probe()
+                    self._last_runtime_warning = evaluate_runtime_memory_warning(
+                        self._active_profile, post_snap
+                    )
                     return status
                 except LlamaServerStartupError as exc:
                     last_exc = exc
@@ -559,13 +652,36 @@ class LlamaCppBackend:
             assert last_exc is not None
             raise last_exc
 
-    def unload(self) -> MemorySnapshot:
-        """Stop CASSANDRA's owned llama-server and measure freed memory."""
+    def unload(self, *, wait_vram_release_s: float = 3.5) -> MemorySnapshot:
+        """Stop CASSANDRA's owned llama-server and confirm GPU VRAM / RAM release."""
         with self._lock:
+            was_alive = self._manager.is_process_alive
+            before_snap = self._memory_probe() if was_alive else None
             self._manager.stop()
             self._state = ModelState.UNLOADED
             self._last_error = None
-            return self._memory_probe()
+            self._last_runtime_warning = None
+
+            # Wait briefly for Windows WDDM / CUDA driver to reclaim released VRAM on real GPU runs
+            snap = self._memory_probe()
+            if (
+                was_alive
+                and getattr(self._manager, "_popen_factory", None) is None
+                and wait_vram_release_s > 0
+                and before_snap is not None
+                and before_snap.vram_allocated_mb is not None
+                and before_snap.vram_allocated_mb > 512.0
+            ):
+                deadline = time.monotonic() + float(wait_vram_release_s)
+                while time.monotonic() < deadline:
+                    if (
+                        snap.vram_allocated_mb is not None
+                        and snap.vram_allocated_mb < max(512.0, before_snap.vram_allocated_mb * 0.45)
+                    ):
+                        break
+                    time.sleep(0.25)
+                    snap = self._memory_probe()
+            return snap
 
     def health_check(self) -> tuple[bool, str]:
         if not self._manager.is_process_alive:
@@ -579,11 +695,24 @@ class LlamaCppBackend:
 
     def status_summary(self) -> dict[str, Any]:
         srv = self._manager.status_summary()
+        prof = self._active_profile
+        vision_on = bool(srv.get("vision_enabled", False))
+        status_badge = (
+            prof.format_status_badge(online=self.is_loaded, vision_active=vision_on)
+            if prof is not None
+            else f"{self._active_model_id.upper()} | {'ONLINE' if self.is_loaded else 'OFFLINE'}"
+        )
         return {
             "state": self.state.value,
             "is_loaded": self.is_loaded,
             "model_id": self._base_model,
             "active_model_id": self._active_model_id,
+            "display_name": prof.display_name if prof is not None else self._active_model_id,
+            "tier": prof.tier if prof is not None else "production",
+            "modality": prof.modality if prof is not None else ("vision" if vision_on else "text"),
+            "vision_enabled": vision_on,
+            "audio_enabled": False,
+            "status_badge": status_badge,
             "runtime_backend": self.backend_name,
             "runtime_version": self.runtime_version,
             "quantization": self._quantization,
@@ -595,6 +724,8 @@ class LlamaCppBackend:
             "adapter_path": None,
             "adapter_sha256": None,
             "server": srv,
+            "preflight": self._last_preflight.to_dict() if self._last_preflight else None,
+            "runtime_memory_warning": self._last_runtime_warning,
             "last_error": self.last_error,
         }
 
@@ -609,10 +740,21 @@ class LlamaCppBackend:
         if request.cancel_event is not None and request.cancel_event.is_set():
             raise BackendCancelledError("Permintaan dibatalkan.")
 
+        eff_max_tokens = max(16, int(request.max_new_tokens))
+        srv_budget = getattr(self._manager.config, "reasoning_budget", None)
+        if request.enable_thinking and isinstance(srv_budget, int) and srv_budget > 0:
+            # Reserve explicit visible-answer headroom above server reasoning_budget so Gemma never
+            # exhausts max_tokens inside <|channel>thought and returns an empty visible reply.
+            max_ctx_cap = max(512, int(self._context_length) - 1024)
+            eff_max_tokens = min(
+                max_ctx_cap,
+                max(eff_max_tokens, srv_budget + max(320, int(request.max_new_tokens))),
+            )
+
         payload: dict[str, Any] = {
             "model": self._active_model_id,
             "messages": request.messages,
-            "max_tokens": max(16, int(request.max_new_tokens)),
+            "max_tokens": eff_max_tokens,
             "stream": False,
             "chat_template_kwargs": {
                 "enable_thinking": bool(request.enable_thinking),
@@ -708,6 +850,7 @@ class LlamaCppBackend:
 
         snap = self._memory_probe()
         peak_vram_mb = snap.vram_allocated_mb
+        self._last_runtime_warning = evaluate_runtime_memory_warning(self._active_profile, snap)
 
         return BackendGenerateResponse(
             content=PromptManager.strip_residual_think_tags(clean_content),
@@ -719,6 +862,241 @@ class LlamaCppBackend:
             latency_ms=round(elapsed_ms, 2),
             tokens_per_second=tps,
             peak_vram_mb=peak_vram_mb,
+            device=self.device,
+            dtype=self._quantization,
+            runtime_backend=self.backend_name,
+            runtime_version=self.runtime_version,
+            model_sha256=self._model_sha256,
+            thinking_disabled=not bool(request.enable_thinking),
+            timings=dict(timings),
+        )
+
+    def generate_stream(
+        self,
+        request: BackendGenerateRequest,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> BackendGenerateResponse:
+        """Call POST /v1/chat/completions with SSE streaming (compatible with Qwen & Gemma 4)."""
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            raise BackendCancelledError("Permintaan dibatalkan.")
+        if not self.is_loaded:
+            self.load()
+        if request.cancel_event is not None and request.cancel_event.is_set():
+            raise BackendCancelledError("Permintaan dibatalkan.")
+
+        eff_max_tokens = max(16, int(request.max_new_tokens))
+        srv_budget = getattr(self._manager.config, "reasoning_budget", None)
+        if request.enable_thinking and isinstance(srv_budget, int) and srv_budget > 0:
+            max_ctx_cap = max(512, int(self._context_length) - 1024)
+            eff_max_tokens = min(
+                max_ctx_cap,
+                max(eff_max_tokens, srv_budget + max(320, int(request.max_new_tokens))),
+            )
+
+        payload: dict[str, Any] = {
+            "model": self._active_model_id,
+            "messages": request.messages,
+            "max_tokens": eff_max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {
+                "enable_thinking": bool(request.enable_thinking),
+            },
+        }
+        if request.do_sample:
+            payload["temperature"] = float(request.temperature)
+            payload["top_p"] = float(request.top_p)
+            payload["top_k"] = int(request.top_k)
+        else:
+            payload["temperature"] = 0.0
+        if request.repetition_penalty and float(request.repetition_penalty) != 1.0:
+            payload["repeat_penalty"] = float(request.repetition_penalty)
+        if request.presence_penalty and float(request.presence_penalty) > 0.0:
+            payload["presence_penalty"] = float(request.presence_penalty)
+        if request.seed is not None:
+            payload["seed"] = int(request.seed)
+        if not request.reuse_prompt_cache:
+            payload["cache_prompt"] = False
+        if request.tools:
+            payload["tools"] = request.tools
+            payload["tool_choice"] = "auto"
+            payload["parallel_tool_calls"] = bool(request.parallel_tool_calls)
+
+        timeout_s = (
+            float(request.timeout_s)
+            if request.timeout_s is not None
+            else self._request_timeout_s
+        )
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn = http.client.HTTPConnection(
+            self._manager.host, int(self._manager.port), timeout=max(1.0, timeout_s)
+        )
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        timings: dict[str, Any] = {}
+        usage: dict[str, Any] = {}
+        finish_reason = "stop"
+        t0 = time.perf_counter()
+        in_hidden_thought = False
+        pending_tag_buf = ""
+
+        def _emit_safe_visible(raw_tok: str) -> None:
+            nonlocal in_hidden_thought, pending_tag_buf
+            if not callable(on_token):
+                return
+            buf = pending_tag_buf + raw_tok
+            pending_tag_buf = ""
+            while buf:
+                if in_hidden_thought:
+                    end_g4 = buf.find("<channel|>")
+                    end_th = buf.lower().find("</think>")
+                    ends = [p for p in ((end_g4, 10), (end_th, 8)) if p[0] >= 0]
+                    if ends:
+                        pos, ln = min(ends, key=lambda x: x[0])
+                        buf = buf[pos + ln :]
+                        in_hidden_thought = False
+                        continue
+                    pending_tag_buf = buf[-12:]
+                    return
+                start_g4 = buf.find("<|channel>thought")
+                start_th = buf.lower().find("<think>")
+                starts = [p for p in ((start_g4, 17), (start_th, 7)) if p[0] >= 0]
+                if starts:
+                    pos, ln = min(starts, key=lambda x: x[0])
+                    if pos > 0:
+                        on_token(buf[:pos])
+                    buf = buf[pos + ln :]
+                    in_hidden_thought = True
+                    continue
+                lt = buf.rfind("<")
+                if lt >= 0 and (len(buf) - lt) < 18:
+                    if lt > 0:
+                        on_token(buf[:lt])
+                    pending_tag_buf = buf[lt:]
+                    return
+                on_token(buf)
+                return
+
+        try:
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=body_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err_body = resp.read().decode("utf-8", errors="replace")[:220]
+                raise BackendError(f"llama-server SSE mengembalikan HTTP {resp.status}: {err_body}")
+            while True:
+                if request.cancel_event is not None and request.cancel_event.is_set():
+                    raise BackendCancelledError("Permintaan dibatalkan.")
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(chunk.get("timings"), dict):
+                    timings = chunk["timings"]
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    c0 = choices[0]
+                    if c0.get("finish_reason"):
+                        finish_reason = str(c0["finish_reason"])
+                    delta = c0.get("delta") or {}
+                    c_tok = delta.get("content")
+                    r_tok = delta.get("reasoning_content")
+                    t_toks = delta.get("tool_calls")
+                    if c_tok:
+                        tok_str = str(c_tok)
+                        content_parts.append(tok_str)
+                        _emit_safe_visible(tok_str)
+                    if r_tok:
+                        reasoning_parts.append(str(r_tok))
+                    if isinstance(t_toks, list):
+                        for tc in t_toks:
+                            idx = int(tc.get("index", 0))
+                            entry = tool_calls_acc.setdefault(
+                                idx,
+                                {"id": tc.get("id") or f"call_{idx}", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                entry["function"]["name"] += str(fn["name"])
+                            if fn.get("arguments"):
+                                entry["function"]["arguments"] += str(fn["arguments"])
+        except (socket.timeout, TimeoutError) as exc:
+            raise BackendTimeoutError(
+                f"Permintaan streaming ke llama-server melebihi batas waktu ({timeout_s:.1f} dtk)."
+            ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            if request.cancel_event is not None and request.cancel_event.is_set():
+                raise BackendCancelledError("Permintaan dibatalkan.") from exc
+            raise BackendError(f"Koneksi streaming llama-server gagal: {exc}") from exc
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if pending_tag_buf and not in_hidden_thought and callable(on_token):
+            safe_tail, _ = strip_reasoning_from_content(pending_tag_buf)
+            if safe_tail:
+                on_token(safe_tail)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        clean_content, extracted_reasoning = strip_reasoning_from_content(
+            "".join(content_parts), "".join(reasoning_parts) or None
+        )
+        raw_tcs = [tool_calls_acc[i] for i in sorted(tool_calls_acc)] if tool_calls_acc else None
+        tool_calls = parse_tool_calls(raw_tcs)
+        prompt_tokens = int(
+            usage.get("prompt_tokens")
+            if usage.get("prompt_tokens") is not None
+            else timings.get("prompt_n", 0) or 0
+        )
+        generated_tokens = int(
+            usage.get("completion_tokens")
+            if usage.get("completion_tokens") is not None
+            else timings.get("predicted_n", 0) or 0
+        )
+        tps = None
+        if timings.get("predicted_per_second") is not None:
+            try:
+                tps = round(float(timings["predicted_per_second"]), 2)
+            except (TypeError, ValueError):
+                tps = None
+        if tps is None and generated_tokens > 0 and elapsed_ms > 0:
+            tps = round(generated_tokens / (elapsed_ms / 1000.0), 2)
+
+        snap = self._memory_probe()
+        self._last_runtime_warning = evaluate_runtime_memory_warning(self._active_profile, snap)
+        return BackendGenerateResponse(
+            content=PromptManager.strip_residual_think_tags(clean_content),
+            reasoning_content=extracted_reasoning,
+            tool_calls=tool_calls,
+            finish_reason=finish_reason,
+            prompt_tokens=prompt_tokens,
+            generated_tokens=generated_tokens,
+            latency_ms=round(elapsed_ms, 2),
+            tokens_per_second=tps,
+            peak_vram_mb=snap.vram_allocated_mb,
             device=self.device,
             dtype=self._quantization,
             runtime_backend=self.backend_name,

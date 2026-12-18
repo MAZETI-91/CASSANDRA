@@ -79,6 +79,7 @@ from core.model_loader import (
     reset_shared_model_loader,
 )
 from core.model_monitor import ModelMonitor
+from core.model_profiles import ModelProfileCatalog
 from core.model_registry import ModelRegistry, ModelVersion
 from core.startup_manager import StartupManager, StartupResult
 from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
@@ -589,6 +590,7 @@ class InferenceWorker(QObject):
                 target_version=target_version,
                 fallback_version=fb,
                 load_now=True,
+                status_callback=self._emit_status,
             )
         else:
             result = self._engine.model_loader.switch_model(
@@ -605,13 +607,19 @@ class InferenceWorker(QObject):
         backend_label = (
             "llama.cpp" if self._engine_backend_name() == "llama.cpp" else "CUDA"
         )
+        rt_status = (
+            self._engine.runtime_status_summary()
+            if hasattr(self._engine, "runtime_status_summary")
+            else {}
+        )
+        badge = str(rt_status.get("status_badge") or "").strip()
         if result.loaded_now:
             self.model_state_changed.emit(
-                True, f"Siap · {result.active_model_id} aktif ({backend_label})"
+                True, badge or f"Siap · {result.active_model_id} aktif ({backend_label})"
             )
         else:
             self.model_state_changed.emit(
-                False, f"Siap · {result.active_model_id} (belum dimuat)"
+                False, badge or f"Siap · {result.active_model_id} (belum dimuat)"
             )
         self.switch_finished.emit(result)
 
@@ -713,6 +721,8 @@ class ChatSessionController(QObject):
     turn_completed = Signal(object)
     turn_failed = Signal(str)
     model_switched = Signal(object)
+    model_unloaded = Signal()
+    switch_status_updated = Signal(str)
     memory_updated = Signal(object)
     session_closed = Signal()
 
@@ -724,12 +734,14 @@ class ChatSessionController(QObject):
         config: Optional[dict[str, Any]] = None,
         memory_extractor: Optional[MemoryExtractor] = None,
         profile_context: Optional[ProfileContext] = None,
+        profile_catalog: Optional[ModelProfileCatalog] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
         self._chat_panel = chat_panel
         self._engine = engine
         self._registry = registry
+        self._profile_catalog = profile_catalog or getattr(engine, "profile_catalog", None)
         self._config = config or {}
         self._memory_extractor = memory_extractor
         self._cancel_event = threading.Event()
@@ -1001,16 +1013,26 @@ class ChatSessionController(QObject):
         self._task_queue.put(("unload",))
 
     def request_switch_model(self, target_model_id: str) -> None:
-        """Safely switch active model on the background worker thread with fallback."""
-        if self._shutting_down or self._busy or self._registry is None:
+        """Safely switch active model/profile on the background worker thread with fallback."""
+        if self._shutting_down or self._busy:
             return
-        target = self._registry.get_model(target_model_id)
+        target: Optional[ModelVersion] = None
+        if self._profile_catalog is not None:
+            prof = self._profile_catalog.get_profile(target_model_id)
+            if prof is not None:
+                target = prof.to_model_version(active_status=False)
+        if target is None and self._registry is not None:
+            target = self._registry.get_model(target_model_id)
         if target is None:
             self._chat_panel.set_error(
-                f"Model '{target_model_id}' tidak ditemukan di registry."
+                f"Model '{target_model_id}' tidak ditemukan di registry/profil."
             )
             return
-        fallback = self._registry.get_fallback_model(self._config)
+        fallback = (
+            self._profile_catalog.fallback_profile.to_model_version(active_status=True)
+            if self._profile_catalog is not None
+            else (self._registry.get_fallback_model(self._config) if self._registry is not None else None)
+        )
         self._busy = True
         self._pending_switch_target = target.model_id
         self._cancel_event.clear()
@@ -1020,18 +1042,51 @@ class ChatSessionController(QObject):
         )
         self._task_queue.put(("switch", target, fallback))
 
+    def sync_chat_panel_runtime_badge(
+        self, *, notice_override: Optional[str] = None
+    ) -> None:
+        """Push active profile badge, vision state, and runtime warnings to ChatPanel."""
+        if not hasattr(self._chat_panel, "set_runtime_profile_state"):
+            return
+        prof = getattr(self._engine, "active_profile", None)
+        rt = (
+            self._engine.runtime_status_summary()
+            if hasattr(self._engine, "runtime_status_summary")
+            else {}
+        )
+        if prof is not None:
+            loaded = bool(rt.get("is_loaded", False))
+            vis_active = bool(rt.get("vision_enabled", False)) if loaded else prof.supports_vision
+            badge = prof.format_status_badge(online=loaded, vision_active=vis_active)
+            mem_warn = notice_override or rt.get("runtime_memory_warning")
+            self._chat_panel.set_runtime_profile_state(
+                display_name=prof.display_name,
+                status_badge=badge,
+                loaded=loaded,
+                tier=prof.tier,
+                modality=prof.modality,
+                vision_available=vis_active,
+                experimental_warning=prof.experimental_warning if prof.is_experimental else "",
+                runtime_memory_warning=mem_warn,
+            )
+
     @Slot(str)
     def _on_status_updated(self, message: str) -> None:
         if self._shutting_down:
             return
         if self._chat_panel.is_loading:
             self._chat_panel.set_status(message, level="loading")
+        if self._pending_switch_target is not None:
+            self.switch_status_updated.emit(message)
 
     @Slot(bool, str)
     def _on_model_state_changed(self, is_loaded: bool, detail: str) -> None:
         if self._shutting_down:
             return
-        self._chat_panel.set_model_loaded(is_loaded, detail=detail)
+        if getattr(self._engine, "active_profile", None) is not None:
+            self.sync_chat_panel_runtime_badge()
+        else:
+            self._chat_panel.set_model_loaded(is_loaded, detail=detail)
 
     @Slot(object)
     def _on_generation_finished(self, result: object) -> None:
@@ -1121,6 +1176,8 @@ class ChatSessionController(QObject):
                 model_id=result.model_id,
             )
             self._chat_panel.set_loading(False)
+            if getattr(self._engine, "active_profile", None) is not None:
+                self.sync_chat_panel_runtime_badge()
             self.turn_completed.emit(result)
         else:
             self._busy = False
@@ -1176,6 +1233,8 @@ class ChatSessionController(QObject):
         if self._shutting_down:
             return
         self._chat_panel.set_loading(False)
+        self.sync_chat_panel_runtime_badge()
+        self.model_unloaded.emit()
 
     @Slot(object)
     def _on_switch_finished(self, result: object) -> None:
@@ -1189,6 +1248,8 @@ class ChatSessionController(QObject):
         if isinstance(result, SwitchResult):
             if self._registry is not None:
                 try:
+                    # Only update canonical SQLite active_status for registered production models;
+                    # experimental Gemma profiles stay session-level unless owner opts in separately.
                     if self._registry.get_model(result.active_model_id) is not None:
                         self._registry.set_active_model(result.active_model_id)
                     status = (
@@ -1205,6 +1266,14 @@ class ChatSessionController(QObject):
                     )
                 except Exception as exc:
                     logger.warning("Failed to audit model switch event: %s", exc)
+
+            if self._profile_catalog is not None:
+                rem_flag, _ = self._profile_catalog.read_remembered_selection()
+                if rem_flag and result.success:
+                    self._profile_catalog.save_remembered_selection(
+                        remember=True, model_id=result.active_model_id
+                    )
+                self.sync_chat_panel_runtime_badge()
 
             if not result.success:
                 self._chat_panel.set_error(
@@ -1721,9 +1790,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Lazy local inference controller bound to active registered model (no eager GPU load)
     model_loader = get_shared_model_loader(config)
+    profile_catalog = ModelProfileCatalog.from_app_config(config, project_root=PROJECT_ROOT)
     llama_backend = LlamaCppBackend.from_app_config(config, project_root=PROJECT_ROOT)
-    active_model = model_registry.get_active_model()
-    fallback_model = model_registry.get_fallback_model(config)
+    startup_profile = profile_catalog.resolve_startup_profile()
+    active_model = startup_profile.to_model_version(active_status=True)
+    fallback_model = (
+        profile_catalog.fallback_profile.to_model_version(active_status=True)
+        if profile_catalog.fallback_profile.model_id != startup_profile.model_id
+        else model_registry.get_fallback_model(config)
+    )
 
     # Safe read-only local tool orchestrator (policy-gated, bounded <= 3 rounds)
     lc_cfg = config.get("llama_cpp", {})
@@ -1762,6 +1837,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         registry=model_registry,
         fallback_version=fallback_model,
         tool_orchestrator=tool_orchestrator,
+        profile_catalog=profile_catalog,
     )
 
     # M6 Local Multimodal Knowledge RAG + Hybrid Personal Memory Vector Index + Opt-In Exa
@@ -1900,8 +1976,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         config=config,
         memory_extractor=memory_extractor,
         profile_context=profile_context,
+        profile_catalog=profile_catalog,
         parent=widget,
     )
+    controller.sync_chat_panel_runtime_badge()
 
     feedback_collector = FeedbackCollector(store=experience_store)
     dataset_builder = DatasetBuilder(
@@ -1937,19 +2015,30 @@ def main(argv: Optional[list[str]] = None) -> int:
             registry=model_registry,
             model_loader=model_loader,
             engine=engine,
+            profile_catalog=profile_catalog,
             on_switch_requested=controller.request_switch_model,
             on_unload_requested=controller.request_unload,
+            on_remember_selection_changed=lambda rem, mid: profile_catalog.save_remembered_selection(
+                remember=rem, model_id=mid
+            ),
             parent=widget,
         )
         controller.model_switched.connect(dlg.handle_switch_completed)
+        controller.model_unloaded.connect(dlg.refresh_dashboard)
+        controller.switch_status_updated.connect(dlg.show_notification)
         active_monitor_dlg[0] = dlg
         try:
             dlg.exec()
         finally:
-            try:
-                controller.model_switched.disconnect(dlg.handle_switch_completed)
-            except (RuntimeError, TypeError):
-                pass
+            for sig, slot in (
+                (controller.model_switched, dlg.handle_switch_completed),
+                (controller.model_unloaded, dlg.refresh_dashboard),
+                (controller.switch_status_updated, dlg.show_notification),
+            ):
+                try:
+                    sig.disconnect(slot)
+                except (RuntimeError, TypeError):
+                    pass
             active_monitor_dlg[0] = None
 
     widget.chat_panel.monitoring_requested.connect(_open_monitoring_dialog)
@@ -2088,6 +2177,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     session = sessions.start(identified=not args.smoke_prompt.strip())
 
     if preload_on_launch:
+        if hasattr(widget.startup_screen, "set_model_hint"):
+            widget.startup_screen.set_model_hint(startup_profile.display_name)
         widget.show_startup_screen()
         startup_manager = StartupManager(
             engine=engine,
@@ -2104,20 +2195,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         def _on_startup_ready(result: object) -> None:
             if isinstance(result, StartupResult):
-                backend_lbl = (
-                    "llama.cpp CUDA"
-                    if result.runtime_backend == "llama.cpp"
-                    else result.runtime_backend
-                )
-                active_mv = model_registry.get_active_model()
-                model_lbl = (
-                    f"{active_mv.display_name} ({result.model_id})"
-                    if active_mv is not None and active_mv.model_id == result.model_id
-                    else result.model_id
-                )
-                widget.chat_panel.set_model_loaded(
-                    True,
-                    detail=f"Siap · {model_lbl} aktif ({backend_lbl})",
+                controller.sync_chat_panel_runtime_badge(
+                    notice_override=getattr(result, "fallback_notice", None)
                 )
                 if (
                     result.greeting_result is not None

@@ -13,6 +13,7 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QFrame,
@@ -31,6 +32,12 @@ from PySide6.QtWidgets import (
 
 from core.model_loader import ModelLoader, SwitchResult, measure_memory_snapshot
 from core.model_monitor import ModelMonitor, MonitoringSummary, TimeFilter
+from core.model_profiles import (
+    ModelProfile,
+    ModelProfileCatalog,
+    check_profile_artifacts,
+    evaluate_profile_preflight,
+)
 from core.model_registry import ModelRegistry, resolve_adapter_availability
 
 logger = logging.getLogger(__name__)
@@ -152,8 +159,10 @@ class ModelMonitoringDialog(QDialog):
         model_loader: ModelLoader,
         *,
         engine: Optional[Any] = None,
+        profile_catalog: Optional[ModelProfileCatalog] = None,
         on_switch_requested: Optional[Callable[[str], None]] = None,
         on_unload_requested: Optional[Callable[[], None]] = None,
+        on_remember_selection_changed: Optional[Callable[[bool, Optional[str]], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -161,12 +170,17 @@ class ModelMonitoringDialog(QDialog):
         self._registry = registry
         self._model_loader = model_loader
         self._engine = engine
+        self._profile_catalog = profile_catalog or (
+            getattr(engine, "profile_catalog", None) if engine is not None else None
+        )
         self._on_switch_requested = on_switch_requested
         self._on_unload_requested = on_unload_requested
+        self._on_remember_selection_changed = on_remember_selection_changed
         self._last_summary: Optional[MonitoringSummary] = None
+        self._last_memory_snapshot: Optional[Any] = None
 
         self.setWindowTitle("CASSANDRA — Model Monitoring & Model Switcher")
-        self.setMinimumSize(780, 640)
+        self.setMinimumSize(800, 680)
         self.setStyleSheet(_MONITOR_QSS)
 
         self._build_ui()
@@ -226,6 +240,11 @@ class ModelMonitoringDialog(QDialog):
         mc_title.setObjectName("sectionTitle")
         mc_layout.addWidget(mc_title)
 
+        self._status_badge_label = QLabel("", model_card)
+        self._status_badge_label.setObjectName("sectionTitle")
+        self._status_badge_label.setWordWrap(True)
+        mc_layout.addWidget(self._status_badge_label)
+
         self._active_model_label = QLabel("", model_card)
         self._active_model_label.setWordWrap(True)
         mc_layout.addWidget(self._active_model_label)
@@ -237,6 +256,7 @@ class ModelMonitoringDialog(QDialog):
 
         switch_row = QHBoxLayout()
         self._model_selector = QComboBox(model_card)
+        self._model_selector.currentIndexChanged.connect(lambda _: self._update_selected_profile_hint())
         switch_row.addWidget(self._model_selector, 1)
 
         self._switch_btn = QPushButton("Ganti & Muat Model", model_card)
@@ -248,6 +268,32 @@ class ModelMonitoringDialog(QDialog):
         self._unload_btn.clicked.connect(self._on_click_unload)
         switch_row.addWidget(self._unload_btn)
         mc_layout.addLayout(switch_row)
+
+        self._selected_profile_hint = QLabel("", model_card)
+        self._selected_profile_hint.setObjectName("mutedHint")
+        self._selected_profile_hint.setWordWrap(True)
+        self._selected_profile_hint.setVisible(False)
+        mc_layout.addWidget(self._selected_profile_hint)
+
+        self._experimental_warn_frame = QFrame(model_card)
+        self._experimental_warn_frame.setObjectName("alertBanner")
+        self._experimental_warn_frame.setVisible(False)
+        exp_warn_layout = QHBoxLayout(self._experimental_warn_frame)
+        exp_warn_layout.setContentsMargins(9, 6, 9, 6)
+        self._experimental_warn_label = QLabel("", self._experimental_warn_frame)
+        self._experimental_warn_label.setObjectName("alertText")
+        self._experimental_warn_label.setWordWrap(True)
+        exp_warn_layout.addWidget(self._experimental_warn_label, 1)
+        mc_layout.addWidget(self._experimental_warn_frame)
+
+        self._remember_model_cb = QCheckBox(
+            "Ingat pilihan model non-default saat aplikasi dibuka ulang "
+            "(default: Gemma 4 E4B Full-VRAM Text setiap peluncuran baru, fallback Qwen3.5-4B)",
+            model_card,
+        )
+        self._remember_model_cb.setVisible(self._profile_catalog is not None)
+        self._remember_model_cb.toggled.connect(self._on_remember_toggled)
+        mc_layout.addWidget(self._remember_model_cb)
 
         root.addWidget(model_card)
 
@@ -393,17 +439,96 @@ class ModelMonitoringDialog(QDialog):
         self._switch_btn.setEnabled(not busy)
         self._unload_btn.setEnabled(not busy)
         self._model_selector.setEnabled(not busy)
+        if hasattr(self, "_remember_model_cb"):
+            self._remember_model_cb.setEnabled(not busy)
         if status_text:
             self.show_notification(status_text)
 
     def handle_switch_completed(self, result: SwitchResult) -> None:
         self.set_switch_busy(False)
         if result.success:
-            self.show_notification(result.message)
+            tel = result.telemetry or {}
+            lat = tel.get("switch_latency_ms")
+            lat_suffix = f" ({lat / 1000.0:.2f} dtk)" if isinstance(lat, (int, float)) else ""
+            self.show_notification(f"{result.message}{lat_suffix}")
         else:
-            detail = f"{result.message} ({result.error})" if result.error else result.message
+            detail = f"{result.message}\nAlasan: {result.error}" if result.error else result.message
             self.show_notification(detail)
         self.refresh_dashboard()
+
+    def _active_profile_from_runtime(self) -> Optional[ModelProfile]:
+        if self._engine is not None and getattr(self._engine, "active_profile", None) is not None:
+            return self._engine.active_profile
+        if self._profile_catalog is not None:
+            active_id = (
+                getattr(self._engine, "active_model_id", None)
+                if self._engine is not None
+                else None
+            )
+            if active_id:
+                prof = self._profile_catalog.get_profile(active_id)
+                if prof is not None:
+                    return prof
+            return self._profile_catalog.production_profile
+        return None
+
+    def _on_remember_toggled(self, checked: bool) -> None:
+        if self._profile_catalog is None:
+            return
+        active_prof = self._active_profile_from_runtime()
+        active_id = active_prof.model_id if active_prof is not None else None
+        if self._on_remember_selection_changed is not None:
+            self._on_remember_selection_changed(bool(checked), active_id)
+        else:
+            self._profile_catalog.save_remembered_selection(
+                remember=bool(checked), model_id=active_id
+            )
+
+    def _update_selected_profile_hint(self) -> None:
+        if self._profile_catalog is None:
+            self._selected_profile_hint.setVisible(False)
+            self._experimental_warn_frame.setVisible(False)
+            return
+        selected_id = str(self._model_selector.currentData() or "").strip()
+        prof = self._profile_catalog.get_profile(selected_id)
+        if prof is None:
+            self._selected_profile_hint.setVisible(False)
+            self._experimental_warn_frame.setVisible(False)
+            return
+
+        avail, art_note = check_profile_artifacts(prof, project_root=self._profile_catalog.project_root)
+        prov_lbl = " (provisional)" if prof.preflight_provisional else ""
+        vision_lbl = (
+            "Vision AKTIF (mmproj dimuat · audio tidak diaktifkan)"
+            if prof.supports_vision
+            else "Vision TIDAK AKTIF (Text-Only · tanpa mmproj)"
+        )
+        lazy_lbl = f" · --lazy-mode {prof.lazy_mode}" if prof.lazy_mode else ""
+        preflight_note = ""
+        if self._last_memory_snapshot is not None:
+            pf = evaluate_profile_preflight(prof, self._last_memory_snapshot)
+            ram_cur = f"{pf.ram_available_mb:.0f} MiB" if pf.ram_available_mb is not None else "—"
+            vram_cur = f"{pf.vram_free_mb:.0f} MiB" if pf.vram_free_mb is not None else "—"
+            pf_state = "SIAP" if pf.ok else "MEMORI SAAT INI DI BAWAH AMBANG (cek ulang setelah model aktif dilepas)"
+            preflight_note = f"\nPreflight saat ini: RAM bebas {ram_cur}, VRAM bebas {vram_cur} -> {pf_state}"
+
+        self._selected_profile_hint.setText(
+            f"Profil dipilih: {prof.display_name} · ctx={prof.context_length}, ngl={prof.n_gpu_layers}{lazy_lbl}\n"
+            f"Artefak: {art_note} · {vision_lbl}\n"
+            f"Ambang preflight: RAM >= {prof.min_free_ram_mb:.0f} MiB{prov_lbl}, "
+            f"VRAM >= {prof.min_free_vram_mb:.0f} MiB{prov_lbl}{preflight_note}"
+        )
+        self._selected_profile_hint.setVisible(True)
+
+        active_prof = self._active_profile_from_runtime()
+        warn_text = prof.experimental_warning or (
+            active_prof.experimental_warning if active_prof is not None and active_prof.is_experimental else ""
+        )
+        if warn_text:
+            self._experimental_warn_label.setText(warn_text)
+            self._experimental_warn_frame.setVisible(True)
+        else:
+            self._experimental_warn_frame.setVisible(False)
 
     def refresh_dashboard(self) -> None:
         tf = self.current_time_filter()
@@ -412,7 +537,11 @@ class ModelMonitoringDialog(QDialog):
             if self._engine is not None and hasattr(self._engine, "runtime_status_summary")
             else self._model_loader.status_summary()
         )
-        active_model = self._registry.get_active_model()
+        active_profile = self._active_profile_from_runtime()
+        if active_profile is not None:
+            active_model = active_profile.to_model_version(active_status=True)
+        else:
+            active_model = self._registry.get_active_model()
 
         injected_torch = getattr(self._model_loader, "_injected_torch", None)
         if (
@@ -428,6 +557,7 @@ class ModelMonitoringDialog(QDialog):
                 torch_module=injected_torch,
                 allow_import=False,
             )
+        self._last_memory_snapshot = snap
         summary = self._monitor.get_dashboard_metrics(
             time_filter=tf,
             active_model=active_model,
@@ -436,6 +566,16 @@ class ModelMonitoringDialog(QDialog):
             memory_snapshot=snap,
         )
         self._last_summary = summary
+
+        # Active runtime badge (e.g. GEMMA 4 E4B | EXPERIMENTAL | TEXT MODE | ONLINE)
+        badge_text = str(loader_status.get("status_badge") or "").strip()
+        if not badge_text and active_profile is not None:
+            badge_text = active_profile.format_status_badge(
+                online=bool(loader_status.get("is_loaded", False)),
+                vision_active=bool(loader_status.get("vision_enabled", False)),
+            )
+        self._status_badge_label.setText(badge_text)
+        self._status_badge_label.setVisible(bool(badge_text))
 
         # 1 & 2. Active model & live backend/server status
         if summary.active_model is not None:
@@ -477,7 +617,15 @@ class ModelMonitoringDialog(QDialog):
                 if srv_info.get("runtime_version")
                 else ""
             )
-            server_detail = f"  ·  llama-server: {srv_state} ({srv_info.get('endpoint', '')}{ngl_str}{ver_str})"
+            vis_str = " · Vision: ON" if srv_info.get("vision_enabled") else " · Vision: OFF"
+            server_detail = (
+                f"  ·  llama-server: {srv_state} "
+                f"({srv_info.get('endpoint', '')}{ngl_str}{vis_str}{ver_str})"
+            )
+
+        rt_warn = loader_status.get("runtime_memory_warning")
+        if rt_warn and not self._alert_frame.isVisible():
+            self.show_notification(str(rt_warn))
 
         err_suffix = (
             f" · Error terakhir: {summary.loader_last_error}"
@@ -490,41 +638,82 @@ class ModelMonitoringDialog(QDialog):
             f"{err_suffix}"
         )
 
-        # Populate model selector dropdown
+        # Populate model selector dropdown (ProfileCatalog when available; legacy ModelRegistry otherwise)
         self._model_selector.blockSignals(True)
         prev_selected = self._model_selector.currentData()
         self._model_selector.clear()
-        models = self._registry.list_models()
-        selected_idx = 0
-        for idx, mv in enumerate(models):
-            avail, avail_note = resolve_adapter_availability(
-                mv, project_root=self._registry.project_root
+        if self._profile_catalog is not None:
+            profiles = self._profile_catalog.list_profiles()
+            active_runtime_id = (
+                active_profile.model_id
+                if active_profile is not None
+                else (active_model.model_id if active_model is not None else "")
             )
-            marker = "[PRODUKSI · AKTIF] " if (mv.active_status and len(models) == 1) else ("[AKTIF] " if mv.active_status else "")
-            backend_tag = f" [{mv.runtime_backend}]" if mv.runtime_backend == "llama.cpp" else ""
-            if avail:
-                avail_tag = ""
-            elif mv.runtime_backend == "llama.cpp":
-                avail_tag = " (GGUF belum ada)"
-            else:
-                avail_tag = " (adapter belum ada)"
-            self._model_selector.addItem(
-                f"{marker}{mv.display_name}{backend_tag} — {mv.model_id}{avail_tag}",
-                mv.model_id,
+            selected_idx = 0
+            for idx, prof in enumerate(profiles):
+                avail, avail_note = check_profile_artifacts(
+                    prof, project_root=self._profile_catalog.project_root
+                )
+                is_cur = prof.model_id == active_runtime_id
+                marker = "[AKTIF] " if is_cur else ""
+                avail_tag = "" if avail else " (file belum siap)"
+                self._model_selector.addItem(
+                    f"{marker}{prof.display_name} — {prof.model_id}{avail_tag}",
+                    prof.model_id,
+                )
+                self._model_selector.setItemData(
+                    idx, f"{avail_note}\n{prof.notes}", Qt.ItemDataRole.ToolTipRole
+                )
+                if prev_selected and prof.model_id == prev_selected:
+                    selected_idx = idx
+                elif not prev_selected and is_cur:
+                    selected_idx = idx
+            if self._model_selector.count() > 0:
+                self._model_selector.setCurrentIndex(selected_idx)
+            self._model_selector.blockSignals(False)
+            self._switch_btn.setText("Ganti & Muat Model")
+
+            rem_flag, _rem_id = self._profile_catalog.read_remembered_selection()
+            self._remember_model_cb.blockSignals(True)
+            self._remember_model_cb.setChecked(rem_flag)
+            self._remember_model_cb.setVisible(True)
+            self._remember_model_cb.blockSignals(False)
+            self._update_selected_profile_hint()
+        else:
+            models = self._registry.list_models()
+            selected_idx = 0
+            for idx, mv in enumerate(models):
+                avail, avail_note = resolve_adapter_availability(
+                    mv, project_root=self._registry.project_root
+                )
+                marker = "[PRODUKSI · AKTIF] " if (mv.active_status and len(models) == 1) else ("[AKTIF] " if mv.active_status else "")
+                backend_tag = f" [{mv.runtime_backend}]" if mv.runtime_backend == "llama.cpp" else ""
+                if avail:
+                    avail_tag = ""
+                elif mv.runtime_backend == "llama.cpp":
+                    avail_tag = " (GGUF belum ada)"
+                else:
+                    avail_tag = " (adapter belum ada)"
+                self._model_selector.addItem(
+                    f"{marker}{mv.display_name}{backend_tag} — {mv.model_id}{avail_tag}",
+                    mv.model_id,
+                )
+                self._model_selector.setItemData(
+                    idx, f"{avail_note}\n{mv.notes}", Qt.ItemDataRole.ToolTipRole
+                )
+                if prev_selected and mv.model_id == prev_selected:
+                    selected_idx = idx
+                elif not prev_selected and mv.active_status:
+                    selected_idx = idx
+            if self._model_selector.count() > 0:
+                self._model_selector.setCurrentIndex(selected_idx)
+            self._model_selector.blockSignals(False)
+            self._switch_btn.setText(
+                "Muat Model Aktif" if len(models) <= 1 else "Ganti & Muat Model"
             )
-            self._model_selector.setItemData(
-                idx, f"{avail_note}\n{mv.notes}", Qt.ItemDataRole.ToolTipRole
-            )
-            if prev_selected and mv.model_id == prev_selected:
-                selected_idx = idx
-            elif not prev_selected and mv.active_status:
-                selected_idx = idx
-        if self._model_selector.count() > 0:
-            self._model_selector.setCurrentIndex(selected_idx)
-        self._model_selector.blockSignals(False)
-        self._switch_btn.setText(
-            "Muat Model Aktif" if len(models) <= 1 else "Ganti & Muat Model"
-        )
+            self._remember_model_cb.setVisible(False)
+            self._selected_profile_hint.setVisible(False)
+            self._experimental_warn_frame.setVisible(False)
 
         # 3-6. Inference metrics (separate)
         self._lbl_total_inf.setText(str(summary.total_inferences))
