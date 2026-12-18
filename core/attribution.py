@@ -185,6 +185,23 @@ def asks_for_a_fact(sentence: str) -> bool:
     )
 
 
+_FIRST_PERSON_POSSESSIVE_ATTR_RE = re.compile(
+    r"^(?:hobi|nama|lengkap|panjang|panggilan|lahir|ultah|umur|usia|jurusan|prodi|program\s+studi|kampus|kuliah|magang|"
+    r"pekerjaan|profesi|kerjaan|domisili|asal|rumah|alamat|proyek|projek|target|tujuan|"
+    r"rutinitas|kebiasaan|skripsi|studi|kesibukan|kegiatan|aktivitas|peran|posisi|tugas|"
+    r"jadwal|minat|kesukaan|rencana|impian|cita-cita)ku$",
+    re.IGNORECASE,
+)
+_FIRST_PERSON_POSSESSIVE_CLAUSE_RE = re.compile(
+    rf"^{_LEAD_IN}(?:(?:nama\s+)?(?:lengkap|panjang|panggilan)|(?:tanggal|tgl\.?)\s+lahir|ulang\s*tahun|ultah|umur|usia|"
+    r"hobi|nama|jurusan|prodi|program\s+studi|"
+    r"kampus|kuliah|magang|pekerjaan|profesi|kerjaan|domisili|asal|rumah|alamat|proyek|projek|"
+    r"target|tujuan|rutinitas|kebiasaan|skripsi|studi|kesibukan|kegiatan|aktivitas|peran|posisi|"
+    r"tugas|jadwal|minat|kesukaan|rencana|impian)ku\b",
+    re.IGNORECASE,
+)
+
+
 def find_named_subject(clause: str, known_names: Iterable[str] = ()) -> Optional[str]:
     """Name of the person a clause is about, when the clause starts with that name."""
     for name in sorted(known_names, key=len, reverse=True):
@@ -195,7 +212,7 @@ def find_named_subject(clause: str, known_names: Iterable[str] = ()) -> Optional
     if match is None:
         return None
     first = match.group("name").split()[0].lower()
-    if first in _NOT_A_PERSON or re.fullmatch(_RELATION, first):
+    if first in _NOT_A_PERSON or re.fullmatch(_RELATION, first) or _FIRST_PERSON_POSSESSIVE_ATTR_RE.fullmatch(first):
         return None
     if len(first) > 6 and first.endswith("nya"):  # "Enaknya", "Harusnya"; "Anya" and "Sonya" are names
         return None
@@ -235,6 +252,8 @@ def find_clause_subject(
         if plain.group("relation"):
             return ClauseSubject(False, plain.group("relation").lower())
         return ClauseSubject(False, previous.name if previous and not previous.is_speaker else None)
+    if _FIRST_PERSON_POSSESSIVE_CLAUSE_RE.match(clause):
+        return ClauseSubject(True)
     if previous is not None and _ELLIPSIS_RE.match(clause) and not _HAS_FIRST_PERSON_RE.search(clause):
         return previous
     return None

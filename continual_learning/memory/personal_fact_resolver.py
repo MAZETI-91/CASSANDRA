@@ -35,6 +35,13 @@ from continual_learning.memory.memory_policy import (
     MemoryPolicy,
     MemoryStatus,
 )
+from core.birth_dates import (
+    calculate_age_years,
+    calculate_birth_date_schedule,
+    extract_inline_birth_date_from_text,
+    format_birth_date_id,
+)
+from core.deliberate_response import decompose_user_intent
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +57,9 @@ class PersonalFactIntent(str, Enum):
     FULL_NAME_LOOKUP = "full_name_lookup"
     PREFERRED_NAME_LOOKUP = "preferred_name_lookup"
     PERSONAL_NAME_LOOKUP = "personal_name_lookup"
+    BIRTH_DATE_LOOKUP = "birth_date_lookup"
+    AGE_CALCULATION = "age_calculation"
+    NEXT_BIRTHDAY_LOOKUP = "next_birthday_lookup"
     SENSITIVE_ADDRESS_LOOKUP = "sensitive_address_lookup"
     PERSONAL_IDENTITY_SUMMARY = "personal_identity_summary"
     EDUCATION_INSTITUTION_LOOKUP = "education_institution_lookup"
@@ -67,6 +77,9 @@ INTENT_TO_MEMORY_KEYS: dict[PersonalFactIntent, tuple[str, ...]] = {
     PersonalFactIntent.FULL_NAME_LOOKUP: ("profile.full_name", "profile.name"),
     PersonalFactIntent.PREFERRED_NAME_LOOKUP: ("profile.preferred_name", "profile.name"),
     PersonalFactIntent.PERSONAL_NAME_LOOKUP: ("profile.preferred_name", "profile.name"),
+    PersonalFactIntent.BIRTH_DATE_LOOKUP: ("profile.birth_date", "profile.birthday"),
+    PersonalFactIntent.AGE_CALCULATION: ("profile.birth_date",),
+    PersonalFactIntent.NEXT_BIRTHDAY_LOOKUP: ("profile.birth_date", "profile.birthday"),
     PersonalFactIntent.SENSITIVE_ADDRESS_LOOKUP: ("sensitive.home_address",),
     PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY: (
         "profile.name",
@@ -154,10 +167,10 @@ _ASSISTANT_IDENTITY_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _FULL_NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:sebut(?:in|kan)?\s+(?:siapa\s+)?nama\s+lengkap(?:ku|\s+(?:saya|aku))"
-        r"|siapa\s+nama\s+lengkap(?:ku|\s+(?:saya|aku))"
-        r"|nama\s+lengkap(?:ku|\s+(?:saya|aku))\s+siapa"
-        r"|(?:kamu\s+)?(?:masih\s+)?(?:ingat|tahu|tau)\s+nama\s+lengkap(?:ku|\s+(?:saya|aku))"
+        r"\b(?:sebut(?:in|kan)?\s+(?:siapa\s+|apa\s+)?nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))"
+        r"|(?:siapa|apa)\s+(?:ya\s+)?nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))"
+        r"|nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))\s+(?:siapa|apa)"
+        r"|(?:kamu\s+)?(?:masih\s+)?(?:ingat|inget|tahu|tau)\s+(?:nggak\s+|gak\s+|ga\s+|tidak\s+)?(?:siapa\s+|apa\s+)?nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))"
         r"|what(?:'s|\s+is)\s+my\s+full\s+name)\b",
         re.IGNORECASE,
     ),
@@ -170,6 +183,41 @@ _PREFERRED_NAME_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"|sebut(?:in|kan)?\s+nama\s+panggilan(?:ku|\s+(?:saya|aku))"
         r"|kamu\s+(?:harus|biasa|sebaiknya)?\s*(?:mang?gil|panggil)\s+(?:aku|saya)\s+(?:apa|siapa)"
         r"|what\s+should\s+you\s+call\s+me)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_BIRTH_DATE_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:(?:berapa|kapan|apa)\s+(?:ya\s+)?(?:tanggal|tgl\.?)\s+lahir(?:ku|\s+(?:saya|aku))"
+        r"|(?:tanggal|tgl\.?)\s+lahir(?:ku|\s+(?:saya|aku))\s+(?:berapa|kapan|apa)"
+        r"|sebut(?:in|kan)?\s+(?:tanggal|tgl\.?)\s+lahir(?:ku|\s+(?:saya|aku))"
+        r"|(?:kamu\s+)?(?:masih\s+)?(?:ingat|inget|tahu|tau)\s+(?:nggak\s+|gak\s+|ga\s+|tidak\s+)?(?:tanggal|tgl\.?)\s+lahir(?:ku|\s+(?:saya|aku))"
+        r"|kapan\s+(?:aku|saya)\s+lahir"
+        r"|(?:aku|saya)\s+lahir\s+(?:tanggal|tgl\.?)\s+berapa"
+        r"|(?:kapan|tanggal\s+berapa)\s+(?:ulang\s*tahun|ultah)(?:ku|\s+(?:saya|aku))"
+        r"|(?:ulang\s*tahun|ultah)(?:ku|\s+(?:saya|aku))\s+(?:kapan|tanggal\s+berapa)"
+        r"|when\s+was\s+i\s+born|what(?:'s|\s+is)\s+my\s+(?:date\s+of\s+birth|birth\s*date|birthday)|when\s+is\s+my\s+birthday)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_AGE_CALCULATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:berapa\s+(?:ya\s+)?(?:umur|usia)(?:ku|\s+(?:saya|aku))(?:\s+(?:sekarang|saat\s+ini))?"
+        r"|(?:umur|usia)(?:ku|\s+(?:saya|aku))(?:\s+(?:sekarang|saat\s+ini))?\s+berapa"
+        r"|(?:sekarang|saat\s+ini)\s+(?:aku|saya)\s+(?:umur|usia)\s+berapa"
+        r"|(?:aku|saya)\s+(?:sekarang|saat\s+ini)?\s*(?:umur|usia)\s+berapa"
+        r"|how\s+old\s+am\s+i)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_NEXT_BIRTHDAY_LOOKUP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:kapan\s+(?:ulang\s*tahun|ultah)(?:ku|\s+(?:saya|aku))?\s+(?:berikutnya|selanjutnya|yang\s+akan\s+datang)"
+        r"|(?:ulang\s*tahun|ultah)(?:ku|\s+(?:saya|aku))?\s+(?:berikutnya|selanjutnya)\s*(?:kapan|tanggal\s+berapa)?"
+        r"|when\s+is\s+my\s+next\s+birthday)\b",
         re.IGNORECASE,
     ),
 )
@@ -331,6 +379,12 @@ class PersonalFactResolver:
         if _COMPLEX_ADVICE_CUE_RE.search(text):
             return None
 
+        # Multi-intent queries (e.g. "Siapa nama lengkapku, aku kuliah di mana, dan semester berapa?")
+        # or inline DOB calculation prompts MUST NOT be hijacked into a partial single-slot reply!
+        decomp = decompose_user_intent(text)
+        if decomp.is_multi_intent or extract_inline_birth_date_from_text(text) is not None:
+            return None
+
         # Check highest-specificity identity intents first
         for intent, patterns in (
             (PersonalFactIntent.IDENTITY_CORRECTION, _IDENTITY_CORRECTION_PATTERNS),
@@ -338,6 +392,9 @@ class PersonalFactResolver:
             (PersonalFactIntent.ASSISTANT_IDENTITY_LOOKUP, _ASSISTANT_IDENTITY_PATTERNS),
             (PersonalFactIntent.FULL_NAME_LOOKUP, _FULL_NAME_LOOKUP_PATTERNS),
             (PersonalFactIntent.PREFERRED_NAME_LOOKUP, _PREFERRED_NAME_LOOKUP_PATTERNS),
+            (PersonalFactIntent.NEXT_BIRTHDAY_LOOKUP, _NEXT_BIRTHDAY_LOOKUP_PATTERNS),
+            (PersonalFactIntent.BIRTH_DATE_LOOKUP, _BIRTH_DATE_LOOKUP_PATTERNS),
+            (PersonalFactIntent.AGE_CALCULATION, _AGE_CALCULATION_PATTERNS),
             (PersonalFactIntent.SENSITIVE_ADDRESS_LOOKUP, _SENSITIVE_ADDRESS_LOOKUP_PATTERNS),
             (PersonalFactIntent.PERSONAL_NAME_LOOKUP, _NAME_LOOKUP_PATTERNS),
             (PersonalFactIntent.PERSONAL_IDENTITY_SUMMARY, _IDENTITY_SUMMARY_PATTERNS),
@@ -598,6 +655,18 @@ class PersonalFactResolver:
                     response_text=f"Nama lengkapmu yang tersimpan adalah {val}.",
                     status="resolved",
                 )
+            # Fall back to active_profile.full_name when populated
+            prof_full = (getattr(self._manager.active_profile, "full_name", None) or "").strip()
+            if prof_full and len(prof_full.split()) >= 2:
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=target_keys,
+                    resolved_values=(prof_full,),
+                    memory_ids=(),
+                    response_text=f"Nama lengkapmu yang tersimpan adalah {prof_full}.",
+                    status="resolved",
+                )
             return PersonalFactResolution(
                 matched=True,
                 intent=intent,
@@ -643,6 +712,126 @@ class PersonalFactResolver:
                 memory_ids=mids,
                 response_text=f"Nama panggilanmu {val}.",
                 status="resolved",
+            )
+
+        # 1B2. Birth date / birthday lookup ("Berapa tanggal lahirku?", "Kapan aku lahir?", "Kapan ulang tahunku?")
+        if intent == PersonalFactIntent.BIRTH_DATE_LOOKUP:
+            dob_items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.birth_date",
+            )
+            if dob_items:
+                iso_val = dob_items[0].memory_value.strip()
+                disp = format_birth_date_id(iso_val)
+                mids = (dob_items[0].memory_id,)
+                self._record_access(mids, request_id)
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=("profile.birth_date",),
+                    resolved_values=(iso_val,),
+                    memory_ids=mids,
+                    response_text=f"Tanggal lahirmu adalah {disp}.",
+                    status="resolved",
+                )
+            bday_items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.birthday",
+            )
+            if bday_items:
+                iso_val = bday_items[0].memory_value.strip()
+                disp = format_birth_date_id(iso_val)
+                mids = (bday_items[0].memory_id,)
+                self._record_access(mids, request_id)
+                return PersonalFactResolution(
+                    matched=True,
+                    intent=intent,
+                    target_keys=("profile.birthday",),
+                    resolved_values=(iso_val,),
+                    memory_ids=mids,
+                    response_text=f"Ulang tahunmu yang tersimpan adalah {disp} (tahun lahir belum tersimpan).",
+                    status="resolved",
+                )
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                response_text="Aku belum menyimpan tanggal lahirmu di memori lokal saat ini.",
+                status="unknown",
+            )
+
+        # 1B3. Dynamic age calculation from canonical profile.birth_date + active runtime date (NEVER stale static age)
+        if intent == PersonalFactIntent.AGE_CALCULATION:
+            dob_items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.birth_date",
+            )
+            if dob_items:
+                iso_val = dob_items[0].memory_value.strip()
+                age_years = calculate_age_years(iso_val, on_date=now_dt.date())
+                if age_years is not None:
+                    disp = format_birth_date_id(iso_val)
+                    mids = (dob_items[0].memory_id,)
+                    self._record_access(mids, request_id)
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=("profile.birth_date",),
+                        resolved_values=(iso_val, str(age_years)),
+                        memory_ids=mids,
+                        response_text=f"Berdasarkan tanggal lahirmu ({disp}), umurmu saat ini {age_years} tahun.",
+                        status="resolved",
+                    )
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=("profile.birth_date",),
+                response_text="Aku belum menyimpan tanggal lahir lengkapmu (dengan tahun), jadi belum bisa menghitung umurmu secara pasti.",
+                status="unknown",
+            )
+
+        # 1B4. Deterministic next-birthday calculation (single-slot: "Kapan ulang tahunku berikutnya?")
+        if intent == PersonalFactIntent.NEXT_BIRTHDAY_LOOKUP:
+            dob_items = self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.birth_date",
+            ) or self._get_verified_active_items(
+                now_dt=now_dt,
+                category=MemoryCategory.PROFILE.value,
+                memory_key="profile.birthday",
+            )
+            if dob_items:
+                iso_val = dob_items[0].memory_value.strip()
+                sched = calculate_birth_date_schedule(iso_val, on_date=now_dt.date())
+                if sched is not None and sched.next_birthday_display_id:
+                    mids = (dob_items[0].memory_id,)
+                    self._record_access(mids, request_id)
+                    age_clause = (
+                        f" (saat itu kamu akan berusia {sched.age_at_next_birthday} tahun)"
+                        if sched.age_at_next_birthday is not None
+                        else ""
+                    )
+                    return PersonalFactResolution(
+                        matched=True,
+                        intent=intent,
+                        target_keys=(dob_items[0].memory_key,),
+                        resolved_values=(iso_val, sched.next_birthday_iso or ""),
+                        memory_ids=mids,
+                        response_text=(
+                            f"Ulang tahunmu berikutnya jatuh pada {sched.next_birthday_display_id}{age_clause}."
+                        ),
+                        status="resolved",
+                    )
+            return PersonalFactResolution(
+                matched=True,
+                intent=intent,
+                target_keys=target_keys,
+                response_text="Aku belum menyimpan tanggal lahirmu di memori lokal, jadi belum bisa menghitung ulang tahun berikutnya.",
+                status="unknown",
             )
 
         # 1C. Explicitly saved sensitive home address lookup (DPAPI decrypt on direct demand ONLY)

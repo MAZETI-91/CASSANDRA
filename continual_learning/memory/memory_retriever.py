@@ -41,6 +41,7 @@ from continual_learning.memory.memory_manager import MemoryItem, MemoryManager
 from continual_learning.memory.memory_policy import MemoryCategory, MemoryStatus
 from continual_learning.memory.memory_ranker import MemoryRanker, RankedMemory
 from core.attribution import note_for
+from core.birth_dates import calculate_age_years, format_birth_date_id, format_date_id
 from core.rust_memory_backend import RustMemoryScoringBackend, get_memory_scoring_backend
 
 logger = logging.getLogger(__name__)
@@ -62,8 +63,10 @@ _STOPWORDS: frozenset[str] = frozenset(
 
 _CATEGORY_HINTS: dict[str, tuple[str, ...]] = {
     MemoryCategory.PROFILE.value: (
-        "nama", "namaku", "panggil", "tinggal", "asal", "kota", "profil", "tentangku",
-        "siapa aku", "my name", "call me", "who am i",
+        "nama", "namaku", "lengkap", "lengkapku", "nama lengkap", "panjang", "panjangku", "nama panjang", "nama resmi", "panggil", "panggilan",
+        "lahir", "lahirku", "tanggal lahir", "ulang tahun", "ultah", "ultahku", "umur", "umurku", "usia", "usiaku",
+        "tinggal", "domisili", "asal", "kota", "hobi", "hobiku", "profil", "tentangku",
+        "siapa aku", "my name", "full name", "call me", "who am i",
     ),
     MemoryCategory.EDUCATION.value: (
         "kuliah", "pendidikan", "kampus", "universitas", "univ", "institusi", "akademik",
@@ -120,6 +123,8 @@ _KEY_LABELS_ID: dict[str, str] = {
     "profile.full_name": "Nama lengkap pengguna (sebut hanya jika diminta)",
     "profile.location": "Domisili pengguna",
     "profile.hobbies": "Hobi pengguna",
+    "profile.birth_date": "Tanggal lahir pengguna",
+    "profile.birthday": "Tanggal ulang tahun pengguna",
     "education.major": "Jurusan kuliah pengguna",
     "education.institution": "Kampus/institusi pengguna",
     "education.current_semester": "Semester kuliah pengguna saat ini",
@@ -141,6 +146,24 @@ _KEY_LABELS_ID: dict[str, str] = {
 }
 
 _KEY_INTENT_BOOSTS: tuple[tuple[re.Pattern[str], tuple[str, ...], float], ...] = (
+    (
+        re.compile(r"\b(?:nama\s+(?:lengkap|panjang|resmi)(?:ku|mu|nya)?|full\s+name)\b", re.IGNORECASE),
+        ("profile.full_name",),
+        0.50,
+    ),
+    (
+        re.compile(r"\bhobi(?:ku|mu|nya)?\b", re.IGNORECASE),
+        ("profile.hobbies",),
+        0.45,
+    ),
+    (
+        re.compile(
+            r"\b(?:(?:tanggal|tgl\.?)\s+lahir(?:ku|mu|nya)?|kapan\s+.*lahir|ulang\s*tahun(?:ku|mu|nya)?|ultah(?:ku|mu|nya)?|(?:umur|usia)(?:ku|mu|nya)?|birth\s*date|birthday|how\s+old)\b",
+            re.IGNORECASE,
+        ),
+        ("profile.birth_date", "profile.birthday"),
+        0.50,
+    ),
     (
         re.compile(r"\b(?:jurusan|prodi|program\s+studi|major|bidang\s+studi)(?:ku|mu|nya)?\b", re.IGNORECASE),
         ("education.major",),
@@ -174,7 +197,7 @@ _KEY_INTENT_BOOSTS: tuple[tuple[re.Pattern[str], tuple[str, ...], float], ...] =
 )
 
 _FULL_NAME_QUERY_RE = re.compile(
-    r"\b(?:nama\s+lengkap|full\s+name|nama\s+resmi)\b",
+    r"\b(?:nama\s+(?:lengkap|panjang|resmi)(?:ku|mu|nya)?|full\s+name)\b",
     re.IGNORECASE,
 )
 
@@ -202,15 +225,32 @@ _EPISODE_RECALL_CUE_RE = re.compile(
 )
 
 
-def format_memory_fact_line(item: MemoryItem) -> str:
-    """Format a memory item with explicit user-owned label and canonical memory_key."""
+def format_memory_fact_line(item: MemoryItem, *, now_utc: Optional[datetime] = None) -> str:
+    """Format a memory item with explicit PERSONAL_MEMORY class, subject, and provenance."""
     label = _KEY_LABELS_ID.get(
         item.memory_key,
         _CATEGORY_LABELS_ID.get(item.category, item.category),
     )
+    rendered_val = item.memory_value
     detail_part = f" ({item.detail})" if item.detail and item.detail.lower() not in item.memory_value.lower() else ""
+    if item.memory_key == "profile.birth_date":
+        today_dt = (now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)).date()
+        disp = format_birth_date_id(item.memory_value)
+        age = calculate_age_years(item.memory_value, on_date=today_dt)
+        if age is not None:
+            detail_part = f" ({disp}; usia dinamis per {format_date_id(today_dt)}: {age} tahun)"
+        else:
+            detail_part = f" ({disp})"
+    elif item.memory_key == "profile.birthday":
+        disp = format_birth_date_id(item.memory_value)
+        detail_part = f" ({disp}, tanpa tahun lahir)"
     note = note_for(item.attribution)
-    return f"- {label} ({item.memory_key}): {item.memory_value}{detail_part}" + (f" [{note}]" if note else "")
+    src = str(getattr(item, "extraction_method", None) or "local_memory").strip()
+    conf = float(getattr(item, "confidence", 0.9) or 0.9)
+    meta_parts = ["source=PERSONAL_MEMORY", f"subject=DEVICE_OWNER", f"provenance={src}", f"conf={conf:.2f}"]
+    if note:
+        meta_parts.append(note)
+    return f"- [PERSONAL_MEMORY] {label} ({item.memory_key}): {rendered_val}{detail_part} [{'; '.join(meta_parts)}]"
 
 
 class MemoryRetrievalBackend(Protocol):
@@ -321,7 +361,17 @@ def _format_person_facts_list(
             st = str(getattr(fact, "status", "active") or "active")
             prov_part = f" [src={src_str}, conf={conf:.2f}, {st}]"
         if label and fv:
-            formatted.append(f"{label} ({fk}): {fv}{prov_part}")
+            if fk == "profile.birth_date":
+                today_dt = datetime.now(timezone.utc).date()
+                disp = format_birth_date_id(fv)
+                age = calculate_age_years(fv, on_date=today_dt)
+                age_note = f"; usia dinamis per {format_date_id(today_dt)}: {age} tahun" if age is not None else ""
+                formatted.append(f"{label} ({fk}): {fv} ({disp}{age_note}){prov_part}")
+            elif fk == "profile.birthday":
+                disp = format_birth_date_id(fv)
+                formatted.append(f"{label} ({fk}): {fv} ({disp}, tanpa tahun lahir){prov_part}")
+            else:
+                formatted.append(f"{label} ({fk}): {fv}{prov_part}")
         else:
             formatted.append(f"{fact.text}{prov_part}")
     max_len = 560 if include_provenance else 380
@@ -974,6 +1024,7 @@ class MemoryRetriever:
                             "person.preferred_reference",
                             "person.interaction_history",
                             "profile.preferred_name",
+                            "profile.full_name",
                         }
                     )
                 ):
@@ -1008,20 +1059,29 @@ class MemoryRetriever:
                         )
                     )
 
+                has_known_full_name = bool(
+                    getattr(getattr(person, "names", None), "full", None)
+                    or len((person.canonical_name or "").strip().split()) >= 2
+                )
                 lines.append("CONFIRMED PERSON:")
                 lines.append(f"PERSON: {pref_ref.upper()} [person_id: {person.person_id}]")
                 lines.append(
                     f"- Canonical name: {person.canonical_name} | User's preferred reference: {pref_ref} | Aliases: {', '.join(all_names)}"
                 )
-                lines.append(f"- RELATIONSHIP: {k_state.directed_relationship}{disamb_part}")
+                if has_known_full_name:
+                    lines.append(
+                        f"- [PERSON_FACT] Nama lengkap (person.full_name): {person.canonical_name} "
+                        f"[source=PERSON_FACT; subject=PERSON:{pref_ref}; provenance=OWNER_STATEMENT; verif=OWNER_CONFIRMED]"
+                    )
+                lines.append(f"- [SOCIAL_MEMORY] RELATIONSHIP: {k_state.directed_relationship}{disamb_part}")
                 if analysis.scope in (
                     QueryScope.PERSON_PROFILE_RECALL,
                     QueryScope.SPECIFIC_ATTRIBUTE,
                 ) or analysis.intent_name == "person.interaction_history":
-                    lines.append(f"- KNOWLEDGE_STATE: {k_state.compact_summary}")
+                    lines.append(f"- [SOCIAL_MEMORY] KNOWLEDGE_STATE: {k_state.compact_summary}")
                 person_facts_str = _format_person_facts_list(kept_facts, limit=8, include_provenance=True)
                 if person_facts_str:
-                    lines.append(f"- Person Facts ({pref_ref}): {person_facts_str}")
+                    lines.append(f"- [PERSON_FACT] Person Facts ({pref_ref}): {person_facts_str}")
                 if names := who_calls_them_what(brief_of(person)):
                     lines.append(f"- Names in use: {names}")
                 lines.append("REFERENCE GUIDANCE:")
@@ -1820,7 +1880,14 @@ class MemoryRetriever:
                         "profile.preferred_name",
                     }
                 )
-                if identity_lookup:
+                if "profile.full_name" in req_keys_low:
+                    has_person_full_name = any(
+                        bool(getattr(getattr(p, "names", None), "full", None))
+                        or len((getattr(p, "canonical_name", "") or "").strip().split()) >= 2
+                        for p in resolved_people
+                    )
+                    missing_requested_fact = not has_person_full_name
+                elif identity_lookup:
                     missing_requested_fact = not bool(resolved_people)
                 else:
                     missing_requested_fact = int(long_data["kept_person_facts_count"]) == 0

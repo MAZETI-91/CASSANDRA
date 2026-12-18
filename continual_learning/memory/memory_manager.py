@@ -1365,6 +1365,7 @@ class MemoryManager:
         candidate: MemoryCandidate,
         *,
         allow_user_manual_edit: bool = False,
+        explicit_owner_authorization: bool = False,
     ) -> Any:
         decision = self._policy.evaluate(
             category=candidate.category,
@@ -1373,6 +1374,7 @@ class MemoryManager:
             confidence=candidate.confidence,
             source_utterance=candidate.source_utterance,
             allow_user_manual_edit=allow_user_manual_edit,
+            explicit_owner_authorization=explicit_owner_authorization,
         )
         if not decision.allowed:
             return decision
@@ -1399,6 +1401,7 @@ class MemoryManager:
         now_dt: datetime,
         now_iso: str,
         default_temp_expiry_days: int,
+        explicit_owner_authorization: bool = False,
     ) -> MemorySaveOutcome:
         category = candidate.category.strip().lower()
         memory_key = _norm(candidate.memory_key)
@@ -1479,11 +1482,39 @@ class MemoryManager:
                     (existing.memory_id,),
                 ).fetchone()
                 existing = self._row_to_item(updated_row)
+            if explicit_owner_authorization and existing.extraction_method != "explicit_user_save":
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET extraction_method = 'explicit_user_save', updated_at = ?
+                    WHERE profile_id = active_profile() AND memory_id = ?
+                    """,
+                    (now_iso, existing.memory_id),
+                )
+                self._insert_history(
+                    conn,
+                    memory_id=existing.memory_id,
+                    action="explicit_consent_confirmed",
+                    old_value=existing.memory_value,
+                    new_value=existing.memory_value,
+                    old_status=existing.status,
+                    new_status=existing.status,
+                    source_request_id=candidate.source_request_id,
+                    reason="Pemilik secara eksplisit mengonfirmasi penyimpanan fakta ini di memori lokal.",
+                    timestamp=now_iso,
+                )
+                refreshed_dup = conn.execute(_SELECT_OWN_MEMORY, (existing.memory_id,)).fetchone()
+                if refreshed_dup is not None:
+                    existing = self._row_to_item(refreshed_dup)
             return MemorySaveOutcome(
                 action="duplicate",
                 memory=existing,
-                reason_code="duplicate_skipped",
-                reason_detail="Memori identik sudah tersimpan.",
+                reason_code="explicit_consent_verified_duplicate" if explicit_owner_authorization else "duplicate_skipped",
+                reason_detail=(
+                    "Fakta terkonfirmasi sudah tersimpan aman dengan persetujuan eksplisit pemilik."
+                    if explicit_owner_authorization
+                    else "Memori identik sudah tersimpan."
+                ),
             )
 
         # 2. Conflict detection: active record with same (category, memory_key)
@@ -1650,6 +1681,7 @@ class MemoryManager:
         candidate: MemoryCandidate,
         *,
         allow_user_manual_edit: bool = False,
+        explicit_owner_authorization: bool = False,
         now_utc: Optional[datetime] = None,
     ) -> MemorySaveOutcome:
         """Validate and persist a candidate memory with dedup & conflict handling.
@@ -1668,7 +1700,9 @@ class MemoryManager:
                 reason_detail="Memori tidak disimpan untuk profil ini.",
             )
         decision = self._evaluate_candidate(
-            candidate, allow_user_manual_edit=allow_user_manual_edit
+            candidate,
+            allow_user_manual_edit=allow_user_manual_edit,
+            explicit_owner_authorization=explicit_owner_authorization,
         )
         if not decision.allowed:
             action = (
@@ -1693,16 +1727,37 @@ class MemoryManager:
                 candidate,
                 privacy_class=decision.privacy_class,
                 allow_user_manual_edit=allow_user_manual_edit,
+                explicit_owner_authorization=explicit_owner_authorization,
                 now_dt=now_dt,
                 now_iso=now_iso,
                 default_temp_expiry_days=default_temp_days,
             )
+
+    def verify_facts_readback(self, memory_ids: Sequence[str]) -> tuple[str, ...]:
+        """Perform a fresh SQLite read-back query confirming active persisted memory_ids."""
+        clean_ids = [str(mid).strip() for mid in memory_ids if str(mid or "").strip()]
+        if not clean_ids:
+            return ()
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._transaction() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT memory_id FROM memory_items
+                WHERE profile_id = active_profile()
+                  AND status = 'active'
+                  AND memory_id IN ({placeholders})
+                """,
+                tuple(clean_ids),
+            ).fetchall()
+        found = {str(r["memory_id"]) for r in rows}
+        return tuple(mid for mid in clean_ids if mid in found)
 
     def save_candidates_batch(
         self,
         candidates: Sequence[MemoryCandidate],
         *,
         allow_user_manual_edit: bool = False,
+        explicit_owner_authorization: bool = False,
         now_utc: Optional[datetime] = None,
     ) -> MemoryBatchSaveResult:
         """Persist a batch of memory candidates in a single safe transaction.
@@ -1777,7 +1832,9 @@ class MemoryManager:
                 det = self._clean_detail(cand.detail)
 
                 decision = self._evaluate_candidate(
-                    cand, allow_user_manual_edit=allow_user_manual_edit
+                    cand,
+                    allow_user_manual_edit=allow_user_manual_edit,
+                    explicit_owner_authorization=explicit_owner_authorization,
                 )
                 if not decision.allowed:
                     action = (
@@ -1807,6 +1864,7 @@ class MemoryManager:
                         cand,
                         privacy_class=decision.privacy_class,
                         allow_user_manual_edit=allow_user_manual_edit,
+                        explicit_owner_authorization=explicit_owner_authorization,
                         now_dt=now_dt,
                         now_iso=now_iso,
                         default_temp_expiry_days=default_temp_days,

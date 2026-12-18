@@ -813,7 +813,11 @@ def _grammar(known: str) -> _Grammar:
             ("of", re.compile(rf"\s+{somebody}\b", flags)),
             ("filler", re.compile(r"\s+(?:juga|sih|tuh|nih|gitu|tertentu|memang|emang|baru|lain)\b", flags)),
         ),
-        full_name_of=re.compile(rf"\s+(?:(?P<them>{THEM})|(?P<self>{_ME})|{somebody}(?=\s+(?:itu|adalah|yaitu|:)))\b", flags),
+        full_name_of=re.compile(
+            rf"\s+(?:(?P<them>{THEM})|(?P<self>{_ME})|{somebody}(?=\s+(?:itu|adalah|yaitu|:))"
+            rf"|(?P<capital>(?!{_OTHERS}\b){_CAPITALISED})(?=\s+(?:itu|adalah|yaitu|:)))\b",
+            flags,
+        ),
         giver=re.compile(
             rf"(?:(?<!\w)(?:(?P<me>{_ME})|(?P<others>{_OTHERS})|(?P<them>{THEM}|{named}))\s+)?(?:(?<!\w){_ADVERB}\s+|ada\s+)*"
             r"(?:punya(?:in)?|kasih(?:in)?|ngasih(?:in)?|kasi|ngasi|beri|memberi|memberikan|buat(?:in)?|bikin(?:in)?|pakai|pake|ada)"
@@ -874,6 +878,8 @@ def read_name_statements(
         for statement in here:
             begins, ends = sentence.start + statement.start, sentence.start + statement.end
             if statement.name.lower() in own:
+                continue
+            if statement.about and statement.about.lower() in own:
                 continue
             if any(s.start < ends and begins < s.end and s.name == statement.name for s in found):
                 continue
@@ -1171,9 +1177,17 @@ def _read_full_names(sentence: str, known: str) -> list[NameStatement]:
             continue
         position = noun.end()
         whose = grammar.full_name_of.match(sentence, position)
+        about_tuple: tuple[Optional[str], Optional[str]] = (None, None)
         if whose is not None:
             if whose.group("self"):
                 continue
+            if whose.groupdict().get("capital"):
+                cap = whose.group("capital").strip()
+                if cap.lower() in _FUNCTION_WORDS or cap.lower() in _ORDINARY_WORDS:
+                    continue
+                about_tuple = (cap, None)
+            else:
+                about_tuple = _whom(whose)
             position = whose.end()
         strong = _STRONG_LINK_RE.search(left)
         reverse = read_name_before(sentence, clause_start + strong.start()) if strong is not None else None
@@ -1187,7 +1201,7 @@ def _read_full_names(sentence: str, known: str) -> list[NameStatement]:
         name, name_start, name_end = read
         start, end = min(name_start, noun.start()), max(name_end, position)
         if is_told_as_fact(sentence, start, end):
-            found.append(NameStatement(NameKind.FULL, name, start, end, *_whom(whose)))
+            found.append(NameStatement(NameKind.FULL, name, start, end, *about_tuple))
     return found
 
 

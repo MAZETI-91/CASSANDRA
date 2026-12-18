@@ -477,7 +477,7 @@ def inspect_person_knowledge_state(
 
 _QUESTION_OR_LOOKUP_CUE_RE = re.compile(
     r"(?:\?|\b(?:apa|apakah|mana|di\s*mana|dimana|siapa|berapa|keberapa|kapan|kenapa|bagaimana|gimana"
-    r"|sebut(?:in|kan)?|kasih\s+tahu|kasih\s+tau|beri\s+tahu|rangkum|ringkas|rekap"
+    r"|sebut(?:in|kan)?|jelas(?:in|kan)|kasih\s+tahu|kasih\s+tau|beri\s+tahu|rangkum|ringkas|rekap"
     r"|cerita(?:in|kan)\s+(?:soal|tentang|semua)|ingat(?:\s+nggak|\s+gak|\s+ga|\s+tidak)?|tahu|tau"
     r"|what|where|who|which|tell\s+me|summarize|remember)\b)",
     re.IGNORECASE,
@@ -490,7 +490,7 @@ _FOLLOWUP_CUE_RE = re.compile(
 
 _FIRST_PERSON_EXPLICIT_RE = re.compile(
     r"\b(?:aku|akunya|saya|gue|gua|gw|diriku|my|i|i'm|i've|me"
-    r"|(?:kuliah|kampus|univ|universitas|institusi|jurusan|prodi|semester|magang|peran|posisi|tugas|kerja|pekerjaan|profesi|hobi|nama|domisili|asal|rumah|alamat|pacar|pasangan|kesibukan|kegiatan|aktivitas|akademik|proyek|target|tentang|pengalaman)ku)\b",
+    r"|(?:kuliah|kampus|univ|universitas|institusi|jurusan|prodi|studi|semester|magang|peran|posisi|tugas|kerja|pekerjaan|profesi|hobi|nama|lengkap|panjang|resmi|panggilan|lahir|ultah|umur|usia|domisili|asal|rumah|alamat|pacar|pasangan|kesibukan|kegiatan|aktivitas|akademik|proyek|target|tujuan|rutinitas|kebiasaan|tentang|pengalaman|cerita)ku)\b",
     re.IGNORECASE,
 )
 
@@ -510,6 +510,7 @@ _PERSON_PROFILE_RECALL_RE = re.compile(
     r"|siapa\s+(?:itu\s+)?[a-z]{2,25}\s*\?"
     r"|(?:coba\s+)?cerita(?:in|kan)\s+(?:semua\s+(?:yang\s+kamu\s+(?:ingat|tahu|tau|simpan)\s+)?)?(?:tentang|soal)\s+"
     r"|apa\s+(?:saja\s+)?yang\s+(?:kamu\s+)?(?:tahu|tau|ingat|simpan)\s+(?:tentang|soal)\s+"
+    r"|apa\s+(?:saja\s+)?yang\s+pernah\s+(?:aku|saya|gue)\s+(?:cerita(?:kan|in)?|sampaikan|bilang)\s+(?:tentang|soal)\s+"
     r"|sekarang\s+kegiatan(?:nya)?\s+apa|kegiatan(?:nya)?\s+(?:sekarang\s+)?apa"
     r"|tell\s+me\s+(?:everything\s+)?about|do\s+you\s+(?:know|remember)\s+[a-z]{2,25})\b",
     re.IGNORECASE,
@@ -517,6 +518,7 @@ _PERSON_PROFILE_RECALL_RE = re.compile(
 
 _PERSON_STORY_EXPLICIT_RE = re.compile(
     r"\b(?:(?:coba\s+)?cerita(?:in|kan)\s+(?:semua\s+(?:yang\s+kamu\s+(?:ingat|tahu|tau|simpan)\s+)?)?(?:tentang|soal)"
+    r"|apa\s+(?:saja\s+)?yang\s+pernah\s+(?:aku|saya|gue)\s+(?:cerita(?:kan|in)?|sampaikan|bilang)\s+(?:tentang|soal)"
     r"|semua\s+(?:hal\s+|fakta\s+|cerita\s+)?yang\s+(?:kamu\s+)?(?:ingat|tahu|tau)\s+(?:tentang|soal)"
     r"|rangkum(?:\s+semua)?\s+(?:tentang|soal))\b",
     re.IGNORECASE,
@@ -608,7 +610,8 @@ _SPECIFIC_ATTRIBUTE_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], re
         re.compile(
             r"\b(?:(?:kuliah|studi|belajar)\s+di\s*mana"
             r"|di\s*mana\s+(?:[a-z]+\s+){0,3}(?:kuliah|studi|belajar)"
-            r"|(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|mu|nya)?\s+(?:apa|di\s*mana|namanya)"
+            r"|(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|mu|nya)\b"
+            r"|(?:nama\s+)?(?:kampus|universitas|univ|institusi)\s+(?:apa|di\s*mana|namanya)"
             r"|(?:apa|di\s*mana|sebut(?:in|kan)?)\s+(?:nama\s+)?(?:kampus|universitas|univ|institusi)(?:ku|mu|nya)?"
             r"|where\s+do\s+i\s+study|what\s+(?:university|college|school))\b",
             re.IGNORECASE,
@@ -631,7 +634,8 @@ _SPECIFIC_ATTRIBUTE_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], re
         ("education.major",),
         ("education",),
         re.compile(
-            r"\b(?:(?:program\s+studi|jurusan|prodi|bidang\s+studi)(?:ku|mu|nya)?\s+(?:apa|mana|namanya)"
+            r"\b(?:(?:program\s+studi|jurusan|prodi|bidang\s+studi)(?:ku|mu|nya)\b"
+            r"|(?:program\s+studi|jurusan|prodi|bidang\s+studi)\s+(?:apa|mana|namanya)"
             r"|(?:apa|sebut(?:in|kan)?)\s+(?:program\s+studi|jurusan|prodi|bidang\s+studi)(?:ku|mu|nya)?"
             r"|(?:ambil|mengambil|kuliah)\s+(?:program\s+studi|jurusan|prodi|bidang\s+studi)\s+apa"
             r"|(?:kalau|kalo|terus)\s+(?:program\s+studi|jurusan|prodi)(?:ku|mu|nya)?"
@@ -706,10 +710,25 @@ _SPECIFIC_ATTRIBUTE_RULES: tuple[tuple[str, tuple[str, ...], tuple[str, ...], re
         ),
     ),
     (
+        "profile.birth_date",
+        ("profile.birth_date", "profile.birthday"),
+        ("profile",),
+        re.compile(
+            r"\b(?:(?:tanggal|tgl\.?)\s+lahir(?:ku|mu|nya)?"
+            r"|kapan\s+(?:aku|saya|[a-z]{2,20})\s+lahir"
+            r"|lahir\s+(?:tanggal|tgl\.?)\s+berapa"
+            r"|(?:ulang\s*tahun|ultah)(?:ku|mu|nya)?"
+            r"|(?:umur|usia)(?:ku|mu|nya)?\s+(?:berapa|sekarang)"
+            r"|berapa\s+(?:umur|usia)(?:ku|mu|nya)?"
+            r"|date\s+of\s+birth|birth\s*date|birthday|how\s+old)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "profile.full_name",
         ("profile.full_name",),
         ("profile",),
-        re.compile(r"\b(?:nama\s+lengkap|full\s+name|nama\s+resmi)\b", re.IGNORECASE),
+        re.compile(r"\b(?:nama\s+(?:lengkap|panjang|resmi)(?:ku|mu|nya)?|full\s+name)\b", re.IGNORECASE),
     ),
     (
         "person.preferred_reference",
@@ -931,6 +950,11 @@ def analyze_query_intent(
                 "relationship.partner" in matched_intents
                 or "person.preferred_reference" in matched_intents
                 or is_interaction_history_q
+                or re.search(
+                    r"\b(?:pernah\s+(?:aku|saya|gue)\s+(?:cerita(?:kan|in)?|sampaikan|bilang|sebut(?:kan)?)|(?:aku|saya|gue)\s+(?:pernah\s+)?cerita(?:kan|in)?)\s+(?:tentang|soal|mengenai)\b",
+                    cleaned,
+                    re.IGNORECASE,
+                )
                 or re.search(r"\b(?:pacar|pasangan|teman|sahabat|kakak|adik|ibu|ayah)(?:ku|saya)\b", cleaned, re.IGNORECASE)
             )
         ):

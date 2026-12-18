@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "notes": "Isolated experimental Full-VRAM Gemma 4 E4B profile for GEMMA4-FULL-VRAM-EXPERIMENT. Does NOT overwrite working profiles in configs/experimental_model_profiles.json or production configs/app_config.json.",
+  "experimental_profiles": [
+    {
+      "model_id": "gemma4-e4b-q4-k-m-text-fullvram",
+      "display_name": "Gemma 4 E4B — Experimental / Text (Full VRAM)",
+      "short_label": "GEMMA 4 E4B FULL-VRAM",
+      "tier": "experimental",
+      "status": "experimental",
+      "modality": "text",
+      "base_model": "google/gemma-4-E4B-it",
+      "base_model_revision": "unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+      "runtime_backend": "llama.cpp",
+      "quantization": "Q4_K_M",
+      "expected_architecture": "gemma4",
+      "model_path": "models/gguf/gemma4-e4b/gemma-4-E4B-it-Q4_K_M.gguf",
+      "model_sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
+      "model_size_bytes": 4977171584,
+      "context_length": 4096,
+      "n_gpu_layers": 99,
+      "batch_size": 256,
+      "ubatch_size": 128,
+      "parallel_slots": 1,
+      "jinja": true,
+      "reasoning_mode": "off",
+      "reasoning_format": null,
+      "spec_type": null,
+      "cache_ram_mib": 512,
+      "flash_attn": "auto",
+      "lazy_mode": "off",
+      "no_webui": true,
+      "no_mmproj": true,
+      "mmproj_path": null,
+      "mmproj_sha256": null,
+      "mmproj_size_bytes": null,
+      "mmproj_offload": false,
+      "image_max_tokens": null,
+      "strict_mmproj": false,
+      "audio_enabled": false,
+      "extra_args": [
+        "--load-mode",
+        "dio",
+        "-fit",
+        "off",
+        "-ot",
+        "token_embd\\.weight=CUDA0,per_layer_token_embd\\.weight=CUDA0"
+      ],
+      "preflight": {
+        "provisional": true,
+        "min_free_ram_mb": 1200,
+        "min_free_vram_mb": 5200,
+        "warn_free_ram_mb": 650,
+        "warn_free_vram_mb": 500
+      },
+      "evaluation_report_path": "docs/benchmarks/GEMMA4_FULL_VRAM_FEASIBILITY.md",
+      "experimental_warning": "Eksperimental (Full-VRAM Text): Seluruh bobot model (termasuk token_embd & PLE) dimuat ke dedicated VRAM (~5.0 GiB). Vision & Audio nonaktif.",
+      "notes": "Isolated GPU-resident Gemma 4 E4B Q4_K_M Text profile using DirectIO + tensor buffer overrides so 0 MiB of model weights reside in host RAM."
+    }
+  ]
+}

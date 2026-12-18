@@ -43,6 +43,11 @@ from core.attribution import (
     find_clause_subject,
     split_by_subject,
 )
+from core.birth_dates import (
+    MONTH_TOKEN_PATTERN,
+    format_birth_date_id,
+    parse_birth_date,
+)
 from core.person_briefing import PeopleTold
 from core.social_profile import AVOIDED, LIKED, read_style_statements, values_to_store
 
@@ -83,6 +88,15 @@ class ExtractionBatchResult:
     batch_result: Optional[MemoryBatchSaveResult] = None
     failed_items: tuple[MemoryBatchItemResult, ...] = ()
     verified_stored_items: tuple[MemoryBatchItemResult, ...] = ()
+    # M-P0.2: Retrospective explicit-save resolution, clarification, consent & read-back verification
+    clarification_needed: bool = False
+    clarification_question: Optional[str] = None
+    ambiguous_candidates: tuple[str, ...] = ()
+    explicit_consent_recorded: bool = False
+    retrospective_source_turn: Optional[str] = None
+    verified_fact_ids: tuple[str, ...] = ()
+    policy_classification: str = "no_candidate"
+    explicit_save_summary: Optional[str] = None
 
     @property
     def total_persisted(self) -> int:
@@ -166,8 +180,16 @@ def _format_major_label(raw: str) -> str:
     return cleaned
 
 
+_SENTENCE_LOOKUP_COMMAND_RE = re.compile(
+    r"^\s*(?:(?:eh|oh|halo|hai|cassandra)\s*[,!]?\s*)*(?:(?:tolong|coba|boleh|bisa)\s+)*"
+    r"(?:jelas(?:kan|in)|sebut(?:kan|in)|cerita(?:kan|in)|kasih\s+tahu|kasih\s+tau|"
+    r"beri\s+tahu|rangkum|ringkas|rekap)\b",
+    re.IGNORECASE,
+)
+
+
 def _split_clauses_with_question_flag(text: str) -> list[tuple[str, bool]]:
-    """Split utterance into clauses while tracking whether a clause is a question."""
+    """Split utterance into clauses while tracking whether a clause is a question or lookup command."""
     raw_sentences = re.findall(r"[^.!?\n;]+[.!?\n;]?", text)
     clauses: list[tuple[str, bool]] = []
     for sent in raw_sentences:
@@ -178,10 +200,11 @@ def _split_clauses_with_question_flag(text: str) -> list[tuple[str, bool]]:
         core = stripped.rstrip(".!?\n; ").strip()
         if not core:
             continue
+        is_lookup_cmd = bool(_SENTENCE_LOOKUP_COMMAND_RE.match(core))
         sub_parts = [s.strip() for s in core.split(",") if s and s.strip()]
         for idx, sub in enumerate(sub_parts):
-            # Only the final sub-clause inherits a trailing '?' unless the sub-clause itself has an interrogative
-            clauses.append((sub, is_q and idx == len(sub_parts) - 1))
+            # Mark entire lookup-command sentence (including comma-separated list items) as non-declarative
+            clauses.append((sub, is_lookup_cmd or (is_q and idx == len(sub_parts) - 1)))
     return clauses
 
 
@@ -198,7 +221,10 @@ _IDENTITY_NEGATION_RE = re.compile(
 )
 
 _FIRST_PERSON_UTTERANCE_RE = re.compile(
-    r"\b(?:aku|saya|namaku|jurusanku|prodiku|program\s+studiku|i|i'm|my)\b",
+    r"\b(?:aku|akunya|saya|gue|gw|namaku|lengkapku|panjangku|panggilanku|lahirku|ultahku|umurku|usiaku"
+    r"|jurusanku|prodiku|program\s+studiku"
+    r"|kampusku|kuliahku|magangku|hobiku|pekerjaanku|profesiku|domisiliku|asalku|proyekku|projekku"
+    r"|targetku|tujuanku|rutinitasku|kebiasaanku|i|i'm|my)\b",
     re.IGNORECASE,
 )
 
@@ -229,7 +255,7 @@ _TRAILING_NAME_PARTICLES_RE = re.compile(
 
 _FULL_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"\b(?:nama\s+lengkap(?:ku|\s+(?:saya|aku))|my\s+full\s+name)\s*"
+        r"\b(?:nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))|my\s+full\s+name)\s*"
         r"(?:adalah|itu|is)?\s*([A-Za-z][A-Za-z'\-]{1,24}(?:\s+[A-Za-z][A-Za-z'\-]{1,24}){1,4})",
         re.IGNORECASE,
     ),
@@ -248,9 +274,9 @@ _PREFERRED_NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _NAME_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Explicit self-introductions (Indonesian + English) — excludes "nama lengkap" & "nama panggilan"
+    # Explicit self-introductions (Indonesian + English) — excludes "nama lengkap/panjang" & "nama panggilan"
     re.compile(
-        r"\b(?:nama(?!\s+(?:lengkap|panggilan))(?:ku|\s+(?:saya|aku))"
+        r"\b(?:nama(?!\s+(?:lengkap|panjang|resmi|panggilan))(?:ku|\s+(?:saya|aku))"
         r"|(?:per)?kenal(?:in|kan|an)(?:\s+(?:dulu|yuk|dong|deh|nih|aja|saja)){0,3}\s+(?:nama(?:ku|\s+(?:saya|aku))|aku|saya)"
         r"|my\s+name\s+is)\s*"
         r"(?:adalah|itu|aja|saja|dong)?\s*([A-Za-z][A-Za-z'\-]{1,24}(?:\s+[A-Za-z][A-Za-z'\-]{1,20}){0,3})",
@@ -346,6 +372,20 @@ _EDUCATION_MAJOR_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:program\s+studi|prodi|jurusan)(?:ku|\s+(?:saya|aku))\s+(?:adalah\s+|itu\s+)?"
         r"([A-Za-z][A-Za-z\s&\-]{2,60}?)(?=$|[,!?.;]|\s+(?:di|dan|karena)\b)",
+        re.IGNORECASE,
+    ),
+    # "aku kuliah di UDINUS jurusan Teknik Informatika", "aku kuliah di UDINUS prodi Sistem Informasi"
+    re.compile(
+        r"\b(?:aku|saya)\s+(?:kuliah|studi|mahasiswa|mahasiswi)\s+di\s+[A-Za-z0-9][A-Za-z0-9\s.\-&']{1,55}?\s+"
+        r"(?:(?:dan\s+|serta\s+)?(?:mengambil|ambil)\s+)?(?:program\s+studi|prodi|jurusan)\s+"
+        r"([A-Za-z][A-Za-z\s&\-]{2,60}?)(?=$|[,!?.;]|\s+(?:dan|karena|untuk|semester)\b)",
+        re.IGNORECASE,
+    ),
+    # "aku kuliah di UDINUS dan mengambil Teknik Informatika" (implicit major after institution)
+    re.compile(
+        r"\b(?:aku|saya)\s+(?:kuliah|studi)\s+di\s+[A-Za-z0-9][A-Za-z0-9\s.\-&']{1,55}?\s+"
+        r"(?:dan|serta)\s+(?:mengambil|ambil)\s+"
+        r"(?!keputusan\b|cuti\b|libur\b|uang\b)([A-Za-z][A-Za-z\s&\-]{2,60}?)(?=$|[,!?.;]|\s+(?:dan|karena|untuk|semester)\b)",
         re.IGNORECASE,
     ),
     # "aku kuliah jurusan Teknik Informatika", "aku mahasiswa prodi Teknik Informatika"
@@ -627,6 +667,125 @@ _HOBBY_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+# --- M-P0.2: Strict Date-of-Birth & Birthday Extraction (first-person speaker only) ---
+_DATE_EXPR_CAPTURE = (
+    rf"(?:"
+    rf"\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}"
+    rf"|\d{{1,2}}\s*[-/.\s]+\s*{MONTH_TOKEN_PATTERN}\.?(?:\s*[-/,.\s]+\s*\d{{4}})?"
+    rf"|{MONTH_TOKEN_PATTERN}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s*,?\s*\d{{4}})?"
+    rf"|\d{{1,2}}\s*[/\-.]\s*\d{{1,2}}(?:\s*[/\-.]\s*\d{{4}})?"
+    rf")"
+)
+
+_BIRTH_DATE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # "Aku lahir tanggal 1 September 2005", "aku lahir di tanggal 1 September 2005", "aku lahir pada 1 September 2005"
+    re.compile(
+        rf"\b(?:aku|saya|gue|gw)\s+(?:itu\s+)?(?:di)?lahir(?:kan)?\s+"
+        rf"(?:(?:di|pada|itu|adalah|yaitu|tanggal|tgl\.?)\s+)*({_DATE_EXPR_CAPTURE})\b",
+        re.IGNORECASE,
+    ),
+    # "Tanggal lahirku 1 September 2005", "Tanggal lahir saya 1 September 2005", "Tgl lahirku 01/09/2005"
+    re.compile(
+        rf"\b(?:tanggal|tgl\.?)\s+lahir(?:ku|\s+(?:saya|aku|gue|gw))\s*"
+        rf"(?:(?:itu|adalah|yaitu|di|pada|tanggal|tgl\.?)\s+|[:=]\s*)*({_DATE_EXPR_CAPTURE})\b",
+        re.IGNORECASE,
+    ),
+    # "Ulang tahunku tanggal 1 September [2005]", "Ultahku 1 September"
+    re.compile(
+        rf"\b(?:(?:tanggal|tgl\.?)\s+)?(?:ulang\s*tahun|ultah)(?:ku|\s+(?:saya|aku|gue|gw))\s*"
+        rf"(?:(?:itu|adalah|yaitu|jatuh|di|pada|setiap|tiap|tanggal|tgl\.?)\s+|[:=]\s*)*({_DATE_EXPR_CAPTURE})\b",
+        re.IGNORECASE,
+    ),
+    # "Aku ulang tahun tanggal 1 September [2005]"
+    re.compile(
+        rf"\b(?:aku|saya|gue|gw)\s+(?:ulang\s*tahun|ultah)\s+"
+        rf"(?:(?:di|pada|setiap|tiap|tanggal|tgl\.?)\s+)*({_DATE_EXPR_CAPTURE})\b",
+        re.IGNORECASE,
+    ),
+    # English: "I was born on September 1, 2005", "My birthday / date of birth is September 1, 2005"
+    re.compile(
+        rf"\b(?:i\s+was\s+born(?:\s+on)?|my\s+(?:date\s+of\s+birth|birth\s*date|dob|birthday)\s+(?:is|was)(?:\s+on)?)\s+"
+        rf"({_DATE_EXPR_CAPTURE})\b",
+        re.IGNORECASE,
+    ),
+)
+
+_RETROSPECTIVE_TOPIC_HINTS: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        "birth_date",
+        re.compile(r"\b(?:tanggal\s+lahir|tgl\.?\s+lahir|ulang\s*tahun|ultah|lahir(?:ku|nya)?|birth\s*date|birthday|dob)\b", re.IGNORECASE),
+        ("profile.birth_date", "profile.birthday"),
+    ),
+    (
+        "home_address",
+        re.compile(r"\b(?:alamat(?:\s+rumah)?(?:ku|saya)?|address)\b", re.IGNORECASE),
+        ("sensitive.home_address",),
+    ),
+    (
+        "hobbies",
+        re.compile(r"\b(?:hobi(?:ku|nya)?|hobb(?:y|ies))\b", re.IGNORECASE),
+        ("profile.hobbies",),
+    ),
+    (
+        "full_name",
+        re.compile(r"\b(?:nama\s+(?:lengkap|panjang|resmi)(?:ku|nya)?|full\s+name)\b", re.IGNORECASE),
+        ("profile.full_name",),
+    ),
+    (
+        "location",
+        re.compile(r"\b(?:domisili|tempat\s+tinggal|kota\s+tinggal|asal(?:ku)?)\b", re.IGNORECASE),
+        ("profile.location",),
+    ),
+    (
+        "education",
+        re.compile(r"\b(?:kuliah|kampus|universitas|univ|jurusan|prodi|program\s+studi|semester|pendidikan)\b", re.IGNORECASE),
+        ("education.institution", "education.major", "education.current_semester", "education.current"),
+    ),
+    (
+        "experience",
+        re.compile(r"\b(?:magang|internship|bengkel\s+koding|asisten|hibah|pengalaman)\b", re.IGNORECASE),
+        ("experience.internship.program", "experience.internship.role", "experience.internship.responsibilities"),
+    ),
+    (
+        "work",
+        re.compile(r"\b(?:pekerjaan|profesi|kerja(?:an)?)\b", re.IGNORECASE),
+        ("work.role",),
+    ),
+)
+
+_SAVE_ALL_CUE_RE = re.compile(
+    r"\b(?:simpan\s+semua(?:nya)?|catat\s+semua(?:nya)?|ingat\s+semua(?:nya)?|semua(?:nya)?\s+(?:itu|tadi)|keduanya|kedua-duanya)\b",
+    re.IGNORECASE,
+)
+
+_HUMAN_KEY_LABELS_ID: dict[str, str] = {
+    "profile.birth_date": "tanggal lahir",
+    "profile.birthday": "tanggal ulang tahun",
+    "profile.full_name": "nama lengkap",
+    "profile.preferred_name": "nama panggilan",
+    "profile.name": "nama",
+    "profile.hobbies": "hobi",
+    "profile.location": "domisili",
+    "education.institution": "kampus",
+    "education.major": "jurusan",
+    "education.current_semester": "semester",
+    "experience.internship.program": "program magang",
+    "experience.internship.role": "peran magang",
+    "experience.internship.responsibilities": "tanggung jawab magang",
+    "work.role": "pekerjaan",
+    "sensitive.home_address": "alamat rumah",
+}
+
+
+def _human_describe_candidate(cand: MemoryCandidate) -> str:
+    label = _HUMAN_KEY_LABELS_ID.get(cand.memory_key, cand.memory_key)
+    val = (
+        format_birth_date_id(cand.memory_value)
+        if cand.memory_key in ("profile.birth_date", "profile.birthday")
+        else cand.memory_value
+    )
+    return f"{label} ({val})"
+
 # --- M5.2 Longitudinal patterns: People, Transitions, Episodes, Threads, Explicit Sensitive Address ---
 
 _EXPLICIT_SAVE_INTENT_RE = re.compile(
@@ -638,7 +797,8 @@ _SENSITIVE_ADDRESS_EXTRACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:alamat(?:\s+rumah)?(?:ku|\s+(?:saya|aku))?|rumah(?:ku|\s+(?:saya|aku))|my\s+(?:home\s+)?address)"
         r"\s*(?:(?:ada\s+)?di|adalah|yaitu|:|is)?\s*"
-        r"((?:jl\.?|jalan|gang|gg\.?|perum(?:ahan)?|komplek(?:s)?|blok|[A-Z0-9])[^\n!?;]{5,160})",
+        r"(?!(?:tadi|itu|ini|tersebut|ke\s+memori|di\s+memori|ke\s+memory|di\s+memory)\b)"
+        r"((?:jl\.?|jalan|gang|gg\.?|perum(?:ahan)?|komplek(?:s)?|blok|\d+[A-Za-z]?\s+[A-Za-z])[^\n!?;]{4,160})",
         re.IGNORECASE,
     ),
 )
@@ -661,14 +821,21 @@ _EXPLICIT_STORY_SAVE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:tolong\s+|bisa\s+)?(?:ingat(?:kan|in|-ingat)?|diingat|simpan(?:kan)?|disimpan|catat(?:kan)?|dicatat|save)\s+"
         r"(?:dulu\s+|aja\s+|dong\s+|deh\s+|ya\s+|semua\s+)?"
         r"(?:cerita(?:\s+penting|\s+aku|\s+saya|\s+ku|\s+ini|\s+tadi)?|curhat(?:an)?(?:ku)?|obrolan(?:\s+ini|\s+kita)?|"
-        r"percakapan(?:\s+ini|\s+kita)?|hal(?:\s+ini|\s+itu|\s+tadi)?|kisah(?:\s+ini)?|masalah(?:\s+ini)?|pembahasan(?:\s+ini)?|"
-        r"info(?:rmasi)?(?:\s+penting|\s+ini|\s+itu|\s+tadi)?|fakta(?:\s+ini|\s+itu|\s+tadi)?|data(?:\s+ini|\s+itu|\s+tadi)?|"
+        r"percakapan(?:\s+ini|\s+kita)?|hal(?:\s+ini|\s+itu|\s+tadi|\s+tersebut)?|kisah(?:\s+ini)?|masalah(?:\s+ini)?|pembahasan(?:\s+ini)?|"
+        r"info(?:rmasi)?(?:\s+penting|\s+ini|\s+itu|\s+tadi|\s+tersebut|\s+tanggal\s+lahir)?|"
+        r"fakta(?:\s+ini|\s+itu|\s+tadi|\s+tersebut)?|data(?:\s+ini|\s+itu|\s+tadi|\s+tersebut)?|"
+        r"tanggal\s+lahir(?:ku|nya|\s+(?:itu|ini|tadi|saya|aku|[A-Za-z]+))?|tgl\.?\s+lahir(?:ku|nya|\s+\S+)?|"
+        r"ulang\s*tahun(?:ku|nya|\s+\S+)?|ultah(?:ku|nya)?|hobi(?:ku|nya)?|alamat(?:\s+rumah)?(?:ku|\s+tadi|\s+itu)?|"
         r"pengalaman(?:\s+ini|\s+itu|\s+tadi)?|apa\s+yang\s+(?:baru\s+)?(?:aku|saya|gue)\s+(?:cerita(?:in|kan)?|sampaikan|bilang)|"
-        r"ini|itu|tadi|ya|dulu|dong|aja|ke\s+memori|di\s+memori|ke\s+memory|di\s+memory)\b",
+        r"ini|itu|tadi|tersebut|ya|dulu|dong|aja|ke\s+memori|di\s+memori|ke\s+memory|di\s+memory)\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:masukin|masukkan|taruh|simpan)\s+(?:(?:semua\s+)?(?:ini|itu|tadi|cerita\s+(?:ini|itu|tadi)|info(?:rmasi)?\s+(?:ini|itu|tadi))\s+)?(?:ke|di)\s+(?:dalam\s+)?(?:memori|memory)\b",
+        r"\b(?:masukin|masukkan|taruh|simpan|catat)\s+(?:(?:semua\s+)?(?:[\w\s]{0,36}?)\s+)?(?:ke|di)\s+(?:dalam\s+)?(?:memori|memory)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:simpan|catat|ingat(?:kan)?)\s+.{1,45}\s+secara\s+permanen\b",
         re.IGNORECASE,
     ),
     re.compile(
@@ -691,26 +858,31 @@ _EXPLICIT_STORY_SAVE_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku|buat\s+aku)|jangan\s+sampai\s+lupa|jangan\s+dilupa(?:in|kan)|"
-        r"jangan\s+lupa\s+(?:ya|cerita|hal|info(?:rmasi)?|pembahasan|obrolan|ini|itu|tadi))\b",
+        r"\b(?:ini\s+penting\s+(?:buatku|bagiku|untukku|buat\s+aku)|jangan\s+sampai\s+(?:kamu\s+)?lupa|jangan\s+dilupa(?:in|kan)|"
+        r"jangan\s+lupa\s+(?:ya|cerita|hal|info(?:rmasi)?|fakta|tanggal\s+lahir|pembahasan|obrolan|ini|itu|tadi|tersebut))\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?:ingat\s+ya\b|diingat\s+ya\b|simpan\s+ya\b|disimpan\s+ya\b|tolong\s+diingat\b|tolong\s+disimpan\b|"
-        r"please\s+(?:remember|save)\s+(?:this\s+|that\s+)?(?:story|topic|conversation|info(?:rmation)?|facts?)|save\s+this\s+for\s+(?:later|next\s+session))\b",
+        r"\b(?:simpan\s+ya\b|disimpan\s+ya\b|tolong\s+diingat\b|tolong\s+disimpan\b|"
+        r"please\s+(?:remember|save)\s+(?:this\s+|that\s+)?(?:story|topic|conversation|info(?:rmation)?|facts?|my\s+birthday|my\s+birth\s*date)|save\s+this\s+for\s+(?:later|next\s+session))\b",
         re.IGNORECASE,
     ),
 )
 
+_VAGUE_INGAT_YA_ONLY_RE = re.compile(
+    r"\b(?:ingat\s+ya|diingat\s+ya)\b",
+    re.IGNORECASE,
+)
+
 _STORY_BACKREF_RE = re.compile(
-    r"\b(?:tadi|itu|cerita\s+ini|hal\s+ini|info(?:rmasi)?\s+(?:ini|itu|tadi)|fakta\s+(?:ini|itu|tadi)|"
+    r"\b(?:tadi|itu|tersebut|cerita\s+ini|hal\s+ini|info(?:rmasi)?\s+(?:ini|itu|tadi|tersebut)|fakta\s+(?:ini|itu|tadi|tersebut)|"
     r"pembahasan\s+ini|masalah\s+ini|obrolan\s+ini|percakapan\s+ini|yang\s+baru|sebelumnya|di\s+atas)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_NARRATIVE_STORY_CUE_RE = re.compile(
     r"\b(?:cerita(?:ku|\s+penting|\s+ini|\s+tadi)?|curhat(?:an)?|kisah|masalah|pembahasan|"
-    r"lanjut(?:kan|in)?\s+(?:nanti|besok|lain\s+kali|di\s+sesi)|di\s+sesi\s+(?:berikutnya|selanjutnya|lain))\b",
+    r"lanjut(?:kan|in)?\s+(?:nanti|besok|lain\s+kali|di\s+sesi))\b",
     re.IGNORECASE,
 )
 
@@ -790,18 +962,30 @@ def detect_story_development_intent(text: str) -> bool:
 
 
 def detect_explicit_story_save_intent(text: str) -> bool:
-    """Return True when the user explicitly asks CASSANDRA to remember/save a story, topic, or info."""
+    """Return True when the user explicitly asks CASSANDRA to remember/save a story, topic, or fact."""
     cleaned = (text or "").strip()
     if not cleaned:
         return False
-    # Pure address-only save requests are handled by the sensitive address vault
+    # Pure address-only save requests with inline address value are handled by the sensitive address vault
     if any(p.search(cleaned) for p in _SENSITIVE_ADDRESS_EXTRACT_PATTERNS) and not re.search(
         r"\b(?:cerita|kisah|masalah|pembahasan|pengalaman|info(?:rmasi)?|lanjut(?:kan|in)?)\b",
         cleaned,
         re.IGNORECASE,
     ):
         return False
-    return any(pat.search(cleaned) for pat in _EXPLICIT_STORY_SAVE_PATTERNS)
+    if any(pat.search(cleaned) for pat in _EXPLICIT_STORY_SAVE_PATTERNS):
+        # Guard bare vague "ingat ya" without a concrete target (e.g. "Ingat ya!" or "Ingat ya nanti")
+        if re.fullmatch(r"\s*(?:oke|ok|ya|iya|sip|baik)?[\s,]*(?:di)?ingat\s+ya\s*[!.]*\s*", cleaned, re.IGNORECASE):
+            return False
+        return True
+    # Allow "Ingat ya, aku pernah ..." / "Diingat ya, besok kita lanjut ..." ONLY when followed by a substantive clause
+    if _VAGUE_INGAT_YA_ONLY_RE.search(cleaned):
+        if len(cleaned.split()) >= 6 and (
+            _FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE.search(cleaned)
+            or re.search(r"\b(?:lanjut(?:kan|in)?|bahas\s+lagi|memori|memory|sesi\s+(?:berikutnya|selanjutnya))\b", cleaned, re.IGNORECASE)
+        ):
+            return True
+    return False
 
 
 def detect_explicit_memory_save_intent(text: str) -> bool:
@@ -965,7 +1149,7 @@ _NAME_BLACKLIST: frozenset[str] = frozenset(
         "sedang", "lagi", "merasa", "capek", "lelah", "sedih", "senang",
         "sibuk", "bingung", "stres", "cemas", "disini", "sini", "aku",
         "saya", "kamu", "cassandra", "tidak", "bukan", "ingin", "mau",
-        "punya", "ada", "bisa", "harus", "belum", "sudah", "tired", "sad",
+        "punya", "ada", "bisa", "harus", "belum", "sudah", "udah", "tired", "sad",
         "happy", "busy", "working", "here", "mahasiswa", "mahasiswi",
         "pelajar", "pekerja", "karyawan", "teman", "temanku", "sahabat",
         "dokter", "student", "engineer", "developer", "orang", "seorang",
@@ -978,7 +1162,18 @@ _NAME_BLACKLIST: frozenset[str] = frozenset(
         "muslim", "islam", "kristen", "katolik", "hindu", "buddha", "konghucu",
         "indonesia", "jawa", "sunda", "batak", "minang", "betawi", "bugis", "madura",
         "introvert", "ekstrovert",
+        "secara", "detail", "singkat", "ringkas", "jelas", "lengkap", "panjang",
+        "tolong", "coba", "boleh", "tentang", "soal", "untuk", "buat", "dengan",
+        "yang", "dan", "atau", "tapi", "karena", "kalau", "kalo", "nggak", "gak",
+        "ga", "ngga", "sekarang", "tadi", "kemarin", "nanti", "besok", "dong",
+        "deh", "aja", "saja", "ya", "yah", "nih", "kok", "sih", "kan",
     }
+)
+
+_NAME_LOOKUP_COMMAND_RE = re.compile(
+    r"\b(?:jelas(?:kan|in)|sebut(?:kan|in)|cerita(?:kan|in)|kasih\s+tahu|kasih\s+tau"
+    r"|beri\s+tahu|rangkum|ringkas|kamu\s+(?:masih\s+)?(?:ingat|inget|tahu|tau))\b",
+    re.IGNORECASE,
 )
 
 
@@ -1001,7 +1196,7 @@ def _is_clean_person_name(name_str: str) -> bool:
         return False
     if "cassandra" in tokens:
         return False
-    if any(tok in ("bukan", "namamu", "namaku", "lengkap", "panggilan") for tok in tokens):
+    if any(tok in ("bukan", "namamu", "namaku", "lengkap", "panjang", "panggilan") for tok in tokens):
         return False
     return True
 
@@ -1138,8 +1333,9 @@ class MemoryExtractor:
             for sentence, is_question in _split_clauses_with_question_flag(text)
             for part in split_by_subject(sentence)
         ):
-            # Never extract declarative facts from direct questions (e.g. "aku kuliah di mana?", "namaku siapa?")
-            if is_question:
+            # Never extract declarative facts from direct questions or imperative lookup/summary requests
+            # (e.g. "aku kuliah di mana?", "Tolong jelaskan nama lengkapku, kampusku, dan jurusanku secara singkat ya.")
+            if is_question or _NAME_LOOKUP_COMMAND_RE.search(clause):
                 continue
             previous_subject = find_clause_subject(
                 clause, speaker_names=own_names, known_names=known_names, previous=previous_subject
@@ -1284,6 +1480,34 @@ class MemoryExtractor:
                         )
                         break
 
+            # 2C. Profile — Date of Birth (ISO YYYY-MM-DD) & Yearless Birthday (--MM-DD)
+            # Strictly speaker-owned; NEVER stores static derived age or guesses a missing year.
+            if not (previous_subject is not None and not previous_subject.is_speaker):
+                for pat in _BIRTH_DATE_PATTERNS:
+                    m = pat.search(clause)
+                    if m:
+                        raw_date = _clean_phrase(m.group(1), max_len=48)
+                        parsed_dob = parse_birth_date(
+                            raw_date,
+                            reference_date=now_dt.date(),
+                            allow_without_year=True,
+                        )
+                        if parsed_dob is not None:
+                            _add(
+                                MemoryCandidate(
+                                    category=MemoryCategory.PROFILE.value,
+                                    memory_key=parsed_dob.memory_key,
+                                    memory_value=parsed_dob.iso_value,
+                                    detail=parsed_dob.display_id,
+                                    confidence=0.95 if parsed_dob.has_year else 0.92,
+                                    importance=0.88 if parsed_dob.has_year else 0.78,
+                                    source_request_id=source_request_id,
+                                    extraction_method="rule_structured",
+                                    source_utterance=text,
+                                )
+                            )
+                            break
+
             # 3. Education — structured major + institution extraction
             has_major_in_clause = False
             has_inst_in_clause = False
@@ -1375,7 +1599,12 @@ class MemoryExtractor:
                         m = pat.search(edu_clause)
                         if m:
                             major_val = _format_major_label(m.group(1))
-                            if len(major_val) >= 3 and _is_valid_declarative_value(major_val):
+                            first_tok = major_val.split()[0].lower() if major_val.split() else ""
+                            if (
+                                len(major_val) >= 3
+                                and first_tok not in _NAME_BLACKLIST
+                                and _is_valid_declarative_value(major_val)
+                            ):
                                 _add(
                                     MemoryCandidate(
                                         category=MemoryCategory.EDUCATION.value,
@@ -2530,6 +2759,7 @@ class MemoryExtractor:
                 meta["explicit_save_topic"] = detected_topic
                 meta["explicit_save_episode_id"] = ep.episode_id
                 meta["explicit_save_thread_id"] = th.thread_id
+                meta["explicit_save_summary"] = concise_summary[:180]
                 meta["explicit_save_reason"] = f"Tersimpan ke SQLite (topik: {thread_title})."
             except Exception as exc:
                 self._manager.record_write_event(
@@ -2620,11 +2850,537 @@ class MemoryExtractor:
             learned_ids=learned_ids,
         )
 
+    def _extract_qa_followup(
+        self,
+        *,
+        user_message: str,
+        previous_assistant_message: Optional[str],
+        recent_user_messages: Sequence[str] = (),
+        source_request_id: Optional[str],
+        now_dt: datetime,
+    ) -> tuple[list[MemoryCandidate], Optional[str]]:
+        """Extract a concise owner or known-person fact supplied in direct reply to CASSANDRA's question.
+
+        NEVER extracts from assistant assertions — ONLY inspects the specific sentence(s) in
+        ``previous_assistant_message`` that ask for or report missing info, optionally combined
+        with the immediately preceding user question when the assistant replied "belum tahu/menyimpan".
+        """
+        prev_raw = (previous_assistant_message or "").strip()
+        reply = (user_message or "").strip()
+        if not prev_raw or not reply:
+            return [], None
+
+        # Isolate ONLY the sentence(s) in previous_assistant_message that actually ask or state missing info
+        # so an earlier declarative remark ("Nama lengkapnya memang Cinta...") NEVER hijacks a later question!
+        missing_cue_re = re.compile(
+            r"\b(?:belum\s+(?:tahu|tau|menyimpan|punya\s+catatan|ada\s+catatan|ada\s+info)"
+            r"|boleh\s+(?:tahu|tau|kasih\s+tahu|ceritakan)|kasih\s+tahu|sebut(?:in|kan)?)\b",
+            re.IGNORECASE,
+        )
+        raw_sents = [s.strip() for s in re.findall(r"[^.!?\n]+[.!?]?", prev_raw) if s.strip()]
+        asking_sents = [s for s in raw_sents if s.endswith("?") or missing_cue_re.search(s)]
+        if not asking_sents:
+            return [], None
+
+        prev_q = " ".join(asking_sents)
+        reported_missing = any(missing_cue_re.search(s) for s in asking_sents)
+
+        # User reply must be a concise declarative answer, never a question, refusal, or full multi-fact clause
+        if reply.endswith("?") or len(reply) < 2 or len(reply) > 100 or len(reply.split()) > 10:
+            return [], None
+        if _INTERROGATIVE_VALUE_RE.search(reply):
+            return [], None
+        if re.search(
+            r"\b(?:belum\s+mau|rahasia|jangan(?:\s+simpan)?|nggak\s+tau|gak\s+tau|ga\s+tau|"
+            r"tidak\s+tahu|lupa|skip|nanti\s+aja|bukan\s+urusan|nggak\s+usah|ga\s+usah|tidak\s+usah)\b",
+            reply,
+            re.IGNORECASE,
+        ):
+            return [], None
+        if re.fullmatch(
+            r"(?:oke|ok|sip|siap|makasih|terima\s+kasih|halo|hai|hi|iya|ya|nggak|gak|ga|tidak|belum|hmm+)[.!\s]*",
+            reply,
+            re.IGNORECASE,
+        ):
+            return [], None
+
+        # If user_message already states declarative person info, let PersonExtractor handle it natively!
+        try:
+            if self.people.read(reply, recent_user_messages=recent_user_messages):
+                return [], None
+        except Exception:
+            pass
+
+        cleaned_ans = _clean_phrase(reply, max_len=90)
+        cleaned_ans = re.sub(
+            r"^(?:(?:oh\s+iya|iya|ya|nah|jadi|itu|dia|aku|saya|adalah|yaitu)[\s,:]+)+",
+            "",
+            cleaned_ans,
+            flags=re.IGNORECASE,
+        ).strip(_PUNCT_STRIP)
+        if len(cleaned_ans) < 2:
+            return [], None
+
+        # When assistant said "belum tahu/menyimpan", also consult the immediately preceding user question
+        # if needed to identify the exact missing attribute slot.
+        prev_user_q = ""
+        if reported_missing and recent_user_messages:
+            for u_prev in reversed(list(recent_user_messages)[-2:]):
+                u_clean = (u_prev or "").strip()
+                if u_clean and u_clean != reply:
+                    prev_user_q = u_clean
+                    break
+        slot_context = f"{prev_q} {prev_user_q}".strip()
+
+        asks_full_name = bool(re.search(r"\b(?:nama\s+(?:lengkap|panjang|resmi)|full\s+name)\w*\b", slot_context, re.IGNORECASE))
+        asks_institution = bool(
+            re.search(r"\b(?:kuliah\s+di\s*mana|di\s*mana\s+.*kuliah|kampus\w*|universitas\w*|institusi\w*)\b", slot_context, re.IGNORECASE)
+        )
+        asks_major = bool(re.search(r"\b(?:jurusan\w*|prodi\w*|program\s+studi\w*)\b", slot_context, re.IGNORECASE))
+        asks_hobby = bool(re.search(r"\bhobi\w*\b", slot_context, re.IGNORECASE))
+        asks_location = bool(
+            re.search(
+                r"\b(?:tinggal\s+di\s*mana|di\s*mana\s+.*tinggal|tempat\s+tinggal\w*|domisili\w*|kota\s+tinggal\w*)\b",
+                slot_context,
+                re.IGNORECASE,
+            )
+        )
+        asks_work = bool(re.search(r"\b(?:kerja\s+apa|bekerja\s+(?:sebagai\s+)?apa|pekerjaan\w*|profesi\w*)\b", slot_context, re.IGNORECASE))
+        asks_birth_date = bool(
+            re.search(
+                r"\b(?:tanggal\s+lahir\w*|tgl\.?\s+lahir\w*|kapan\s+.*lahir|ulang\s*tahun\w*|ultah\w*|birth\s*date|birthday)\b",
+                slot_context,
+                re.IGNORECASE,
+            )
+        )
+
+        if not any((asks_full_name, asks_institution, asks_major, asks_hobby, asks_location, asks_work, asks_birth_date)):
+            return [], None
+
+        # Check if previous assistant asking sentence specifically targeted ONE unambiguous known person
+        asks_owner_explicitly = bool(
+            re.search(
+                r"\b(?:nama\s+(?:lengkap|panjang|resmi)mu|nama\s+(?:lengkap|panjang|resmi)\s+kamu|kampusmu|jurusanmu|prodimu|program\s+studimu|"
+                r"hobimu|domisilimu|tempat\s+tinggalmu|pekerjaanmu|profesimu|tanggal\s+lahirmu|ulang\s*tahunmu|ultahmu|"
+                r"(?:kamu|aku|saya)\s+(?:kuliah|tinggal|kerja|bekerja|lahir|ambil\s+jurusan))\b",
+                slot_context,
+                re.IGNORECASE,
+            )
+        )
+        target_person = None
+        if not asks_owner_explicitly:
+            try:
+                res_p = self._manager.longitudinal.resolve_person_references(slot_context, history=None)
+                if res_p.is_single_entity and res_p.matched_people:
+                    target_person = res_p.matched_people[0]
+            except Exception:
+                target_person = None
+
+        if target_person is not None:
+            pref = target_person.effective_reference
+            if asks_full_name:
+                if re.search(r"\b(?:kuliah|kerja|tinggal|mengambil|ambil|jurusan|prodi|hobi|suka|main)\b", cleaned_ans, re.IGNORECASE):
+                    return [], None
+                ans = re.sub(r"^(?:nama(?:\s+(?:lengkap|panjang|resmi))?nya\s+(?:adalah\s+)?)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+                ans = _clean_extracted_name(ans, max_len=90)
+                if _is_clean_person_name(ans) and len(ans.split()) >= 2:
+                    return [], f"Nama lengkap {pref} adalah {ans}."
+            if asks_institution:
+                ans = re.sub(r"^(?:(?:kuliah\s+)?di\s+)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+                if len(ans) >= 2 and _is_valid_declarative_value(ans):
+                    return [], f"{pref} kuliah di {ans}."
+            if asks_major:
+                ans = re.sub(r"^(?:(?:mengambil|ambil|ngambil)\s+)?(?:jurusan|prodi|program\s+studi)\s+", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+                if len(ans) >= 3 and _is_valid_declarative_value(ans):
+                    return [], f"{pref} mengambil jurusan {_format_major_label(ans)}."
+            if asks_hobby:
+                ans = re.sub(r"^(?:hobinya\s+(?:adalah\s+)?)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+                if len(ans) >= 3 and _is_valid_declarative_value(ans):
+                    return [], f"Hobi {pref} {ans}."
+            if asks_birth_date:
+                parsed_p = parse_birth_date(cleaned_ans, reference_date=now_dt.date(), allow_without_year=True)
+                if parsed_p is not None:
+                    return [], f"Tanggal lahir {pref} {parsed_p.display_id}."
+            return [], None
+
+        # Owner-directed Q&A answer
+        attr_json = self._attribute(reply, now_dt, self._known_people_names(), default_subject=True).to_json()
+        owner_cands: list[MemoryCandidate] = []
+        if asks_full_name:
+            if re.search(r"\b(?:kuliah|kerja|tinggal|mengambil|ambil|jurusan|prodi|hobi|suka|main)\b", cleaned_ans, re.IGNORECASE):
+                return [], None
+            ans = re.sub(r"^(?:nama\s+(?:lengkap|panjang|resmi)(?:ku|\s+(?:saya|aku))?\s*(?:adalah\s+)?)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+            ans = _clean_extracted_name(ans, max_len=90)
+            if _is_clean_person_name(ans) and len(ans.split()) >= 2:
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.PROFILE.value,
+                        memory_key="profile.full_name",
+                        memory_value=ans,
+                        confidence=0.92,
+                        importance=0.88,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        elif asks_institution:
+            ans = re.sub(r"^(?:(?:kuliah\s+)?di\s+)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+            if len(ans) >= 2 and _is_valid_declarative_value(ans):
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.EDUCATION.value,
+                        memory_key="education.institution",
+                        memory_value=ans,
+                        confidence=0.88,
+                        importance=0.76,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        elif asks_major:
+            ans = re.sub(r"^(?:(?:mengambil|ambil|ngambil)\s+)?(?:jurusan|prodi|program\s+studi)\s+", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+            major_val = _format_major_label(ans)
+            if len(major_val) >= 3 and _is_valid_declarative_value(major_val):
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.EDUCATION.value,
+                        memory_key="education.major",
+                        memory_value=major_val,
+                        confidence=0.88,
+                        importance=0.75,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        elif asks_hobby:
+            ans = re.sub(r"^(?:hobi(?:ku|\s+(?:saya|aku))?\s*(?:adalah\s+)?)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+            if len(ans) >= 3 and _is_valid_declarative_value(ans):
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.PROFILE.value,
+                        memory_key="profile.hobbies",
+                        memory_value=ans,
+                        confidence=0.86,
+                        importance=0.70,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        elif asks_location and not _STREET_ADDRESS_GUARD_RE.search(cleaned_ans):
+            ans = re.sub(r"^(?:(?:tinggal\s+)?di\s+)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+            if len(ans) >= 3 and _is_valid_declarative_value(ans) and not _STREET_ADDRESS_GUARD_RE.search(ans):
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.PROFILE.value,
+                        memory_key="profile.location",
+                        memory_value=ans,
+                        confidence=0.86,
+                        importance=0.62,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        elif asks_work:
+            ans = re.sub(r"^(?:(?:bekerja|kerja)\s+(?:sebagai|jadi)\s+|sebagai\s+)", "", cleaned_ans, flags=re.IGNORECASE).strip(_PUNCT_STRIP)
+            if len(ans) >= 3 and _is_valid_declarative_value(ans):
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.WORK.value,
+                        memory_key="work.role",
+                        memory_value=ans,
+                        confidence=0.86,
+                        importance=0.72,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        elif asks_birth_date:
+            parsed_o = parse_birth_date(cleaned_ans, reference_date=now_dt.date(), allow_without_year=True)
+            if parsed_o is not None:
+                owner_cands.append(
+                    MemoryCandidate(
+                        category=MemoryCategory.PROFILE.value,
+                        memory_key=parsed_o.memory_key,
+                        memory_value=parsed_o.iso_value,
+                        detail=parsed_o.display_id,
+                        confidence=0.94 if parsed_o.has_year else 0.90,
+                        importance=0.88 if parsed_o.has_year else 0.78,
+                        source_request_id=source_request_id,
+                        extraction_method="qa_followup_structured",
+                        source_utterance=reply,
+                        attribution=attr_json,
+                    )
+                )
+        return owner_cands, None
+
+    def _resolve_retrospective_explicit_save(
+        self,
+        *,
+        user_message: str,
+        recent_user_messages: Sequence[str],
+        source_request_id: Optional[str],
+        now_utc: Optional[datetime],
+    ) -> dict[str, Any]:
+        """Search a bounded recent USER message window to resolve an explicit retrospective save.
+
+        Invariants (M-P0.2):
+        - Inspects ONLY prior USER statements (never assistant responses or assistant calculations).
+        - Preserves original source utterance & speaker/subject attribution.
+        - Applies topic/slot hints when specified (e.g. "Simpan tanggal lahir itu ke memori").
+        - Detects ambiguity across multiple separate turns containing unrelated candidate facts
+          and asks for clarification instead of persisting the wrong fact.
+        """
+        text = (user_message or "").strip()
+        if not recent_user_messages:
+            return {"status": "none", "candidates": [], "person_turns": [], "sensitive_address": None, "source_turn": None}
+
+        # Collect topic hints mentioned in the explicit save command
+        hinted_keys: set[str] = set()
+        for _name, pat, keys in _RETROSPECTIVE_TOPIC_HINTS:
+            if pat.search(text):
+                hinted_keys.update(keys)
+
+        known_people_names = self._known_people_names()
+        hinted_people = [
+            nm for nm in known_people_names if nm and re.search(rf"\b{re.escape(nm)}\b", text, re.IGNORECASE)
+        ]
+        wants_all = bool(_SAVE_ALL_CUE_RE.search(text))
+
+        # Bounded window: up to 6 most recent substantive USER messages (excluding meta-save commands & current text)
+        bounded_prior: list[str] = []
+        for msg in list(recent_user_messages)[-8:]:
+            cleaned_prev = (msg or "").strip()
+            if not cleaned_prev or cleaned_prev == text:
+                continue
+            if detect_explicit_story_save_intent(cleaned_prev):
+                continue
+            cleaned_decl = " ".join(
+                s for s in re.split(r"(?<=[.!?])\s+|\n+", cleaned_prev) if not asks_for_a_fact(s)
+            ).strip()
+            if cleaned_decl:
+                bounded_prior.append(cleaned_decl)
+        bounded_prior = bounded_prior[-6:]
+        if not bounded_prior:
+            return {"status": "none", "candidates": [], "person_turns": [], "sensitive_address": None, "source_turn": None}
+
+        # Extract candidate bundles per prior user turn (keeping original order & context)
+        turn_entries: list[dict[str, Any]] = []
+        prior_ctx: list[str] = []
+        for idx, prev_msg in enumerate(bounded_prior):
+            prev_violation = self._policy.contains_sensitive_or_prohibited_content(prev_msg)
+            if prev_violation is not None:
+                prior_ctx.append(prev_msg)
+                continue
+
+            owner_cands = [
+                replace(c, extraction_method="explicit_user_save")
+                for c in self.extract_candidates(
+                    prev_msg,
+                    source_request_id=source_request_id,
+                    now_utc=now_utc,
+                    recent_user_messages=prior_ctx,
+                )
+            ]
+
+            person_news = [
+                n
+                for n in self.people.read(prev_msg, recent_user_messages=prior_ctx)
+                if getattr(n, "facts", ()) or getattr(n, "is_introduced", False) or getattr(n, "is_news", False)
+            ]
+
+            sens_addr: Optional[str] = None
+            for pat in _SENSITIVE_ADDRESS_EXTRACT_PATTERNS:
+                m_addr = pat.search(prev_msg)
+                if m_addr:
+                    raw_addr = _clean_phrase(m_addr.group(1), max_len=200)
+                    raw_addr = re.sub(
+                        r"\s+(?:ya|yah|dong|deh|please|pls)$", "", raw_addr, flags=re.IGNORECASE
+                    ).strip(_PUNCT_STRIP)
+                    if len(raw_addr) >= 5:
+                        sens_addr = raw_addr
+                    break
+
+            prior_ctx.append(prev_msg)
+            if not owner_cands and not person_news and not sens_addr:
+                continue
+
+            labels: list[str] = []
+            keys_in_turn: set[str] = set()
+            person_names_in_turn: set[str] = set()
+            for c in owner_cands:
+                keys_in_turn.add(c.memory_key)
+                labels.append(_human_describe_candidate(c))
+            for pn in person_news:
+                pname = str(getattr(pn, "name", "") or "seseorang").strip()
+                if pname:
+                    person_names_in_turn.add(pname.lower())
+                for f in getattr(pn, "facts", ()) or ():
+                    fk = getattr(f, "fact_key", "") or ""
+                    fv = getattr(f, "fact_value", "") or getattr(f, "text", "")
+                    if fk:
+                        keys_in_turn.add(fk)
+                    disp_fv = format_birth_date_id(fv) if fk in ("profile.birth_date", "profile.birthday") else fv
+                    lbl_fk = _HUMAN_KEY_LABELS_ID.get(fk, "info")
+                    labels.append(f"{lbl_fk} {pname} ({disp_fv})")
+                if not getattr(pn, "facts", ()) and pname:
+                    labels.append(f"info tentang {pname}")
+            if sens_addr:
+                keys_in_turn.add("sensitive.home_address")
+                labels.append("alamat rumah")
+
+            turn_entries.append(
+                {
+                    "idx": idx,
+                    "source_turn": prev_msg,
+                    "owner_cands": owner_cands,
+                    "person_news": person_news,
+                    "sensitive_address": sens_addr,
+                    "keys": keys_in_turn,
+                    "person_names": person_names_in_turn,
+                    "labels": list(dict.fromkeys(labels)),
+                }
+            )
+
+        if not turn_entries:
+            return {"status": "none", "candidates": [], "person_turns": [], "sensitive_address": None, "source_turn": None}
+
+        # 1. If the save command explicitly targeted a topic key or known person, filter to matching entries
+        if hinted_keys or hinted_people:
+            matched_entries: list[dict[str, Any]] = []
+            for ent in reversed(turn_entries):
+                key_ok = (not hinted_keys) or bool(ent["keys"] & hinted_keys)
+                person_ok = (not hinted_people) or any(
+                    hp.lower() in ent["person_names"] or hp.lower() in ent["source_turn"].lower()
+                    for hp in hinted_people
+                )
+                if key_ok and person_ok:
+                    filtered_owner = (
+                        [c for c in ent["owner_cands"] if c.memory_key in hinted_keys]
+                        if (hinted_keys and not hinted_people)
+                        else (ent["owner_cands"] if not hinted_people else [])
+                    )
+                    filtered_people = (
+                        ent["person_news"]
+                        if (hinted_people or any(getattr(f, "fact_key", "") in hinted_keys for pn in ent["person_news"] for f in (getattr(pn, "facts", ()) or ())))
+                        else []
+                    )
+                    filtered_addr = (
+                        ent["sensitive_address"]
+                        if ("sensitive.home_address" in hinted_keys)
+                        else None
+                    )
+                    if filtered_owner or filtered_people or filtered_addr:
+                        matched_entries.append(
+                            {
+                                **ent,
+                                "owner_cands": filtered_owner,
+                                "person_news": filtered_people,
+                                "sensitive_address": filtered_addr,
+                            }
+                        )
+            if matched_entries:
+                chosen = matched_entries[0]  # most recent matching user statement
+                return {
+                    "status": "resolved",
+                    "candidates": chosen["owner_cands"],
+                    "person_turns": [chosen["source_turn"]] if chosen["person_news"] else [],
+                    "sensitive_address": chosen["sensitive_address"],
+                    "source_turn": chosen["source_turn"],
+                }
+
+        # 2. If user explicitly asked to save all ("simpan semuanya" / "keduanya"), merge all entries
+        if wants_all:
+            merged_cands: list[MemoryCandidate] = []
+            seen_sigs: set[tuple[str, str]] = set()
+            person_turns: list[str] = []
+            sens_addr_all: Optional[str] = None
+            for ent in turn_entries:
+                for c in ent["owner_cands"]:
+                    sig = (c.category, c.memory_key)
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        merged_cands.append(c)
+                if ent["person_news"]:
+                    person_turns.append(ent["source_turn"])
+                if ent["sensitive_address"]:
+                    sens_addr_all = ent["sensitive_address"]
+            return {
+                "status": "resolved",
+                "candidates": merged_cands,
+                "person_turns": person_turns,
+                "sensitive_address": sens_addr_all,
+                "source_turn": turn_entries[-1]["source_turn"],
+            }
+
+        # 3. Single unambiguous source turn with structured candidate(s)
+        if len(turn_entries) == 1:
+            only = turn_entries[0]
+            return {
+                "status": "resolved",
+                "candidates": only["owner_cands"],
+                "person_turns": [only["source_turn"]] if only["person_news"] else [],
+                "sensitive_address": only["sensitive_address"],
+                "source_turn": only["source_turn"],
+            }
+
+        # 4. Multiple separate prior turns with structured candidates before generic "simpan itu":
+        # Check if they carry distinct unrelated candidate keys/subjects -> ask clarification instead of guessing!
+        distinct_recent = turn_entries[-3:]
+        option_labels: list[str] = []
+        distinct_key_sets: list[frozenset[str]] = []
+        for ent in reversed(distinct_recent):
+            kset = frozenset(ent["keys"])
+            if kset not in distinct_key_sets:
+                distinct_key_sets.append(kset)
+                lbl = ", ".join(ent["labels"][:2])
+                if lbl and lbl not in option_labels:
+                    option_labels.append(lbl)
+
+        if len(option_labels) >= 2:
+            if len(option_labels) == 2:
+                opts_str = f"{option_labels[0]} atau {option_labels[1]}"
+            else:
+                opts_str = f"{', '.join(option_labels[:-1])}, atau {option_labels[-1]}"
+            return {
+                "status": "ambiguous",
+                "candidates": [],
+                "person_turns": [],
+                "sensitive_address": None,
+                "source_turn": None,
+                "ambiguous_candidates": tuple(option_labels),
+                "clarification_question": (
+                    f"Biar aku tidak salah simpan, informasi mana yang ingin kamu simpan ke memori: {opts_str}?"
+                ),
+            }
+
+        # Same key repeated/refined across turns -> pick the latest refinement
+        latest = turn_entries[-1]
+        return {
+            "status": "resolved",
+            "candidates": latest["owner_cands"],
+            "person_turns": [latest["source_turn"]] if latest["person_news"] else [],
+            "sensitive_address": latest["sensitive_address"],
+            "source_turn": latest["source_turn"],
+        }
+
     def process_turn(
         self,
         *,
         user_message: str,
         assistant_response: Optional[str] = None,
+        previous_assistant_message: Optional[str] = None,
         source_request_id: Optional[str] = None,
         now_utc: Optional[datetime] = None,
         recent_user_messages: Sequence[str] = (),
@@ -2750,8 +3506,21 @@ class MemoryExtractor:
                     explicit_save_reason=pre_violation[1],
                 )
 
-            # 4. Structured multi-fact extraction (current turn + recovered prior turn on explicit save)
+            # 4. Structured multi-fact extraction (current turn + Q&A follow-up + retrospective explicit save)
             candidates: list[MemoryCandidate] = []
+            qa_person_statement: Optional[str] = None
+            retrospective_person_turns: list[str] = []
+            retrospective_sensitive_address: Optional[str] = None
+            retrospective_source_turn: Optional[str] = None
+            now_dt_eff = now_utc.astimezone(timezone.utc) if now_utc else datetime.now(timezone.utc)
+
+            # Check if current turn mentions a sensitive home address WITHOUT explicit save intent
+            has_deferred_sensitive_addr = bool(
+                not explicit_story_save
+                and not _EXPLICIT_SAVE_INTENT_RE.search(user_message)
+                and any(p.search(user_message) for p in _SENSITIVE_ADDRESS_EXTRACT_PATTERNS)
+            )
+
             if self._manager.is_auto_memory_enabled() or explicit_story_save:
                 candidates = self.extract_candidates(
                     user_message,
@@ -2759,32 +3528,66 @@ class MemoryExtractor:
                     now_utc=now_utc,
                     recent_user_messages=recent_user_messages,
                 )
-                if explicit_story_save and recent_user_messages:
-                    prior_msgs = self._recover_prior_user_messages(
-                        user_message, recent_user_messages
+                if explicit_story_save and candidates:
+                    candidates = [replace(c, extraction_method="explicit_user_save") for c in candidates]
+                if not candidates and previous_assistant_message:
+                    qa_cands, qa_person_statement = self._extract_qa_followup(
+                        user_message=user_message,
+                        previous_assistant_message=previous_assistant_message,
+                        recent_user_messages=recent_user_messages,
+                        source_request_id=source_request_id,
+                        now_dt=now_dt_eff,
                     )
-                    if prior_msgs:
+                    if qa_cands:
+                        candidates.extend(qa_cands)
+                meta_stripped_cur = _WS_RE.sub(
+                    " ", _META_SAVE_STRIP_RE.sub(" ", user_message)
+                ).strip(_PUNCT_STRIP)
+                has_inline_story = bool(
+                    _STORY_AFTER_COLON_RE.match(user_message.strip())
+                    or (
+                        _EXPLICIT_NARRATIVE_STORY_CUE_RE.search(user_message)
+                        and not _STORY_BACKREF_RE.search(user_message)
+                        and len(meta_stripped_cur.split()) >= 7
+                    )
+                    or (
+                        _EXPLICIT_NARRATIVE_STORY_CUE_RE.search(user_message)
+                        and _FIRST_PERSON_SUBSTANTIVE_NARRATIVE_RE.search(meta_stripped_cur)
+                        and len(meta_stripped_cur.split()) >= 7
+                    )
+                )
+                if explicit_story_save and not candidates and not has_inline_story and recent_user_messages:
+                    retro = self._resolve_retrospective_explicit_save(
+                        user_message=user_message,
+                        recent_user_messages=recent_user_messages,
+                        source_request_id=source_request_id,
+                        now_utc=now_utc,
+                    )
+                    if retro.get("status") == "ambiguous":
+                        elapsed = (time.perf_counter() - start_ts) * 1000.0
+                        return ExtractionBatchResult(
+                            source_request_id=source_request_id,
+                            status="ambiguous_clarification",
+                            latency_ms=round(elapsed, 2),
+                            write_state="cancelled",
+                            explicit_save_requested=True,
+                            explicit_save_committed=False,
+                            explicit_save_reason="Ada lebih dari satu kandidat fakta di percakapan terakhir; perlu klarifikasi.",
+                            clarification_needed=True,
+                            clarification_question=retro.get("clarification_question"),
+                            ambiguous_candidates=tuple(retro.get("ambiguous_candidates") or ()),
+                            policy_classification="ambiguous_clarification",
+                        )
+                    if retro.get("status") == "resolved":
+                        retrospective_source_turn = retro.get("source_turn")
+                        retrospective_person_turns = list(retro.get("person_turns") or ())
+                        retrospective_sensitive_address = retro.get("sensitive_address")
                         seen_sigs = {(c.category, c.memory_key) for c in candidates}
-                        prior_context: list[str] = []
-                        for prev_msg in prior_msgs:
-                            prev_violation = self._policy.contains_sensitive_or_prohibited_content(
-                                prev_msg
-                            )
-                            if prev_violation is not None:
-                                prior_context.append(prev_msg)
-                                continue
-                            prev_cands = self.extract_candidates(
-                                prev_msg,
-                                source_request_id=source_request_id,
-                                now_utc=now_utc,
-                                recent_user_messages=prior_context,
-                            )
-                            for cand in prev_cands:
-                                sig = (cand.category, cand.memory_key)
-                                if sig not in seen_sigs:
-                                    seen_sigs.add(sig)
-                                    candidates.append(cand)
-                            prior_context.append(prev_msg)
+                        for cand in retro.get("candidates") or ():
+                            sig = (cand.category, cand.memory_key)
+                            if sig not in seen_sigs:
+                                seen_sigs.add(sig)
+                                candidates.append(cand)
 
             # 5. Transactional Batch Persistence for all structured candidates
             batch_res: Optional[MemoryBatchSaveResult] = None
@@ -2792,13 +3595,18 @@ class MemoryExtractor:
             updated: list[MemorySaveOutcome] = []
             failed_items: list[MemoryBatchItemResult] = []
             verified_stored_items: list[MemoryBatchItemResult] = []
+            verified_fact_ids: list[str] = []
             duplicates = 0
             rejected_policy = 0
             rejected_low_conf = 0
             failed_count = 0
 
             if candidates:
-                batch_res = self._manager.save_candidates_batch(candidates, now_utc=now_utc)
+                batch_res = self._manager.save_candidates_batch(
+                    candidates,
+                    explicit_owner_authorization=bool(explicit_story_save),
+                    now_utc=now_utc,
+                )
                 for item_res in batch_res.items:
                     outcome = item_res.to_save_outcome()
                     if item_res.action == "created":
@@ -2819,17 +3627,63 @@ class MemoryExtractor:
                     else:
                         failed_count += 1
                         failed_items.append(item_res)
+                candidate_mids = [
+                    str(it.memory.memory_id)
+                    for it in verified_stored_items
+                    if it.memory is not None and getattr(it.memory, "memory_id", None)
+                ]
+                if candidate_mids:
+                    verified_fact_ids = list(self._manager.verify_facts_readback(candidate_mids))
 
             # 6. Longitudinal M5.2/M5.3.2 Extraction (People, Episodes, Threads, Explicit Sensitive Address)
+            retro_people_saved = 0
+            retro_sensitive_saved = 0
+            if explicit_story_save and retrospective_person_turns:
+                for p_turn in retrospective_person_turns:
+                    touched_retro = self.people.learn(
+                        p_turn,
+                        recent_user_messages=recent_user_messages,
+                        source_request_id=source_request_id,
+                        now_utc=now_utc,
+                    )
+                    retro_people_saved += max(len(touched_retro), len(self.people.last_written_ids))
+            if explicit_story_save and retrospective_sensitive_address:
+                try:
+                    self._manager.longitudinal.save_sensitive_record(
+                        record_type="home_address",
+                        label="Alamat Rumah",
+                        plaintext_value=retrospective_sensitive_address,
+                        explicit_user_request=True,
+                        source_request_id=source_request_id,
+                        now_utc=now_utc,
+                    )
+                    retro_sensitive_saved += 1
+                except Exception as exc:
+                    logger.info("Retrospective sensitive record skipped safely: %s", exc)
+
+            effective_long_message = qa_person_statement or user_message
             people_saved, episodes_saved, threads_updated, sensitive_saved = (
                 self._extract_and_persist_longitudinal(
-                    user_message=user_message,
+                    user_message=effective_long_message,
                     source_request_id=source_request_id,
                     now_utc=now_utc,
                     recent_user_messages=recent_user_messages,
                     explicit_story_save=explicit_story_save,
                     write_meta=write_meta,
-                    structured_candidates_count=len(candidates),
+                    structured_candidates_count=len(candidates) + retro_people_saved + retro_sensitive_saved,
+                )
+            )
+            people_saved += retro_people_saved
+            sensitive_saved += retro_sensitive_saved
+
+            explicit_consent_recorded = bool(
+                explicit_story_save
+                and (
+                    verified_fact_ids
+                    or retro_people_saved > 0
+                    or retro_sensitive_saved > 0
+                    or sensitive_saved > 0
+                    or bool(write_meta.get("explicit_save_committed", False))
                 )
             )
 
@@ -2896,6 +3750,11 @@ class MemoryExtractor:
             if not candidates and (people_saved + episodes_saved + threads_updated + sensitive_saved) == 0:
                 elapsed = (time.perf_counter() - start_ts) * 1000.0
                 final_state = str(write_meta.get("write_state") or "cancelled")
+                p_class = (
+                    "rejected_by_policy"
+                    if final_state == "policy_rejected"
+                    else ("sensitive_awaiting_consent" if has_deferred_sensitive_addr else "no_candidate")
+                )
                 self._manager.log_extraction_event(
                     source_request_id=source_request_id,
                     extraction_method="rule_structured",
@@ -2918,6 +3777,7 @@ class MemoryExtractor:
                     explicit_save_episode_id=write_meta.get("explicit_save_episode_id"),
                     explicit_save_thread_id=write_meta.get("explicit_save_thread_id"),
                     explicit_save_reason=write_meta.get("explicit_save_reason"),
+                    policy_classification=p_class,
                 )
 
             method_used = (
@@ -2947,8 +3807,23 @@ class MemoryExtractor:
                 final_explicit_committed = False
             elif batch_res is not None and batch_res.status in ("success", "duplicate_only"):
                 final_explicit_committed = True
+            elif explicit_story_save and (retro_people_saved > 0 or retro_sensitive_saved > 0 or sensitive_saved > 0):
+                final_explicit_committed = True
             else:
                 final_explicit_committed = bool(write_meta.get("explicit_save_committed", False))
+
+            if rejected_policy > 0 and (len(saved) + len(updated) + people_saved + episodes_saved + sensitive_saved) == 0:
+                p_class_final = "rejected_by_policy"
+            elif explicit_story_save and sensitive_saved > 0:
+                p_class_final = "sensitive_explicitly_authorized"
+            elif explicit_story_save and (verified_fact_ids or people_saved > 0):
+                p_class_final = "explicitly_authorized"
+            elif (len(saved) + len(updated) + duplicates + people_saved) > 0:
+                p_class_final = "auto_eligible"
+            elif (episodes_saved + threads_updated) > 0:
+                p_class_final = "episodic_only"
+            else:
+                p_class_final = "no_candidate"
 
             return ExtractionBatchResult(
                 source_request_id=source_request_id,
@@ -2977,6 +3852,11 @@ class MemoryExtractor:
                 batch_result=batch_res,
                 failed_items=tuple(failed_items),
                 verified_stored_items=tuple(verified_stored_items),
+                explicit_consent_recorded=explicit_consent_recorded,
+                retrospective_source_turn=retrospective_source_turn,
+                verified_fact_ids=tuple(verified_fact_ids),
+                policy_classification=p_class_final,
+                explicit_save_summary=write_meta.get("explicit_save_summary"),
             )
         except Exception as exc:
             elapsed = (time.perf_counter() - start_ts) * 1000.0

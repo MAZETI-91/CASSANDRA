@@ -178,6 +178,13 @@ def read_identity_claim(
     for clause, is_question in _split_clauses_with_question_flag(plain):
         if is_question or _NOT_SERIOUS_RE.search(clause):
             continue
+        if re.search(
+            r"\b(?:jelas(?:kan|in)|sebut(?:kan|in)|cerita(?:kan|in)|kasih\s+tahu|kasih\s+tau|"
+            r"beri\s+tahu|rangkum|ringkas|kamu\s+(?:masih\s+)?(?:ingat|inget|tahu|tau))\b",
+            clause,
+            re.IGNORECASE,
+        ):
+            continue
         for patterns, evidence in (
             (_FULL_NAME_PATTERNS, IdentityEvidence.NAME_ONLY),
             (_PREFERRED_NAME_PATTERNS, None),

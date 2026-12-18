@@ -67,6 +67,7 @@ class PolicyDecision:
     reason_code: str
     reason_detail: str
     privacy_class: str = PrivacyClass.PERSONAL_LOCAL.value
+    policy_tier: str = "auto_eligible"  # auto_eligible | awaiting_explicit_consent | explicitly_authorized | prohibited
 
 
 # --- Hard-block regex groups (Indonesian + English) ---
@@ -298,6 +299,7 @@ class MemoryPolicy:
         confidence: float,
         source_utterance: Optional[str] = None,
         allow_user_manual_edit: bool = False,
+        explicit_owner_authorization: bool = False,
     ) -> PolicyDecision:
         """Validate a candidate memory record against category, confidence, and privacy gates."""
         cat = (category or "").strip().lower()
@@ -379,14 +381,29 @@ class MemoryPolicy:
 
         if allow_user_manual_edit:
             p_class = PrivacyClass.USER_EDITED_LOCAL.value
+            p_tier = "explicitly_authorized"
+        elif explicit_owner_authorization:
+            p_class = (
+                PrivacyClass.EPHEMERAL_LOCAL.value
+                if cat == MemoryCategory.TEMPORARY_CONTEXT.value
+                else PrivacyClass.PERSONAL_LOCAL.value
+            )
+            p_tier = "explicitly_authorized"
         elif cat == MemoryCategory.TEMPORARY_CONTEXT.value:
             p_class = PrivacyClass.EPHEMERAL_LOCAL.value
+            p_tier = "auto_eligible"
         else:
             p_class = PrivacyClass.PERSONAL_LOCAL.value
+            p_tier = "auto_eligible"
 
         return PolicyDecision(
             allowed=True,
-            reason_code="allowed",
-            reason_detail="Memori memenuhi kebijakan privasi lokal CASSANDRA.",
+            reason_code="allowed_explicit_owner_authorization" if explicit_owner_authorization else "allowed",
+            reason_detail=(
+                "Memori diotorisasi eksplisit oleh pemilik perangkat dan memenuhi kebijakan privasi lokal."
+                if explicit_owner_authorization
+                else "Memori memenuhi kebijakan privasi lokal CASSANDRA."
+            ),
             privacy_class=p_class,
+            policy_tier=p_tier,
         )

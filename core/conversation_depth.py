@@ -160,6 +160,16 @@ _GREETING_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GRATITUDE_OR_CLOSING_RE = re.compile(
+    r"^\s*(?:(?:terima\s+kasih|makasih|makasi|trims|thanks|thank\s+you|thx)"
+    r"|(?:oke+|ok|sip|siap|baik|paham|mengerti|mantap|keren|noted|got\s+it|udah\s+(?:jelas|paham|cukup))"
+    r"|(?:selamat\s+tidur|good\s+night|met\s+tidur|sampai\s+jumpa|dadah|bye+))"
+    r"(?:[\s,!.]*(?:oke+|ok|sip|siap|baik|paham|mengerti|mantap|keren|noted|terima\s+kasih|makasih|makasi|thanks|thx"
+    r"|banyak|banget|sekali|ya|yah|cassandra|cas|candra|deh|nih|dong|kak|bro|juga"
+    r"|atas\s+bantuan(?:nya|mu)?|sudah\s+membantu|untuk\s+(?:penjelasan|info|informasi|jawaban)(?:nya)?))*[\s!?.~]*$",
+    re.IGNORECASE,
+)
+
 _CASUAL_SHORT_RE = re.compile(
     r"^\s*(?:(?:wkwk+|haha+|hehe+|hihi+|lol|lmao|anjir|waduh|wah|eh|nah|oke+|ok|sip|siap|makasih|terima\s+kasih|thanks|thank\s+you|mantap|keren|lucu|asik|yey|hore|nice|cool|good\s+night|selamat\s+tidur|baru\s+bangun|baru\s+selesai|lagi\s+santai|gabut|bosen\s+aja).*)$",
     re.IGNORECASE,
@@ -312,13 +322,21 @@ _DIRECT_FACT_PERSONAL_RE = re.compile(
     r"|semester\s+berapa|kuliah\s+di\s*mana|magang\s+di\s*mana"
     r"|(?:program\s+)?magang(?:ku|mu|nya)?\s+(?:apa|di\s*mana)"
     r"|(?:apa\s+)?peran(?:ku|mu|nya)?\s+di\b"
-    r"|(?:ambil\s+|mengambil\s+)?(?:jurusan|prodi|program\s+studi)\s+apa"
+    r"|(?:ambil\s+|mengambil\s+)?(?:jurusan|prodi|program\s+studi)(?:ku|mu|nya|\s+\S+)?\s+apa"
+    r"|apa\s+(?:jurusan|prodi|program\s+studi|hobi|pekerjaan|profesi)(?:ku|mu|nya|\s+\S+)"
+    r"|(?:hobi|pekerjaan|profesi|kampus|universitas|univ|institusi|domisili|asal)(?:ku|mu|nya)\s+(?:apa|di\s*mana)"
     r"|apa\s+hubungan\s+\S+\s+(?:dengan|sama)"
     r"|siapa\s+(?:nama\s+)?(?:pacar|pasangan)(?:ku|mu|nya|\s+\S+)?"
     r"|pernah\s+(?:ngobrol|bicara|ketemu)\s+(?:dengan|sama)\s+\S+"
     r"|\bkenal\s+kamu\s+juga\b"
     r"|(?:kamu\s+)?(?:tahu|tau|kenal)\s+keluarga(?:ku|saya)"
-    r"|siapa\s+nama(?:ku|\s+(?:saya|aku|lengkap)))\b",
+    r"|nama\s+(?:lengkap|panjang|resmi|panggilan)(?:ku|mu|nya|\s+\S+)"
+    r"|(?:siapa|apa|sebut(?:in|kan)?)\s+(?:siapa\s+|apa\s+)?nama(?:ku|mu|nya|\s+(?:saya|aku|(?:lengkap|panjang|resmi|panggilan)(?:ku|mu|nya|\s+\S+)?))"
+    r"|(?:berapa|kapan|apa|sebut(?:in|kan)?)\s+(?:tanggal|tgl\.?)\s+lahir(?:ku|mu|nya|\s+\S+)"
+    r"|(?:tanggal|tgl\.?)\s+lahir(?:ku|mu|nya|\s+\S+)\s+(?:berapa|kapan|apa)"
+    r"|kapan\s+(?:aku|saya|[A-Za-zÀ-ÖØ-öø-ÿ'\-]{2,20})\s+lahir"
+    r"|(?:berapa\s+(?:umur|usia)(?:ku|mu|nya|\s+\S+)|(?:umur|usia)(?:ku|mu|nya|\s+\S+)(?:\s+sekarang)?\s+berapa)"
+    r"|(?:kapan\s+(?:ulang\s*tahun|ultah)(?:ku|mu|nya|\s+\S+)|(?:ulang\s*tahun|ultah)(?:ku|mu|nya|\s+\S+)\s+kapan))\b",
     re.IGNORECASE,
 )
 
@@ -331,7 +349,8 @@ _SIMPLE_SOCIAL_PERSON_CHECK_RE = re.compile(
 
 _PERSON_STORY_OR_SUMMARY_RE = re.compile(
     r"\b(?:cerita(?:in|kan)\s+(?:semua\s+)?(?:yang\s+kamu\s+ingat\s+)?tentang"
-    r"|apa\s+(?:saja\s+)?yang\s+kamu\s+(?:tahu|tau|ingat)\s+tentang"
+    r"|apa\s+(?:saja\s+)?yang\s+(?:kamu\s+)?(?:tahu|tau|ingat)\s+tentang"
+    r"|apa\s+(?:saja\s+)?yang\s+pernah\s+(?:aku|saya|gue)\s+(?:cerita(?:kan|in)?|sampaikan|bilang)\s+(?:tentang|soal)"
     r"|rangkum\s+.*tentang)\b",
     re.IGNORECASE,
 )
@@ -391,7 +410,7 @@ _LONGITUDINAL_REF_RE = re.compile(
     r"|baikan|putus|debat|alamat(?:\s+rumah)?(?:ku)?"
     r"|kenal\s+(?:aku|saya|gue|kamu)|tahu\s+(?:aku|saya|keluarga)|tau\s+(?:aku|saya|keluarga)|pernah\s+(?:ngobrol|bicara|ketemu)"
     r"|ingat\s+tentang|tahu\s+tentang|tau\s+tentang|tentang\s+(?:aku|saya|diriku|ku)"
-    r"|(?:kuliah|akademik|kegiatan|aktivitas|magang|jurusan|prodi|semester|kampus|pekerjaan|hobi|kesibukan)ku)\b",
+    r"|(?:kuliah|akademik|kegiatan|aktivitas|magang|jurusan|prodi|semester|kampus|pekerjaan|hobi|kesibukan|nama|lengkap|panjang|panggilan|lahir|ultah|umur|usia)ku)\b",
     re.IGNORECASE,
 )
 
@@ -743,8 +762,14 @@ def _build_turn_instruction_block(
         ),
     }
     question_rules = {
-        QuestionStrategy.NONE: "Gunakan 0 pertanyaan; JANGAN tutup dengan tanda tanya atau penutup generik.",
-        QuestionStrategy.LIGHT_OPEN: "Opsional 0–1 pertanyaan ringan jika natural; hindari penutup generik.",
+        QuestionStrategy.NONE: (
+            "Gunakan 0 pertanyaan; akhiri dengan tenang dan alami tanpa pertanyaan balik "
+            "atau penutup basa-basi seperti 'Ada lagi yang bisa aku bantu?'."
+        ),
+        QuestionStrategy.LIGHT_OPEN: (
+            "Jangan tambahkan pertanyaan penutup jika jawaban sudah tuntas; "
+            "maks 1 pertanyaan ringan HANYA jika konteks benar-benar mengundang lanjutan, tanpa penutup generik."
+        ),
         QuestionStrategy.SINGLE_OPEN: "Maksimal 1 pertanyaan terbuka relevan; hindari penutup generik.",
         QuestionStrategy.CLARIFY_LISTEN_OR_SOLVE: (
             "Tutup dengan 1 pertanyaan natural: ingin cerita dulu atau cari jalan keluar bareng."
@@ -1095,6 +1120,22 @@ class ConversationDepthController:
                 memory_allowed=False,
             )
 
+        # 5b. Gratitude / brief closing / simple acknowledgment ("Terima kasih, Cassandra.", "Oke sip, paham.")
+        # Warm, natural, brief reply WITHOUT appending robotic closing questions.
+        if _GRATITUDE_OR_CLOSING_RE.match(text):
+            return _finalize(
+                level=ConversationLevel.CASUAL,
+                length=ResponseLength.VERY_SHORT,
+                interaction=InteractionStyle.CASUAL_WARM,
+                q_strategy=QuestionStrategy.NONE,
+                need=UserNeed.CASUAL_CHAT,
+                reason="gratitude_or_closing_ack",
+                max_questions=0,
+                scope=ResponseScope.SIMPLE_SOCIAL,
+                memory_allowed=False,
+                temperature_cap=0.40,
+            )
+
         # 6. First-time or direct self-introduction (Level 1 Conversational — warm, brief, NO assumptions)
         if _SELF_INTRO_RE.search(text) and words <= 30 and not _SUBSTANTIVE_REFLECTIVE_RE.search(text):
             return _finalize(
@@ -1133,10 +1174,10 @@ class ConversationDepthController:
                 ),
                 length=ResponseLength.DEEP,
                 interaction=InteractionStyle.PRACTICAL_SOLUTION,
-                q_strategy=QuestionStrategy.LIGHT_OPEN,
+                q_strategy=QuestionStrategy.NONE,
                 need=UserNeed.DIRECT_INFO,
                 reason="explicit_explanatory_persona_requested",
-                max_questions=1,
+                max_questions=0,
                 scope=ResponseScope.EXPLANATION,
                 memory_allowed=True,
             )
@@ -1154,7 +1195,7 @@ class ConversationDepthController:
                     else InteractionStyle.DEEP_COLLABORATIVE
                 ),
                 q_strategy=(
-                    QuestionStrategy.LIGHT_OPEN
+                    QuestionStrategy.NONE
                     if is_tech_q
                     else QuestionStrategy.DEEP_INVITE_CORRECTION
                 ),
@@ -1164,7 +1205,7 @@ class ConversationDepthController:
                     if is_tech_q
                     else "explicit_deep_talk_requested"
                 ),
-                max_questions=1,
+                max_questions=0 if is_tech_q else 1,
                 scope=ResponseScope.ANALYSIS if is_tech_q else ResponseScope.REFLECTIVE,
                 memory_allowed=True,
             )
@@ -1176,14 +1217,14 @@ class ConversationDepthController:
                 level=ConversationLevel.CASUAL if in_casual_chat else ConversationLevel.DEEP_TALK,
                 length=ResponseLength.DEEP,
                 interaction=InteractionStyle.PRACTICAL_SOLUTION,
-                q_strategy=QuestionStrategy.NONE if explicit_brief else QuestionStrategy.LIGHT_OPEN,
+                q_strategy=QuestionStrategy.NONE,
                 need=UserNeed.SEEK_SOLUTION,
                 reason=(
                     "casual_depth_elevated_by_analysis_scope"
                     if in_casual_chat
                     else "comprehensive_analysis_requested"
                 ),
-                max_questions=0 if explicit_brief else 1,
+                max_questions=0,
                 scope=ResponseScope.ANALYSIS,
                 memory_allowed=True,
             )
@@ -1282,6 +1323,7 @@ class ConversationDepthController:
         # 14. Action planning / explicit direct solution / practical steps request
         if _ACTION_PLANNING_RE.search(text) or _DIRECT_SOLUTION_RE.search(text):
             is_action_plan = bool(_ACTION_PLANNING_RE.search(text))
+            has_reflective_tone = bool(_SUBSTANTIVE_REFLECTIVE_RE.search(text))
             return _finalize(
                 level=(
                     ConversationLevel.DEEP_TALK
@@ -1290,14 +1332,18 @@ class ConversationDepthController:
                 ),
                 length=ResponseLength.DEEP if words >= 35 else ResponseLength.MEDIUM,
                 interaction=InteractionStyle.PRACTICAL_SOLUTION,
-                q_strategy=QuestionStrategy.NONE if explicit_brief else QuestionStrategy.LIGHT_OPEN,
+                q_strategy=(
+                    QuestionStrategy.MEANINGFUL_REFLECTIVE
+                    if (has_reflective_tone and not explicit_brief)
+                    else QuestionStrategy.NONE
+                ),
                 need=UserNeed.SEEK_SOLUTION,
                 reason=(
                     "user_requested_action_planning"
                     if is_action_plan
                     else "user_requested_direct_solution"
                 ),
-                max_questions=0 if explicit_brief else 1,
+                max_questions=1 if (has_reflective_tone and not explicit_brief) else 0,
                 scope=ResponseScope.ACTION_PLANNING,
                 memory_allowed=True,
             )
@@ -1412,6 +1458,7 @@ class ConversationDepthController:
                 if history_depth in (ConversationLevel.DEEP_TALK, ConversationLevel.REFLECTIVE)
                 else ConversationLevel.CONVERSATIONAL
             )
+            keep_reflective_q = active_lvl == ConversationLevel.REFLECTIVE
             return _finalize(
                 level=active_lvl,
                 length=(
@@ -1420,10 +1467,10 @@ class ConversationDepthController:
                     else ResponseLength.SHORT
                 ),
                 interaction=InteractionStyle.DIRECT_INFORMATIVE,
-                q_strategy=QuestionStrategy.LIGHT_OPEN,
+                q_strategy=QuestionStrategy.MEANINGFUL_REFLECTIVE if keep_reflective_q else QuestionStrategy.NONE,
                 need=UserNeed.DIRECT_INFO,
                 reason="explanation_requested",
-                max_questions=1,
+                max_questions=1 if keep_reflective_q else 0,
                 scope=ResponseScope.EXPLANATION,
                 memory_allowed=True,
             )
