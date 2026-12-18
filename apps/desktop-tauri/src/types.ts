@@ -26,6 +26,31 @@ export interface MemorySnapshot {
   vram_free_mb: number | null;
 }
 
+export interface SpeakerView {
+  owner_name: string;
+  owner_profile_id: string;
+  active_profile_id: string;
+  name: string;
+  raw_name: string | null;
+  role: string;
+  is_owner: boolean;
+  is_unknown: boolean;
+  has_record: boolean;
+  is_remembered: boolean;
+  identity_state: string;
+  evidence: string;
+  confidence: number;
+  known_person_id: string | null;
+  is_uncertain: boolean;
+  status_label: string;
+  note: string;
+  relationship: string | null;
+  relationship_status: string | null;
+  can_open_memory: boolean;
+  can_administer: boolean;
+  confirm_owner_label: string;
+}
+
 export interface RuntimeStatus {
   startup: StartupState;
   active_model_id: string;
@@ -60,6 +85,7 @@ export interface RuntimeStatus {
     rust_available: boolean;
     self_check_passed: boolean;
   };
+  speaker?: SpeakerView;
 }
 
 export interface ProfilePreflight {
@@ -116,6 +142,91 @@ export interface CitationItem {
   channels?: string[];
 }
 
+export type MemoryOperationStatus =
+  | "EXTRACTED"
+  | "PERSISTED"
+  | "UPDATED"
+  | "DUPLICATE"
+  | "REJECTED_BY_POLICY"
+  | "NO_CANDIDATE"
+  | "FAILED";
+
+export interface MemoryRetrievalTrace {
+  request_id?: string;
+  active_profile_id?: string | null;
+  authorized_scope?: string;
+  retrieval_executed?: boolean;
+  resolution_path?: string;
+  detected_intent?: string | null;
+  query_scope?: string | null;
+  subject_scope?: string | null;
+  candidate_count?: number;
+  selected_fact_ids?: string[];
+  selected_fact_keys?: string[];
+  selected_subject_ids?: string[];
+  source_classes?: string[];
+  missing_requested_fact?: boolean;
+  context_included?: boolean;
+  prompt_included?: boolean;
+  exclusion_reasons?: string[];
+}
+
+export interface MemoryWriteTrace {
+  operation_status: MemoryOperationStatus;
+  stages?: string[];
+  candidates_found?: number;
+  facts_created?: number;
+  facts_updated?: number;
+  created_count?: number;
+  updated_count?: number;
+  people_saved?: number;
+  episodes_saved?: number;
+  threads_updated?: number;
+  sensitive_saved?: number;
+  duplicate_count?: number;
+  rejected_policy_count?: number;
+  rejected_low_confidence_count?: number;
+  failed_count?: number;
+  persisted_categories?: string[];
+  persisted_memory_ids?: string[];
+  persisted_person_ids?: string[];
+  persisted_keys?: string[];
+  verified_fact_ids?: string[];
+  verified_in_db?: boolean;
+  explicit_save_requested?: boolean;
+  explicit_consent_recorded?: boolean;
+  clarification_needed?: boolean;
+  policy_classification?: string;
+  error_type?: string | null;
+}
+
+export interface MemoryPipelineTraceItem {
+  timestamp_utc: string;
+  request_id: string;
+  session_id: string;
+  active_profile_id: string;
+  speaker_role: string;
+  identity_state: string;
+  retrieval: MemoryRetrievalTrace | null;
+  write: MemoryWriteTrace;
+}
+
+export interface DeliberateTelemetry {
+  response_depth: "QUICK" | "DELIBERATE" | "DEEP" | string;
+  detected_intent_count: number;
+  required_answer_slots: string[];
+  retrieval_operations: string[];
+  tool_rounds: number;
+  validation_result: "passed" | "incomplete" | string;
+  validation_passed: boolean;
+  validation_missing_slots: string[];
+  revision_count: number;
+  total_preparation_time_ms: number;
+  thinking_enabled_for_turn?: boolean;
+  date_calculation_used?: boolean;
+  phases_executed?: string[];
+}
+
 export interface ChatMessageMeta {
   model_id?: string;
   latency_ms?: number;
@@ -128,11 +239,26 @@ export interface ChatMessageMeta {
   rag_citations?: CitationItem[];
   retrieved_memory_ids?: string[];
   conversation_level?: string;
+  response_depth?: string | null;
+  deliberate_telemetry?: DeliberateTelemetry | null;
   switched_for_vision?: boolean;
   is_greeting?: boolean;
   greeting_mode?: string;
   memory_saved_count?: number;
   memory_saved_categories?: string[];
+  memory_operation_status?: MemoryOperationStatus;
+  memory_verified_in_db?: boolean;
+  memory_retrieval_trace?: MemoryRetrievalTrace | null;
+  memory_write_trace?: MemoryWriteTrace | null;
+  speaker_profile_id?: string;
+  speaker_name?: string;
+  speaker_role?: string;
+  identity_state?: string;
+  evidence?: string;
+  is_visitor_message?: boolean;
+  is_local_identity_reply?: boolean;
+  is_followup_prompt?: boolean;
+  retracted_turn_request_id?: string | null;
 }
 
 export interface CompanionSession {
@@ -142,6 +268,7 @@ export interface CompanionSession {
   memories_saved_count: number;
   saved_topics: string[];
   consolidated: boolean;
+  speaker?: SpeakerView;
 }
 
 export interface ChatMessage {
@@ -165,6 +292,19 @@ export interface ConversationDetail extends ConversationSummary {
   messages: ChatMessage[];
 }
 
+export interface StatementAttributionView {
+  speaker: string | null;
+  speaker_id: string;
+  subjects: string[];
+  stance: string;
+  basis: string;
+  heard_from: string | null;
+  about_time: string | null;
+  said_at: string;
+  speaker_confidence: number;
+  note: string;
+}
+
 export interface MemoryItem {
   memory_id: string;
   category: string;
@@ -172,9 +312,18 @@ export interface MemoryItem {
   memory_value: string;
   detail: string | null;
   confidence: number;
+  importance: number;
   status: string;
-  updated_at: string;
+  privacy_class: string;
   extraction_method: string;
+  source_label: string;
+  source_request_id: string | null;
+  created_at: string;
+  updated_at: string;
+  last_accessed_at: string | null;
+  expires_at: string | null;
+  attribution: StatementAttributionView | null;
+  associated_person: string | null;
 }
 
 export interface EpisodeItem {
@@ -186,6 +335,8 @@ export interface EpisodeItem {
   people_names: string[];
   key_facts: string[];
   latest_development: string | null;
+  unresolved_context?: string | null;
+  importance?: string;
   created_at: string;
   updated_at: string;
 }
@@ -198,6 +349,7 @@ export interface InteractionRuleItem {
   enabled: boolean;
   trigger_count: number;
   last_triggered_at: string | null;
+  source_provenance?: string;
   created_at: string;
 }
 
@@ -212,17 +364,84 @@ export interface PersonFactItem {
   told_at: string;
 }
 
+export interface RelationshipOption {
+  value: string;
+  label: string;
+}
+
+export interface RelationshipHistoryItem {
+  record_id: string;
+  relationship: string;
+  relationship_label: string;
+  status: string;
+  status_label: string;
+  source: string;
+  source_name: string | null;
+  statement: string | null;
+  note: string | null;
+  valid_from: string;
+  valid_until: string | null;
+  verified_at: string | null;
+}
+
+export interface VisitItem {
+  session_id: string;
+  started_at: string;
+  ended_at: string | null;
+  turn_count: number;
+  topics: string[];
+  highlights: Array<{ text: string; request_id?: string; at?: string }>;
+}
+
 export interface PersonItem {
   person_id: string;
+  person_key: string;
+  known_person_id: string | null;
+  profile_id: string | null;
+  kind: string;
+  is_owner: boolean;
   canonical_name: string;
+  display_name: string;
   preferred_reference: string | null;
   aliases: string[];
+  owner_given_nickname: string | null;
+  name_chosen_by_themself: string | null;
   relationship_to_user: string | null;
+  relationship_label: string;
   relationship_status: string;
   verification_status: string;
+  verification_label: string;
+  identity_verification_status: string;
+  identity_verification_label: string;
+  relationship_source: string;
+  claimed_relationship: string | null;
+  claimed_relationship_label: string | null;
+  claimed_relationship_statement: string | null;
+  disambiguator: string | null;
+  has_talked_directly: boolean;
+  conversation_count: number;
+  interaction_count: number;
+  memory_count: number;
+  episode_count: number;
+  last_active_at: string | null;
+  consent_state: string | null;
+  memory_enabled: boolean | null;
+  allow_self_delete: boolean | null;
+  is_active: boolean;
+  can_separate: boolean;
   confidence: number;
   facts: PersonFactItem[];
   updated_at: string;
+  relationship_history?: RelationshipHistoryItem[];
+  visits?: VisitItem[];
+}
+
+export interface PeopleListResponse {
+  restricted: boolean;
+  reason?: string;
+  speaker: SpeakerView;
+  people: PersonItem[];
+  relationship_options: RelationshipOption[];
 }
 
 export interface KnowledgeDoc {

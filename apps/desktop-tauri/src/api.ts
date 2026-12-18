@@ -10,10 +10,13 @@ import type {
   KnowledgeDoc,
   KnowledgeHit,
   MemoryItem,
+  MemoryPipelineTraceItem,
+  PeopleListResponse,
   PersonItem,
   ProfilesResponse,
   ResearchStatus,
   RuntimeStatus,
+  SpeakerView,
   WindowMode,
   WindowUiState,
 } from "./types";
@@ -42,7 +45,16 @@ async function api<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string,
 export const coreApi = {
   runtimeStatus: () => api<RuntimeStatus>("GET", "/v1/runtime/status"),
   runtimeProfiles: () => api<ProfilesResponse>("GET", "/v1/runtime/profiles"),
-  runtimeEvents: () => api<{ events: Array<{ ts_utc: string; type: string; detail: string }>; session_metrics: Record<string, unknown> }>("GET", "/v1/runtime/events"),
+  runtimeEvents: () =>
+    api<{ events: Array<{ ts_utc: string; type: string; detail: string }>; session_metrics: Record<string, unknown> }>(
+      "GET",
+      "/v1/runtime/events",
+    ),
+  getMemoryTraces: (limit = 20) =>
+    api<{ restricted?: boolean; reason?: string; traces: MemoryPipelineTraceItem[]; trace_log_path?: string }>(
+      "GET",
+      `/v1/diagnostics/memory_traces?limit=${encodeURIComponent(String(limit))}`,
+    ),
   triggerStartup: () => api<unknown>("POST", "/v1/runtime/startup", {}),
   switchModel: (model_id: string, remember?: boolean) =>
     api<{ success: boolean; active_model_id: string; message: string; error?: string; fell_back?: boolean; runtime: RuntimeStatus }>(
@@ -51,10 +63,22 @@ export const coreApi = {
       { model_id, remember },
     ),
   enterVision: () =>
-    api<{ success: boolean; active_model_id: string; message: string; error?: string; runtime: RuntimeStatus }>("POST", "/v1/runtime/vision/enter", {}),
+    api<{ success: boolean; active_model_id: string; message: string; error?: string; runtime: RuntimeStatus }>(
+      "POST",
+      "/v1/runtime/vision/enter",
+      {},
+    ),
   exitVision: () =>
-    api<{ success: boolean; active_model_id: string; message: string; error?: string; runtime: RuntimeStatus }>("POST", "/v1/runtime/vision/exit", {}),
+    api<{ success: boolean; active_model_id: string; message: string; error?: string; runtime: RuntimeStatus }>(
+      "POST",
+      "/v1/runtime/vision/exit",
+      {},
+    ),
   unloadModels: () => api<{ ok: boolean; runtime: RuntimeStatus }>("POST", "/v1/runtime/unload", {}),
+
+  // Speaker identity (P0)
+  getCurrentSpeaker: () => api<SpeakerView>("GET", "/v1/speaker/current"),
+  confirmOwner: () => api<{ ok: boolean; speaker: SpeakerView }>("POST", "/v1/speaker/confirm_owner", {}),
 
   getCurrentSession: () => api<CompanionSession>("GET", "/v1/session/current"),
   resetSession: () =>
@@ -64,24 +88,123 @@ export const coreApi = {
       {},
     ),
 
+  // Memory Management CRUD (P1)
   listMemories: (q?: string, category?: string) => {
     const params = new URLSearchParams();
     if (q?.trim()) params.set("q", q.trim());
     if (category && category !== "all") params.set("category", category);
     const qs = params.toString() ? `?${params.toString()}` : "";
-    return api<{ items: MemoryItem[] }>("GET", `/v1/memory/items${qs}`);
+    return api<{ restricted?: boolean; reason?: string; speaker?: SpeakerView; items: MemoryItem[] }>(
+      "GET",
+      `/v1/memory/items${qs}`,
+    );
   },
-  addMemory: (category: string, memory_key: string, memory_value: string) =>
-    api<{ action: string; reason: string }>("POST", "/v1/memory/items", { category, memory_key, memory_value }),
-  deleteMemory: (id: string) => api<{ deleted: boolean }>("DELETE", `/v1/memory/items/${encodeURIComponent(id)}`),
+  addMemory: (payload: {
+    category: string;
+    memory_key: string;
+    memory_value: string;
+    detail?: string;
+    importance?: number;
+  }) =>
+    api<{ action: string; reason: string; memory_id?: string | null; item?: MemoryItem | null }>(
+      "POST",
+      "/v1/memory/items",
+      payload,
+    ),
+  updateMemory: (
+    id: string,
+    payload: {
+      category?: string;
+      memory_value?: string;
+      detail?: string;
+      importance?: number;
+      reason?: string;
+    },
+  ) => api<{ ok: boolean; item: MemoryItem }>("PATCH", `/v1/memory/items/${encodeURIComponent(id)}`, payload),
+  deleteMemory: (id: string) =>
+    api<{ deleted: boolean; memory_id?: string }>("DELETE", `/v1/memory/items/${encodeURIComponent(id)}`),
 
-  listEpisodes: () => api<{ episodes: EpisodeItem[] }>("GET", "/v1/memory/episodes"),
-  listRules: () => api<{ rules: InteractionRuleItem[] }>("GET", "/v1/memory/rules"),
+  listEpisodes: () =>
+    api<{ restricted?: boolean; reason?: string; speaker?: SpeakerView; episodes: EpisodeItem[] }>(
+      "GET",
+      "/v1/memory/episodes",
+    ),
+  updateEpisode: (
+    id: string,
+    payload: { topic?: string; summary?: string; status?: string; unresolved_context?: string; importance?: string },
+  ) => api<{ ok: boolean; episode: EpisodeItem }>("PATCH", `/v1/memory/episodes/${encodeURIComponent(id)}`, payload),
+  deleteEpisode: (id: string) =>
+    api<{ deleted: boolean; episode_id?: string }>("DELETE", `/v1/memory/episodes/${encodeURIComponent(id)}`),
+
+  listRules: () =>
+    api<{ restricted?: boolean; reason?: string; speaker?: SpeakerView; rules: InteractionRuleItem[] }>(
+      "GET",
+      "/v1/memory/rules",
+    ),
+  createRule: (trigger_text: string, response_text: string, enabled = true) =>
+    api<{ ok: boolean; rule: InteractionRuleItem }>("POST", "/v1/memory/rules", {
+      trigger_text,
+      response_text,
+      enabled,
+    }),
   toggleRule: (id: string, enabled: boolean) =>
     api<{ ok: boolean }>("PATCH", `/v1/memory/rules/${encodeURIComponent(id)}`, { enabled }),
   deleteRule: (id: string) => api<{ deleted: boolean }>("DELETE", `/v1/memory/rules/${encodeURIComponent(id)}`),
 
-  listPeople: () => api<{ people: PersonItem[] }>("GET", "/v1/people"),
+  // People Management CRUD (P1)
+  listPeople: () => api<PeopleListResponse>("GET", "/v1/people"),
+  getPersonDetail: (id: string) => api<{ person: PersonItem }>("GET", `/v1/people/${encodeURIComponent(id)}`),
+  createPerson: (payload: {
+    canonical_name: string;
+    preferred_reference?: string;
+    aliases?: string[];
+    relationship_to_user?: string;
+    relationship_status?: string;
+    disambiguator?: string;
+    facts?: string[];
+  }) => api<{ action: string; person: PersonItem }>("POST", "/v1/people", payload),
+  updatePerson: (
+    id: string,
+    payload: {
+      canonical_name?: string;
+      preferred_reference?: string;
+      clear_preferred_reference?: boolean;
+      aliases?: string[];
+      relationship_to_user?: string;
+      relationship_status?: string;
+      disambiguator?: string;
+      facts?: string[];
+      display_name?: string;
+      memory_enabled?: boolean;
+      allow_self_delete?: boolean;
+      is_active?: boolean;
+    },
+  ) => api<{ ok: boolean; person: PersonItem }>("PATCH", `/v1/people/${encodeURIComponent(id)}`, payload),
+  addPersonAlias: (id: string, alias: string, set_as_preferred = false) =>
+    api<{ ok: boolean; person: PersonItem }>("POST", `/v1/people/${encodeURIComponent(id)}/aliases`, {
+      alias,
+      set_as_preferred,
+    }),
+  removePersonAlias: (id: string, alias: string) =>
+    api<{ ok: boolean; person: PersonItem }>(
+      "DELETE",
+      `/v1/people/${encodeURIComponent(id)}/aliases?alias=${encodeURIComponent(alias)}`,
+    ),
+  confirmPerson: (
+    id: string,
+    payload: {
+      action: "confirm" | "correct" | "separate";
+      relationship_to_user?: string;
+      denied?: string;
+      ended?: boolean;
+      statement?: string;
+    },
+  ) => api<{ ok: boolean; action: string; person: PersonItem }>("POST", `/v1/people/${encodeURIComponent(id)}/confirm`, payload),
+  deletePerson: (id: string, mode: "delete" | "erase_data" = "delete") =>
+    api<{ deleted: boolean; erased_data: boolean }>(
+      "DELETE",
+      `/v1/people/${encodeURIComponent(id)}?mode=${encodeURIComponent(mode)}`,
+    ),
 
   listKnowledgeDocs: () => api<{ knowledge_dir: string; documents: KnowledgeDoc[] }>("GET", "/v1/knowledge/documents"),
   ingestKnowledgeFile: (file_path: string) =>
@@ -120,7 +243,7 @@ export interface ChatStreamPayload {
 }
 
 export interface ChatStreamEvent {
-  event: "status" | "token" | "done" | "error";
+  event: "status" | "token" | "speaker" | "memory_write" | "done" | "error";
   data: Record<string, unknown>;
 }
 

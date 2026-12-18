@@ -107,6 +107,8 @@ class LlamaServerConfig:
     jinja: bool = True
     reasoning_mode: Optional[str] = "off"
     reasoning_format: Optional[str] = "deepseek"
+    reasoning_budget: Optional[int] = None
+    reasoning_budget_message: Optional[str] = None
     spec_type: Optional[str] = "none"
     cache_ram_mib: Optional[int] = 512
     flash_attn: Optional[str] = "auto"
@@ -153,6 +155,12 @@ class LlamaServerConfig:
             jinja=bool(lc.get("jinja", cls.jinja)),
             reasoning_mode=lc.get("reasoning_mode", cls.reasoning_mode),
             reasoning_format=lc.get("reasoning_format", cls.reasoning_format),
+            reasoning_budget=(
+                int(lc["reasoning_budget"])
+                if lc.get("reasoning_budget") is not None
+                else cls.reasoning_budget
+            ),
+            reasoning_budget_message=lc.get("reasoning_budget_message", cls.reasoning_budget_message),
             spec_type=lc.get("spec_type", cls.spec_type),
             cache_ram_mib=(
                 int(lc["cache_ram_mib"])
@@ -478,6 +486,10 @@ class LlamaServerManager:
             args.extend(["--reasoning", str(self._config.reasoning_mode)])
         if self._config.reasoning_format:
             args.extend(["--reasoning-format", str(self._config.reasoning_format)])
+        if self._config.reasoning_budget is not None:
+            args.extend(["--reasoning-budget", str(int(self._config.reasoning_budget))])
+        if self._config.reasoning_budget_message:
+            args.extend(["--reasoning-budget-message", str(self._config.reasoning_budget_message)])
         if self._config.spec_type:
             args.extend(["--spec-type", str(self._config.spec_type)])
         if self._config.cache_ram_mib is not None and int(self._config.cache_ram_mib) >= 0:

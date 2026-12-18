@@ -79,6 +79,8 @@ class ModelProfile:
     jinja: bool = True
     reasoning_mode: Optional[str] = "off"
     reasoning_format: Optional[str] = None
+    reasoning_budget: Optional[int] = None
+    reasoning_budget_message: Optional[str] = None
     spec_type: Optional[str] = None
     cache_ram_mib: Optional[int] = 512
     flash_attn: Optional[str] = "auto"
@@ -198,6 +200,8 @@ class ModelProfile:
             jinja=bool(self.jinja),
             reasoning_mode=self.reasoning_mode,
             reasoning_format=self.reasoning_format,
+            reasoning_budget=self.reasoning_budget,
+            reasoning_budget_message=self.reasoning_budget_message,
             spec_type=self.spec_type,
             cache_ram_mib=self.cache_ram_mib,
             flash_attn=self.flash_attn,
@@ -489,6 +493,10 @@ def _profile_from_dict(raw: dict[str, Any]) -> ModelProfile:
         jinja=bool(raw.get("jinja", True)),
         reasoning_mode=raw.get("reasoning_mode", "off"),
         reasoning_format=raw.get("reasoning_format"),
+        reasoning_budget=(
+            int(raw["reasoning_budget"]) if raw.get("reasoning_budget") is not None else None
+        ),
+        reasoning_budget_message=raw.get("reasoning_budget_message"),
         spec_type=raw.get("spec_type"),
         cache_ram_mib=(
             int(raw["cache_ram_mib"]) if raw.get("cache_ram_mib") is not None else 512

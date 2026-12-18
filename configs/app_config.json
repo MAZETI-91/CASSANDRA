@@ -6,9 +6,18 @@
   "welcome_message": "Halo, aku CASSANDRA. Kamu bisa menuliskan apa yang sedang kamu pikirkan atau rasakan. Aku di sini untuk menemanimu berefleksi.",
   "window": {
     "initial_mode": "expanded",
-    "compact_size": [64, 64],
-    "expanded_size": [390, 560],
-    "min_expanded_size": [320, 420],
+    "compact_size": [
+      64,
+      64
+    ],
+    "expanded_size": [
+      390,
+      560
+    ],
+    "min_expanded_size": [
+      320,
+      420
+    ],
     "always_on_top": true,
     "margin_px": 24,
     "opacity": 0.98
@@ -107,10 +116,11 @@
     "cooldown_minutes": 180
   },
   "hybrid_rag": {
-    "external_search_enabled": false,
-    "provider": "none",
+    "external_search_enabled": true,
+    "provider": "exa",
     "max_results": 3,
-    "max_external_context_tokens": 320
+    "max_external_context_tokens": 320,
+    "ask_every_time": false
   },
   "inference": {
     "max_prompt_tokens": 2048,

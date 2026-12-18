@@ -19,7 +19,7 @@ import { ResearchView } from "./components/ResearchView";
 import { SettingsView } from "./components/SettingsView";
 import { StartupOverlay } from "./components/StartupOverlay";
 import { TitleBar } from "./components/TitleBar";
-import type { CoreBridgeStatus, NavSection, RuntimeStatus, WindowMode } from "./types";
+import type { CoreBridgeStatus, NavSection, RuntimeStatus, SpeakerView, WindowMode } from "./types";
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: typeof MessageSquare }> = [
   { id: "chat", label: "Chat", icon: MessageSquare },
@@ -39,7 +39,11 @@ export default function App() {
   );
   const [bridge, setBridge] = useState<CoreBridgeStatus | null>(null);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
+  const [speaker, setSpeaker] = useState<SpeakerView | null>(null);
+  const [confirmingOwner, setConfirmingOwner] = useState(false);
   const [dismissedOverlay, setDismissedOverlay] = useState(false);
+  const [memoryRevision, setMemoryRevision] = useState(0);
+  const bumpMemoryRevision = useCallback(() => setMemoryRevision((r) => r + 1), []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -62,10 +66,26 @@ export default function App() {
     try {
       const rt = await coreApi.runtimeStatus();
       setRuntime(rt);
+      if (rt.speaker) setSpeaker(rt.speaker);
     } catch {
       /* core still connecting */
     }
   }, []);
+
+  const handleConfirmOwner = useCallback(async () => {
+    if (confirmingOwner) return;
+    setConfirmingOwner(true);
+    try {
+      const res = await coreApi.confirmOwner();
+      setSpeaker(res.speaker);
+      bumpMemoryRevision();
+      await refreshRuntime();
+    } catch {
+      /* handled on next refresh */
+    } finally {
+      setConfirmingOwner(false);
+    }
+  }, [confirmingOwner, refreshRuntime, bumpMemoryRevision]);
 
   useEffect(() => {
     let alive = true;
@@ -78,6 +98,7 @@ export default function App() {
           const rt = await coreApi.runtimeStatus();
           if (!alive) return;
           setRuntime(rt);
+          if (rt.speaker) setSpeaker(rt.speaker);
         }
       } catch {
         /* retry on next tick */
@@ -222,10 +243,33 @@ export default function App() {
           <main className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">
             <div className="flex-1 min-h-0 overflow-hidden">
               {section === "chat" && (
-                <ChatView runtime={runtime} onRefreshRuntime={refreshRuntime} compact={isPanel} />
+                <ChatView
+                  runtime={runtime}
+                  speaker={speaker ?? runtime?.speaker ?? null}
+                  onSpeakerChange={setSpeaker}
+                  onConfirmOwner={handleConfirmOwner}
+                  confirmingOwner={confirmingOwner}
+                  onRefreshRuntime={refreshRuntime}
+                  onMemoryMutated={bumpMemoryRevision}
+                  compact={isPanel}
+                />
               )}
-              {section === "memory" && <MemoryView />}
-              {section === "people" && <PeopleView />}
+              {section === "memory" && (
+                <MemoryView
+                  speaker={speaker ?? runtime?.speaker ?? null}
+                  onConfirmOwner={handleConfirmOwner}
+                  confirmingOwner={confirmingOwner}
+                  memoryRevision={memoryRevision}
+                />
+              )}
+              {section === "people" && (
+                <PeopleView
+                  speaker={speaker ?? runtime?.speaker ?? null}
+                  onConfirmOwner={handleConfirmOwner}
+                  confirmingOwner={confirmingOwner}
+                  memoryRevision={memoryRevision}
+                />
+              )}
               {section === "knowledge" && <KnowledgeView />}
               {section === "research" && <ResearchView onRefreshRuntime={refreshRuntime} />}
               {section === "settings" && (

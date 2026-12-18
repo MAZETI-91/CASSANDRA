@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Sequence
 
@@ -26,7 +26,19 @@ from core.backends.base_backend import (
     BackendGenerateRequest,
     BackendTimeoutError,
 )
-from core.backends.llama_cpp_backend import LlamaCppBackend
+from core.backends.llama_cpp_backend import LlamaCppBackend, strip_reasoning_from_content
+from core.deliberate_response import (
+    MAX_COMPLETENESS_REVISIONS,
+    DeliberateTurnTelemetry,
+    PerspectiveContext,
+    ResponseDepthTier,
+    build_deterministic_slot_fallback,
+    build_perspective_guidance,
+    check_perspective_consistency,
+    decompose_user_intent,
+    enrich_slots_with_verified_grounding,
+    validate_answer_completeness,
+)
 from core.backends.transformers_backend import TransformersBackend
 from core.model_loader import (
     AdapterLoadError,
@@ -51,7 +63,10 @@ from core.model_registry import (
 )
 from core.conversation_depth import (
     ConversationDepthController,
+    ConversationLevel,
     ConversationStrategy,
+    InteractionStyle,
+    QuestionStrategy,
     ResponseLength,
     ResponseScope,
 )
@@ -60,6 +75,7 @@ from core.conversation_policy import (
     enforce_singular_person_reference,
     sanitize_assistant_experience_hallucinations,
     sanitize_first_meeting_claims,
+    strip_generic_closing_questions,
 )
 from core.conversation_state import ConversationStateTracker
 from core.identity import (
@@ -193,6 +209,8 @@ class InferenceResult:
     rag_used_video_frames: bool = False
     rag_used_external_web: bool = False
     rag_diagnostics: Optional[dict[str, Any]] = None
+    response_depth: Optional[str] = None
+    deliberate_telemetry: Optional[dict[str, Any]] = None
 
 
 _FALSE_FULL_SAVE_CLAIM_RE = re.compile(
@@ -210,12 +228,24 @@ _FALSE_SUCCESS_WHEN_FAILED_RE = re.compile(
     r"\b(?:sudah|udah|telah)\s+(?:ku|aku\s+)?(?:simpan|tersimpan|disimpan|catat)\b",
     re.IGNORECASE,
 )
+_IMPERATIVE_PERSONAL_LOOKUP_RE = re.compile(
+    r"\b(?:sebut(?:in|kan)?|kasih\s+tahu|kasih\s+tau|beri\s+tahu|jelas(?:in|kan)|"
+    r"cerita(?:in|kan)|rangkum|ringkas|rekap|ingat(?:kan)?)\b",
+    re.IGNORECASE,
+)
 
 
 def _format_batch_item_for_prompt(item: Any) -> str:
     detail = getattr(item, "detail", None)
     val = str(getattr(item, "memory_value", "")).strip()
     key = str(getattr(item, "memory_key", "")).strip()
+    if key in ("profile.birth_date", "profile.birthday") and not detail:
+        try:
+            from core.birth_dates import format_birth_date_id
+
+            detail = format_birth_date_id(val)
+        except Exception:
+            pass
     det_suffix = f" ({detail})" if detail and detail.lower() not in val.lower() else ""
     return f"{key} = {val}{det_suffix}"
 
@@ -223,6 +253,14 @@ def _format_batch_item_for_prompt(item: Any) -> str:
 def _format_batch_item_human(item: Any) -> str:
     detail = getattr(item, "detail", None)
     val = str(getattr(item, "memory_value", "")).strip()
+    key = str(getattr(item, "memory_key", "")).strip()
+    if key in ("profile.birth_date", "profile.birthday"):
+        try:
+            from core.birth_dates import format_birth_date_id
+
+            return format_birth_date_id(val)
+        except Exception:
+            pass
     det_suffix = f" ({detail})" if detail and detail.lower() not in val.lower() else ""
     return f"{val}{det_suffix}"
 
@@ -245,21 +283,23 @@ def build_verified_save_guidance(
                 stored_lines = "\n".join(f"  * {_format_batch_item_for_prompt(it)}" for it in stored)
                 return (
                     "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (BATCH COMMITTED):\n"
-                    f"  Hasil aktual SQLite: status=success, created_count={batch_res.created_count}, "
-                    f"updated_count={batch_res.updated_count}, failed_count=0.\n"
+                    f"  Hasil aktual SQLite: status=success, facts_created={batch_res.created_count}, "
+                    f"facts_updated={batch_res.updated_count}, failed_count=0.\n"
                     f"  Fakta yang BENAR-BENAR tersimpan di database:\n{stored_lines}\n"
                     "  ATURAN KONFIRMASI JUJUR: Konfirmasi dengan hangat dan ringkas HANYA fakta yang "
-                    "tercantum di daftar di atas. Jangan mengklaim fakta lain di luar daftar tersebut."
+                    "tercantum di daftar di atas. DILARANG mengklaim penyimpanan fakta lain "
+                    "(seperti kampus, semester, magang, proyek, atau cerita lama) di luar daftar tersebut."
                 )
 
             if status == "duplicate_only":
                 stored_lines = "\n".join(f"  * {_format_batch_item_for_prompt(it)}" for it in stored)
                 return (
-                    "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (SUDAH TERSIMPAN):\n"
+                    "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (SUDAH TERSIMPAN & TERKONFIRMASI):\n"
                     f"  Hasil aktual SQLite: status=duplicate_only, verified_count={len(stored)}, failed_count=0 (tanpa duplikasi).\n"
                     f"  Fakta yang terkonfirmasi sudah aman tersimpan di database:\n{stored_lines}\n"
-                    "  ATURAN KONFIRMASI JUJUR: Konfirmasi dengan hangat dan ringkas bahwa fakta-fakta "
-                    "persis di daftar di atas sudah tersimpan aman di memori lokalmu."
+                    "  ATURAN KONFIRMASI JUJUR: Konfirmasi dengan hangat dan ringkas bahwa HANYA fakta "
+                    "persis di daftar di atas yang sudah tersimpan aman di memori lokalmu. "
+                    "DILARANG menyebut fakta lain (seperti kampus, semester, magang, atau proyek) di luar daftar tersebut."
                 )
 
             if status == "partial_success":
@@ -293,14 +333,31 @@ def build_verified_save_guidance(
                 "bahwa penyimpanan belum berhasil dan sebutkan alasannya."
             )
 
-        # Fallback: episodic story save status (M5.3.2)
-        if getattr(sync_batch, "explicit_save_committed", False):
+        # Fallback: person facts / sensitive vault / episodic story save status (M5.3.2 + M-P0.2)
+        if getattr(sync_batch, "people_saved", 0) > 0:
+            src_turn = getattr(sync_batch, "retrospective_source_turn", None) or ""
             return (
-                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (COMMITTED): "
-                f"Cerita pengguna SUDAH benar-benar tersimpan ke SQLite lokal "
-                f"(topik: {sync_batch.explicit_save_topic or 'personal_story'}). "
-                "Kamu boleh mengonfirmasi dengan hangat dan jujur bahwa cerita ini sudah tersimpan "
-                "dan siap dilanjutkan di sesi berikutnya."
+                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (PERSON FACT COMMITTED):\n"
+                f"  Fakta orang terkait SUDAH tersimpan di Person Registry SQLite ({sync_batch.people_saved} catatan"
+                + (f"; sumber: {src_turn[:120]}" if src_turn else "")
+                + "). Konfirmasi dengan hangat dan ringkas HANYA info orang tersebut."
+            )
+        if getattr(sync_batch, "sensitive_saved", 0) > 0:
+            return (
+                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (SENSITIVE VAULT COMMITTED):\n"
+                "  Data sensitif (alamat rumah) SUDAH tersimpan terenkripsi dengan izin eksplisit pemilik. "
+                "Konfirmasi dengan singkat tanpa membocorkan detail lain."
+            )
+        if getattr(sync_batch, "explicit_save_committed", False):
+            ep_sum = getattr(sync_batch, "explicit_save_summary", None) or ""
+            sum_line = f"  Ringkasan episode yang baru disimpan: {ep_sum}\n" if ep_sum else ""
+            return (
+                "\n- STATUS PENYIMPANAN MEMORI TERVERIFIKASI (EPISODIC COMMITTED — 0 FAKTA TERSTRUKTUR BARU):\n"
+                f"  Hasil aktual SQLite: facts_created=0, episodes_saved={getattr(sync_batch, 'episodes_saved', 0)}, "
+                f"threads_updated={getattr(sync_batch, 'threads_updated', 0)}, topik={sync_batch.explicit_save_topic or 'personal_story'}.\n"
+                f"{sum_line}"
+                "  ATURAN KONFIRMASI JUJUR: Konfirmasi dengan hangat bahwa cerita/catatan tersebut sudah tersimpan "
+                "sebagai episode untuk dilanjutkan di sesi berikutnya. DILARANG mengklaim fakta lain di luar ringkasan di atas."
             )
         if getattr(sync_batch, "write_state", "") == "policy_rejected":
             return (
@@ -1364,6 +1421,102 @@ class InferenceEngine:
         meant_ids = {p.person_id for p in meant}
         return meant, [p for i, p in known.items() if i not in meant_ids]
 
+    def _build_perspective_context(
+        self,
+        *,
+        identity: Optional[ActiveIdentity],
+        resolved_people: Sequence[Any],
+        enriched_slots: Sequence[Any],
+        subject_scope: str,
+        user_message: str,
+    ) -> PerspectiveContext:
+        """Build speaker- and subject-grounded context for perspective consistency validation.
+
+        Strictly read-only; never exposes owner data into non-owner prompts (only supplies
+        ground-truth owner markers internally so the validator can detect accidental leakage).
+        """
+        speaker_role = "owner"
+        speaker_name = ""
+        speaker_aliases: list[str] = []
+        owner_name = ""
+        owner_full_name = ""
+        if identity is not None:
+            speaker_role = getattr(getattr(identity.speaker, "role", None), "value", "owner") or "owner"
+            speaker_name = str(getattr(identity.speaker, "name", "") or "").strip()
+            if getattr(identity, "profile", None) is not None:
+                speaker_aliases.extend(str(n) for n in getattr(identity.profile, "known_names", ()) if n)
+            if getattr(identity, "owner", None) is not None:
+                owner_name = str(
+                    getattr(identity.owner, "preferred_name", None)
+                    or getattr(identity.owner, "display_name", None)
+                    or ""
+                ).strip()
+                owner_full_name = str(getattr(identity.owner, "full_name", None) or "").strip()
+
+        owner_facts: list[str] = []
+        for s in enriched_slots or ():
+            dv = getattr(s, "deterministic_value", None)
+            if dv and getattr(s, "subject", "DEVICE_OWNER") == "DEVICE_OWNER":
+                owner_facts.append(str(dv))
+
+        mgr = getattr(self._memory_retriever, "manager", None)
+        if mgr is not None:
+            try:
+                if speaker_role == "owner":
+                    for item in mgr.list_memories(status="active", include_expired_sweep=False, limit=60):
+                        val = str(getattr(item, "memory_value", "") or "").strip()
+                        key = str(getattr(item, "memory_key", "") or "").strip()
+                        if val:
+                            owner_facts.append(val)
+                            if key == "profile.full_name" and not owner_full_name:
+                                owner_full_name = val
+                            elif key in ("profile.preferred_name", "profile.name") and not owner_name:
+                                owner_name = val
+                elif identity is not None and getattr(identity, "owner", None) is not None:
+                    # Read owner profile markers strictly for outbound non-owner leak detection
+                    owner_pid = getattr(identity.owner, "profile_id", None)
+                    pctx = getattr(mgr, "profile_context", None)
+                    if owner_pid and pctx is not None and hasattr(pctx, "bound"):
+                        try:
+                            with pctx.bound(owner_pid):
+                                for item in mgr.list_memories(status="active", include_expired_sweep=False, limit=40):
+                                    val = str(getattr(item, "memory_value", "") or "").strip()
+                                    key = str(getattr(item, "memory_key", "") or "").strip()
+                                    if val:
+                                        owner_facts.append(val)
+                                        if key == "profile.full_name" and not owner_full_name:
+                                            owner_full_name = val
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        tp_names: list[str] = []
+        tp_facts: list[str] = []
+        for person in resolved_people or ():
+            for nm in getattr(person, "all_names", ()) or ():
+                if nm and nm not in tp_names:
+                    tp_names.append(str(nm))
+            for sf in getattr(person, "structured_facts", ()) or ():
+                if isinstance(sf, dict):
+                    fv = str(sf.get("fact_value") or sf.get("text") or "").strip()
+                    if fv and fv not in tp_facts:
+                        tp_facts.append(fv)
+
+        return PerspectiveContext(
+            assistant_name="CASSANDRA",
+            speaker_role=speaker_role,
+            speaker_name=speaker_name,
+            speaker_aliases=tuple(dict.fromkeys(speaker_aliases)),
+            owner_name=owner_name,
+            owner_full_name=owner_full_name,
+            owner_fact_values=tuple(dict.fromkeys(owner_facts)),
+            third_party_names=tuple(dict.fromkeys(tp_names)),
+            third_party_fact_values=tuple(dict.fromkeys(tp_facts)),
+            subject_scope=subject_scope or "",
+            user_message=user_message,
+        )
+
     def _check_reply(
         self,
         raw_text: str,
@@ -1387,6 +1540,15 @@ class InferenceEngine:
         said = [user_message, *_recent_user_messages(history)]
         text = spell_names(text, meant, said="\n".join([*said, *(n for p in others for n in p.names)]))
         text = drop_answered_questions(text, meant, others)
+        preserve_reflective = bool(
+            strategy.conversation_level == ConversationLevel.REFLECTIVE
+            or strategy.question_strategy in (
+                QuestionStrategy.CLARIFY_LISTEN_OR_SOLVE,
+                QuestionStrategy.MEANINGFUL_REFLECTIVE,
+                QuestionStrategy.DEEP_INVITE_CORRECTION,
+            )
+        )
+        text = strip_generic_closing_questions(text, preserve_reflective=preserve_reflective)
         effective_max_q = (
             max(0, int(max_questions_override))
             if max_questions_override is not None
@@ -1732,13 +1894,73 @@ class InferenceEngine:
                     people_learned=len(told.learned_ids or told.person_ids) if keep_message else 0,
                     rag_route="personal_only",
                     rag_used_external_web=False,
+                    response_depth=ResponseDepthTier.QUICK.value,
+                    deliberate_telemetry=DeliberateTurnTelemetry(
+                        response_depth=ResponseDepthTier.QUICK.value,
+                        detected_intent_count=1,
+                        required_answer_slots=(
+                            resolution.intent.value if resolution.intent else "personal_fact_lookup",
+                        ),
+                        retrieval_operations=("personal_fact_resolver",),
+                        tool_rounds=0,
+                        validation_passed=True,
+                        validation_missing_slots=(),
+                        revision_count=0,
+                        total_preparation_time_ms=round(elapsed_ms, 2),
+                        thinking_enabled_for_turn=False,
+                        date_calculation_used=(
+                            resolution.intent is not None
+                            and resolution.intent.value in ("age_calculation", "next_birthday_lookup", "birth_date_lookup")
+                        ),
+                        phases_executed=("Memahami permintaan", "Mengumpulkan konteks", "Menjawab"),
+                    ).to_dict(),
                     rag_diagnostics={
                         "route": "personal_only",
                         "knowledge_mode": "PERSONAL_ONLY",
                         "knowledge_intent": "personal_owner_recall",
                         "source_classes": ["PERSONAL_MEMORY"],
-                        "evidence_found": True,
+                        "evidence_found": resolution.status == "resolved",
                         "used_external_web": False,
+                        "memory_retrieval_trace": {
+                            "request_id": request_id,
+                            "active_profile_id": (
+                                getattr(
+                                    getattr(getattr(self._memory_retriever, "manager", None), "active_profile", None),
+                                    "profile_id",
+                                    None,
+                                )
+                                if self._memory_retriever is not None
+                                else None
+                            ),
+                            "authorized_scope": (
+                                identity.speaker.role.value
+                                if (identity is not None and getattr(identity, "speaker", None))
+                                else "owner"
+                            ),
+                            "retrieval_executed": True,
+                            "resolution_path": "personal_fact_resolver",
+                            "detected_intent": resolution.intent.value if resolution.intent else "personal_fact_lookup",
+                            "query_scope": "specific_attribute",
+                            "subject_scope": "DEVICE_OWNER",
+                            "candidate_count": len(resolution.memory_ids),
+                            "selected_fact_ids": list(resolution.memory_ids),
+                            "selected_fact_keys": list(resolution.target_keys),
+                            "selected_subject_ids": [
+                                str(
+                                    getattr(
+                                        getattr(self._memory_retriever, "manager", None),
+                                        "active_profile_id",
+                                        "owner",
+                                    )
+                                    or "owner"
+                                )
+                            ],
+                            "source_classes": ["PERSONAL_MEMORY"],
+                            "missing_requested_fact": resolution.status == "unknown",
+                            "context_included": resolution.status == "resolved",
+                            "prompt_included": False,
+                            "exclusion_reasons": ["fact_not_stored"] if resolution.status == "unknown" else [],
+                        },
                     },
                 )
 
@@ -2593,8 +2815,16 @@ class InferenceEngine:
             )
             raise InferenceCancelledError("Permintaan dibatalkan.")
 
-        if status_callback is not None:
-            status_callback("CASSANDRA sedang menyusun respons...")
+        prep_start_ts = time.perf_counter()
+        phases_executed: list[str] = []
+
+        def _emit_phase(phase_label: str) -> None:
+            if not phases_executed or phases_executed[-1] != phase_label:
+                phases_executed.append(phase_label)
+            if status_callback is not None:
+                status_callback(phase_label)
+
+        _emit_phase("Memahami permintaan")
 
         # Determine adaptive conversation strategy (M5.1) & M6.7 knowledge domain classification
         strategy = self._decide_conversation_strategy(
@@ -2633,17 +2863,72 @@ class InferenceEngine:
         except Exception:
             m67_decision = None
 
-        # M6.7 Domain Independence:
-        # - PERSONAL_ONLY: preserve existing Personal Memory retrieval identically.
-        # - HYBRID_PERSONAL_AND_EXTERNAL: ALWAYS retrieve Personal Memory independently alongside Exa.
-        # - GENERAL_EXTERNAL / MODEL_KNOWLEDGE: skip unrelated Personal Memory injection so world
-        #   knowledge answers stay crisp and zero personal facts bleed into general replies.
-        if m67_decision is not None and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL":
+        # Deliberate Response & Multi-Intent Decomposition (QUICK | DELIBERATE | DEEP)
+        intent_decomp = decompose_user_intent(
+            cleaned_message,
+            known_person_names=m67_known_names,
+            has_history=bool(history),
+        )
+        # Upgrade depth to DEEP if M6.7 detected hybrid personal+external
+        if (
+            m67_decision is not None
+            and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL"
+            and intent_decomp.depth_tier != ResponseDepthTier.DEEP
+        ):
+            intent_decomp = dataclass_replace(
+                intent_decomp,
+                depth_tier=ResponseDepthTier.DEEP,
+                is_hybrid_personal_external=True,
+                needs_personal_retrieval=True,
+                needs_external_research=True,
+            )
+
+        # M6.7 + P0 + Multi-Intent Domain Independence:
+        if intent_decomp.needs_personal_retrieval or intent_decomp.needs_date_calculation or intent_decomp.is_hybrid_personal_external:
+            should_retrieve_personal = True
+        elif m67_decision is not None and m67_decision.mode.value == "HYBRID_PERSONAL_AND_EXTERNAL":
             should_retrieve_personal = True
         elif m67_decision is not None and m67_decision.mode.value in ("GENERAL_EXTERNAL", "MODEL_KNOWLEDGE"):
             should_retrieve_personal = False
+        elif (
+            m67_decision is not None
+            and m67_decision.mode.value == "PERSONAL_ONLY"
+            and m67_decision.needs_personal_memory
+            and m67_decision.intent_type in ("personal_person_recall", "personal_owner_recall")
+            and (
+                strategy.memory_relevance_allowed
+                or "?" in cleaned_message
+                or strategy.reason in ("simple_direct_question", "simple_direct_question_during_deep_talk")
+                or bool(_IMPERATIVE_PERSONAL_LOOKUP_RE.search(cleaned_message))
+            )
+        ):
+            should_retrieve_personal = True
         else:
             should_retrieve_personal = bool(strategy.memory_relevance_allowed)
+
+        retrieval_ops: list[str] = []
+        if should_retrieve_personal or intent_decomp.needs_date_calculation or intent_decomp.needs_external_research or (
+            m67_decision is not None and m67_decision.needs_external_search
+        ):
+            _emit_phase("Mengumpulkan konteks")
+
+        # Read-only deterministic slot enrichment (multi-slot owner facts + dynamic date/age/next-birthday)
+        allow_mem_for_slots = bool(
+            self._memory_retriever is not None
+            and getattr(
+                getattr(getattr(self._memory_retriever, "manager", None), "active_profile", None),
+                "has_memory_space",
+                True,
+            )
+        )
+        enriched_slots, birth_schedule, deliberate_grounding_block = enrich_slots_with_verified_grounding(
+            intent_decomp,
+            memory_manager=self._memory_retriever.manager if allow_mem_for_slots else None,
+        )
+        if birth_schedule is not None:
+            retrieval_ops.append("deterministic_date_calc")
+        if enriched_slots and any(s.deterministic_value and s.domain == "personal_memory" for s in enriched_slots):
+            retrieval_ops.append("multi_slot_fact_lookup")
 
         memory_context_block: Optional[str] = None
         retrieved_memory_ids: tuple[str, ...] = ()
@@ -2671,6 +2956,7 @@ class InferenceEngine:
                 if retrieval.context_block:
                     memory_context_block = retrieval.context_block
                     retrieved_memory_ids = retrieval.memory_ids
+                    retrieval_ops.append("personal_memory_retriever")
                 if getattr(retrieval, "ambiguous_entity", False):
                     cands = getattr(retrieval, "ambiguous_candidates", ())
                     if len(cands) >= 2:
@@ -2823,14 +3109,30 @@ class InferenceEngine:
             except Exception:
                 pass
 
-        # M5.3.4 + M5.7.5: Contextual Response Proportionality & Adaptive Length Guidance (zero extra LLM)
+        # M5.3.4 + M5.7.5 + ACI-POLISH-1: Contextual Response Proportionality & Closing-Question Control
+        has_ambiguity_clarification = "KLARIFIKASI AMBIGUITAS" in turn_guidance
+        is_completed_deliverable_task = bool(
+            intent_decomp.depth_tier in (ResponseDepthTier.DELIBERATE, ResponseDepthTier.DEEP)
+            and enriched_slots
+            and strategy.conversation_level != ConversationLevel.REFLECTIVE
+            and strategy.interaction_style not in (
+                InteractionStyle.EMPATHETIC_REFLECTIVE,
+                InteractionStyle.LISTENING_ONLY,
+                InteractionStyle.DEEP_COLLABORATIVE,
+            )
+        )
         suppress_direct_fact_questions = bool(
-            strategy.max_questions == 0
-            or strategy.response_scope == ResponseScope.DIRECT_FACT
-            or strategy.explicit_user_override == "concise"
-            or (
-                trace_scope == "specific_attribute"
-                and not getattr(retrieval_trace, "missing_requested_fact", False)
+            not has_ambiguity_clarification
+            and (
+                strategy.max_questions == 0
+                or strategy.reason == "gratitude_or_closing_ack"
+                or strategy.response_scope == ResponseScope.DIRECT_FACT
+                or strategy.explicit_user_override == "concise"
+                or is_completed_deliverable_task
+                or (
+                    trace_scope == "specific_attribute"
+                    and not getattr(retrieval_trace, "missing_requested_fact", False)
+                )
             )
         )
         effective_q_budget = 0 if suppress_direct_fact_questions else strategy.max_questions
@@ -2867,8 +3169,63 @@ class InferenceEngine:
                     request_id=request_id,
                 )
             )
+            # M-P0.2: Ambiguous retrospective explicit save -> ask clarification directly (zero wrong DB write!)
+            if (
+                llama_is_explicit_save
+                and llama_sync_batch is not None
+                and getattr(llama_sync_batch, "clarification_needed", False)
+                and getattr(llama_sync_batch, "clarification_question", None)
+            ):
+                clarify_q = str(llama_sync_batch.clarification_question)
+                elapsed_ms = (time.perf_counter() - start_ts) * 1000.0
+                safe_log(
+                    status="success",
+                    latency_ms=elapsed_ms,
+                    device="memory_local",
+                    log_model_id=active_model_id,
+                    log_backend="llama.cpp",
+                    log_runtime_version=llama.runtime_version,
+                    log_model_sha256=llama.model_sha256,
+                )
+                return InferenceResult(
+                    response_text=clarify_q,
+                    latency_ms=round(elapsed_ms, 2),
+                    prompt_tokens=0,
+                    generated_tokens=0,
+                    peak_vram_mb=None,
+                    used_model=False,
+                    safety_action=assessment.action,
+                    risk_level=assessment.risk_level,
+                    thinking_disabled=True,
+                    model_id=active_model_id,
+                    device="memory_local",
+                    dtype=llama.dtype_name,
+                    post_safety_override=False,
+                    request_id=request_id,
+                    adapter_sha256=None,
+                    tokens_per_second=None,
+                    retrieved_memory_ids=(),
+                    resolution_source="personal_memory",
+                    runtime_backend="llama.cpp",
+                    runtime_version=llama.runtime_version,
+                    model_sha256=llama.model_sha256,
+                    conversation_level=strategy.conversation_level.value,
+                    response_length_mode=strategy.response_length.value,
+                    interaction_style=strategy.interaction_style.value,
+                    question_strategy=strategy.question_strategy.value,
+                    response_scope=strategy.response_scope.value,
+                    precommitted_memory_batch=llama_sync_batch,
+                )
+            if llama_is_explicit_save and llama_sync_batch is not None:
+                # M-P0.2: Clear stale pre-commit retrieved episodes/memories so Gemma NEVER
+                # hallucinates that unrelated older facts (e.g. university/internship) were just saved!
+                memory_context_block = None
+                retrieved_memory_ids = ()
             if save_guidance:
                 turn_guidance += save_guidance
+
+        if deliberate_grounding_block and not llama_is_explicit_save:
+            turn_guidance += f"\n{deliberate_grounding_block}"
 
         # Build bounded OpenAI-style messages reusing PromptManager, ACI strategy & fixed safety
         tools_active = bool(
@@ -2912,9 +3269,29 @@ class InferenceEngine:
                 f"\n- PENTING (KLARIFIKASI AMBIGUITAS): {state_ambig_hint} "
                 "Tanyakan klarifikasi singkat tanpa menebak."
             )
+            suppress_direct_fact_questions = False
+            effective_q_budget = max(1, strategy.max_questions)
         people_in_talk = self._people_in_talk(told, resolved_people_for_turn)
 
         trace_subj_scope = getattr(retrieval_trace, "subject_scope", "") if retrieval_trace is not None else ""
+        perspective_ctx = self._build_perspective_context(
+            identity=identity,
+            resolved_people=resolved_people_for_turn,
+            enriched_slots=enriched_slots,
+            subject_scope=trace_subj_scope,
+            user_message=cleaned_message,
+        )
+        needs_perspective_anchor = bool(
+            should_retrieve_personal
+            or intent_decomp.needs_date_calculation
+            or resolved_people_for_turn
+            or enriched_slots
+            or (identity is not None and not identity.speaker.is_owner)
+        )
+        if needs_perspective_anchor and not llama_is_explicit_save:
+            persp_guide = build_perspective_guidance(perspective_ctx)
+            if persp_guide:
+                turn_guidance += f"\n- {persp_guide}"
         effective_mem_tokens = (
             max(self._max_memory_context_tokens, 760)
             if (trace_subj_scope == "BOTH" and resolved_people_for_turn)
@@ -2952,6 +3329,10 @@ class InferenceEngine:
                 )
                 if getattr(rag_res, "evidence_context_block", ""):
                     rag_context_block = rag_res.evidence_context_block
+                if getattr(rag_res, "used_local_knowledge", False):
+                    retrieval_ops.append("local_knowledge_rag")
+                if getattr(rag_res, "used_external_web", False):
+                    retrieval_ops.append("exa_web_search")
                 rag_attach_images = list(getattr(rag_res, "attach_image_paths", ()) or ())
             except Exception as exc:
                 logger.warning("Agentic RAG orchestration skipped safely: %s", exc)
@@ -3079,6 +3460,25 @@ class InferenceEngine:
                         effective_max_new = max(effective_max_new, 320)
                     effective_temp = min(effective_temp, 0.35)
 
+            # Deliberate Response & Reasoning Optimization token budgets:
+            # Never choke multi-intent, coding, or deep analytical answers to 108/256 tokens.
+            if override != "concise":
+                if intent_decomp.depth_tier == ResponseDepthTier.DEEP:
+                    effective_max_new = max(effective_max_new, 1152)
+                    effective_temp = min(effective_temp, 0.38)
+                elif intent_decomp.depth_tier == ResponseDepthTier.DELIBERATE:
+                    if intent_decomp.needs_coding_analysis:
+                        effective_max_new = max(effective_max_new, 1024)
+                        effective_temp = min(effective_temp, 0.30)
+                    elif intent_decomp.is_multi_intent or intent_decomp.needs_date_calculation:
+                        effective_max_new = max(effective_max_new, 480)
+                        effective_temp = min(effective_temp, 0.35)
+                    else:
+                        effective_max_new = max(effective_max_new, 384)
+                elif intent_decomp.is_brief_social_or_ack:
+                    effective_max_new = min(effective_max_new, 96)
+                    effective_temp = min(effective_temp, 0.40)
+
         # Attach actual local/retrieved images to the final user turn when Vision is active
         payload_messages: list[dict[str, Any]] = [dict(m) for m in built.messages]
         attached_visual_count = 0
@@ -3127,6 +3527,19 @@ class InferenceEngine:
                 except Exception as vis_exc:
                     logger.warning("Multimodal image attachment skipped safely: %s", vis_exc)
 
+        # Depth-aware thinking control:
+        # - QUICK / brief social turns ALWAYS keep enable_thinking=False for crisp fast replies.
+        # - DELIBERATE / DEEP enable hidden thinking ONLY when the active llama-server profile
+        #   explicitly configured reasoning_mode in ('auto', 'on') (or engine._enable_thinking=True).
+        srv_cfg_cur = getattr(getattr(llama, "server_manager", None), "config", None)
+        srv_reasoning_mode = str(getattr(srv_cfg_cur, "reasoning_mode", "off") or "off").strip().lower()
+        if intent_decomp.depth_tier == ResponseDepthTier.QUICK or intent_decomp.is_brief_social_or_ack:
+            turn_enable_thinking = False
+        elif srv_reasoning_mode in ("auto", "on"):
+            turn_enable_thinking = True
+        else:
+            turn_enable_thinking = bool(self._enable_thinking)
+
         req = BackendGenerateRequest(
             messages=payload_messages,
             max_new_tokens=effective_max_new,
@@ -3136,9 +3549,9 @@ class InferenceEngine:
             repetition_penalty=self._repetition_penalty,
             presence_penalty=self._presence_penalty,
             do_sample=self._do_sample,
-            enable_thinking=self._enable_thinking,
+            enable_thinking=turn_enable_thinking,
             cancel_event=cancel_event,
-            thinking_disabled=not self._enable_thinking,
+            thinking_disabled=not turn_enable_thinking,
             seed=seed,
             reuse_prompt_cache=(not self._drop_prompt_cache) and (attached_visual_count == 0),
         )
@@ -3175,12 +3588,16 @@ class InferenceEngine:
             and not retrieved_memory_ids
         )
         try:
-            gpu_slot = (
-                self._gpu_gate.interactive_slot()
-                if self._gpu_gate is not None and hasattr(self._gpu_gate, "interactive_slot")
-                else nullcontext()
-            )
-            with gpu_slot:
+            _emit_phase("Menyusun jawaban")
+
+            def _open_gpu_slot() -> Any:
+                return (
+                    self._gpu_gate.interactive_slot()
+                    if self._gpu_gate is not None and hasattr(self._gpu_gate, "interactive_slot")
+                    else nullcontext()
+                )
+
+            with _open_gpu_slot():
                 if (
                     (self._tool_calling_enabled or allow_dynamic_exa_tools)
                     and self._tool_orchestrator is not None
@@ -3197,8 +3614,10 @@ class InferenceEngine:
                     resp = llama.generate(req)
 
             def _checked(text: str) -> str:
+                stripped_vis, _ = strip_reasoning_from_content(text)
+                stripped_vis = PromptManager.strip_residual_think_tags(stripped_vis)
                 return self._check_reply(
-                    text,
+                    stripped_vis,
                     strategy=strategy,
                     user_message=cleaned_message,
                     resolved_people=resolved_people_for_turn,
@@ -3211,6 +3630,164 @@ class InferenceEngine:
                 _checked(resp.content),
                 finish_reason=getattr(resp, "finish_reason", None),
             )
+
+            # Bounded Answer Completeness & Perspective Validation (MAX 1 controlled revision)
+            validation_passed = True
+            validation_missing: tuple[str, ...] = ()
+            perspective_passed = True
+            perspective_violations: tuple[str, ...] = ()
+            revision_count = 0
+            should_validate_completeness = bool(
+                intent_decomp.depth_tier in (ResponseDepthTier.DELIBERATE, ResponseDepthTier.DEEP)
+                and enriched_slots
+                and not llama_is_explicit_save
+            )
+            if should_validate_completeness:
+                _emit_phase("Memeriksa kelengkapan")
+                used_ext_now = bool(
+                    (rag_res is not None and getattr(rag_res, "used_external_web", False))
+                    or any(
+                        getattr(t, "tool_name", "") in ("exa_search", "exa_get_contents")
+                        and getattr(t, "status", "") == "executed"
+                        for t in llm_tool_traces
+                    )
+                )
+                has_ext_cits_now = bool(
+                    rag_res is not None
+                    and any(
+                        isinstance(c, dict) and c.get("domain") == "external_web"
+                        for c in (getattr(rag_res, "citations", ()) or ())
+                    )
+                )
+                val_res = validate_answer_completeness(
+                    cleaned_reply,
+                    decomposition=intent_decomp,
+                    enriched_slots=enriched_slots,
+                    used_external_web=used_ext_now,
+                    external_available=exa_configured,
+                    has_external_citations=has_ext_cits_now,
+                    perspective_context=perspective_ctx,
+                )
+                validation_passed = val_res.passed
+                validation_missing = val_res.missing_slots
+                perspective_passed = val_res.perspective_passed
+                perspective_violations = val_res.perspective_violations
+
+                if val_res.needs_revision and revision_count < MAX_COMPLETENESS_REVISIONS:
+                    revision_count += 1
+                    rev_messages = [
+                        *payload_messages,
+                        {"role": "assistant", "content": cleaned_reply or "(jawaban sebelumnya belum lengkap)"},
+                        {"role": "user", "content": val_res.revision_instruction},
+                    ]
+                    rev_req = BackendGenerateRequest(
+                        messages=rev_messages,
+                        max_new_tokens=max(effective_max_new, 512),
+                        temperature=0.25,
+                        top_p=self._top_p,
+                        top_k=self._top_k,
+                        repetition_penalty=self._repetition_penalty,
+                        presence_penalty=self._presence_penalty,
+                        do_sample=True,
+                        enable_thinking=False,  # Direct bounded repair without burning a second thought budget
+                        cancel_event=cancel_event,
+                        thinking_disabled=True,
+                        seed=seed,
+                        reuse_prompt_cache=False,
+                    )
+                    with _open_gpu_slot():
+                        rev_resp = llama.generate(rev_req)
+                    rev_text = _trim_incomplete_tail_if_truncated(
+                        _checked(rev_resp.content),
+                        finish_reason=getattr(rev_resp, "finish_reason", None),
+                    )
+                    if rev_text:
+                        cleaned_reply = rev_text
+                        resp = rev_resp
+                    val_after = validate_answer_completeness(
+                        cleaned_reply,
+                        decomposition=intent_decomp,
+                        enriched_slots=enriched_slots,
+                        used_external_web=used_ext_now,
+                        external_available=exa_configured,
+                        has_external_citations=has_ext_cits_now,
+                        perspective_context=perspective_ctx,
+                    )
+                    validation_passed = val_after.passed
+                    validation_missing = val_after.missing_slots
+                    perspective_passed = val_after.perspective_passed
+                    perspective_violations = val_after.perspective_violations
+
+                    # Safety net: if even after 1 controlled revision a verified deterministic personal/date
+                    # slot was still dropped, append those exact missing deterministic facts cleanly.
+                    if not validation_passed and validation_missing:
+                        missing_det_slots = [
+                            s
+                            for s in enriched_slots
+                            if s.slot_id in validation_missing and s.deterministic_value
+                        ]
+                        if missing_det_slots:
+                            det_patch = build_deterministic_slot_fallback(missing_det_slots)
+                            if det_patch:
+                                cleaned_reply = (
+                                    f"{cleaned_reply.rstrip()}\n\n{det_patch}"
+                                    if cleaned_reply.strip()
+                                    else det_patch
+                                )
+                                val_final = validate_answer_completeness(
+                                    cleaned_reply,
+                                    decomposition=intent_decomp,
+                                    enriched_slots=enriched_slots,
+                                    used_external_web=used_ext_now,
+                                    external_available=exa_configured,
+                                    has_external_citations=has_ext_cits_now,
+                                    perspective_context=perspective_ctx,
+                                )
+                                validation_passed = val_final.passed
+                                validation_missing = val_final.missing_slots
+                                perspective_passed = val_final.perspective_passed
+                                perspective_violations = val_final.perspective_violations
+            elif not llama_is_explicit_save and cleaned_reply:
+                # Lightweight (<0.2ms) speaker/subject perspective guard on QUICK & single-fact turns;
+                # triggers zero extra LLM calls when clean, max 1 controlled revision only on real violation.
+                persp_check = check_perspective_consistency(cleaned_reply, perspective_ctx)
+                perspective_passed = persp_check.passed
+                perspective_violations = persp_check.violation_messages
+                if not persp_check.passed and revision_count < MAX_COMPLETENESS_REVISIONS:
+                    revision_count += 1
+                    rev_messages = [
+                        *payload_messages,
+                        {"role": "assistant", "content": cleaned_reply},
+                        {"role": "user", "content": persp_check.revision_instruction},
+                    ]
+                    rev_req = BackendGenerateRequest(
+                        messages=rev_messages,
+                        max_new_tokens=max(effective_max_new, 160),
+                        temperature=0.25,
+                        top_p=self._top_p,
+                        top_k=self._top_k,
+                        repetition_penalty=self._repetition_penalty,
+                        presence_penalty=self._presence_penalty,
+                        do_sample=True,
+                        enable_thinking=False,
+                        cancel_event=cancel_event,
+                        thinking_disabled=True,
+                        seed=seed,
+                        reuse_prompt_cache=False,
+                    )
+                    with _open_gpu_slot():
+                        rev_resp = llama.generate(rev_req)
+                    rev_text = _trim_incomplete_tail_if_truncated(
+                        _checked(rev_resp.content),
+                        finish_reason=getattr(rev_resp, "finish_reason", None),
+                    )
+                    if rev_text:
+                        cleaned_reply = rev_text
+                        resp = rev_resp
+                    persp_after = check_perspective_consistency(cleaned_reply, perspective_ctx)
+                    perspective_passed = persp_after.passed
+                    perspective_violations = persp_after.violation_messages
+                    validation_passed = persp_after.passed
 
             # Guard against verbatim echo of the immediately preceding assistant turn, and
             # against a reply that only asked for what the user told already
@@ -3432,6 +4009,96 @@ class InferenceEngine:
                 except Exception:
                     pass
 
+            # P0 Privacy-safe Retrieval Diagnostic Trace (IDs, keys, categories, scopes ONLY — zero raw fact values)
+            active_prof_id = (
+                getattr(
+                    getattr(getattr(self._memory_retriever, "manager", None), "active_profile", None),
+                    "profile_id",
+                    None,
+                )
+                if self._memory_retriever is not None
+                else None
+            )
+            speaker_role_lbl = (
+                identity.speaker.role.value if (identity is not None and getattr(identity, "speaker", None)) else "owner"
+            )
+            source_classes_active: list[str] = []
+            if retrieved_memory_ids or ("multi_slot_fact_lookup" in retrieval_ops) or (birth_schedule is not None):
+                source_classes_active.append("PERSONAL_MEMORY")
+            if resolved_people_for_turn:
+                source_classes_active.append("PERSON_FACT")
+                source_classes_active.append("SOCIAL_MEMORY")
+            if rag_res is not None and getattr(rag_res, "used_local_knowledge", False):
+                source_classes_active.append("LOCAL_KNOWLEDGE")
+            if used_ext_web_final:
+                source_classes_active.append("EXTERNAL_WEB")
+            if not source_classes_active:
+                source_classes_active.append("MODEL_KNOWLEDGE")
+
+            sel_fact_ids: list[str] = list(retrieved_memory_ids)
+            sel_fact_keys: list[str] = []
+            sel_subj_ids: list[str] = []
+            excl_reasons: list[str] = []
+            cand_count = 0
+            if retrieval_trace is not None:
+                cand_count = len(getattr(retrieval_trace, "retrieved_candidates", ()) or ())
+                for sf in getattr(retrieval_trace, "selected_facts", ()) or ():
+                    rid = str(getattr(sf, "record_id", "") or "")
+                    fk = str(getattr(sf, "fact_key", "") or "")
+                    sid = str(getattr(sf, "subject_id", "") or "")
+                    if rid and rid not in sel_fact_ids:
+                        sel_fact_ids.append(rid)
+                    if fk and fk not in sel_fact_keys:
+                        sel_fact_keys.append(fk)
+                    if sid and sid not in sel_subj_ids:
+                        sel_subj_ids.append(sid)
+                for rf in getattr(retrieval_trace, "rejected_facts", ()) or ():
+                    rc = str(getattr(rf, "reason_code", "") or "")
+                    if rc and rc not in excl_reasons:
+                        excl_reasons.append(rc)
+            elif not should_retrieve_personal:
+                excl_reasons.append(
+                    f"retrieval_skipped:{m67_decision.mode.value if m67_decision is not None else strategy.reason}"
+                )
+
+            memory_retrieval_trace = {
+                "request_id": request_id,
+                "active_profile_id": active_prof_id,
+                "authorized_scope": speaker_role_lbl,
+                "retrieval_executed": bool(self._memory_retriever is not None and should_retrieve_personal),
+                "resolution_path": "context_assembly_llm",
+                "detected_intent": getattr(retrieval_trace, "detected_intent", None) if retrieval_trace is not None else None,
+                "query_scope": getattr(retrieval_trace, "query_scope", None) if retrieval_trace is not None else None,
+                "subject_scope": getattr(retrieval_trace, "subject_scope", None) if retrieval_trace is not None else None,
+                "candidate_count": cand_count,
+                "selected_fact_ids": sel_fact_ids[:16],
+                "selected_fact_keys": sel_fact_keys[:16],
+                "selected_subject_ids": sel_subj_ids[:8],
+                "source_classes": list(dict.fromkeys(source_classes_active)),
+                "missing_requested_fact": bool(getattr(retrieval_trace, "missing_requested_fact", False)) if retrieval_trace is not None else False,
+                "context_included": bool(memory_context_block),
+                "prompt_included": bool(getattr(built, "memory_context_included", False)),
+                "exclusion_reasons": excl_reasons[:12],
+            }
+
+            prep_elapsed_ms = (time.perf_counter() - prep_start_ts) * 1000.0
+            deliberate_tel = DeliberateTurnTelemetry(
+                response_depth=intent_decomp.depth_tier.value,
+                detected_intent_count=intent_decomp.intent_count,
+                required_answer_slots=tuple(s.slot_id for s in enriched_slots),
+                retrieval_operations=tuple(dict.fromkeys(retrieval_ops)),
+                tool_rounds=tool_rounds + (1 if used_ext_web_final and tool_rounds == 0 else 0),
+                validation_passed=validation_passed,
+                validation_missing_slots=validation_missing,
+                revision_count=revision_count,
+                total_preparation_time_ms=round(prep_elapsed_ms, 2),
+                thinking_enabled_for_turn=turn_enable_thinking,
+                date_calculation_used=birth_schedule is not None,
+                phases_executed=tuple([*phases_executed, "Menjawab"]),
+                perspective_passed=perspective_passed,
+                perspective_violations=perspective_violations,
+            ).to_dict()
+
             final_rag_diag: Optional[dict[str, Any]] = (
                 rag_res.to_diagnostics_dict()
                 if rag_res is not None and hasattr(rag_res, "to_diagnostics_dict")
@@ -3439,6 +4106,8 @@ class InferenceEngine:
             )
             if isinstance(final_rag_diag, dict):
                 final_rag_diag["exa_turn_diagnostics"] = exa_turn_diagnostics
+                final_rag_diag["memory_retrieval_trace"] = memory_retrieval_trace
+                final_rag_diag["deliberate_telemetry"] = deliberate_tel
 
             final_response_text = post_check.final_text
             if used_ext_web_final and rag_res is not None:
@@ -3490,6 +4159,8 @@ class InferenceEngine:
                 rag_used_video_frames=bool(getattr(rag_res, "used_video_frames", False)) if rag_res is not None else False,
                 rag_used_external_web=used_ext_web_final,
                 rag_diagnostics=final_rag_diag,
+                response_depth=intent_decomp.depth_tier.value,
+                deliberate_telemetry=deliberate_tel,
             )
         except BackendCancelledError as exc:
             err_elapsed = (time.perf_counter() - start_ts) * 1000.0

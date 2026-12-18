@@ -50,6 +50,7 @@ data/rag_external_cache/
 data/runtime_model_pref.json
 data/runtime_pids.json
 data/monitor_logs/
+data/logs/
 data/knowledge/*
 !data/knowledge/.gitkeep
 experiments/embeddinggemma2/.venv_eg2/

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Sequence
 
+from core.birth_dates import parse_birth_date
 from core.person_names import (
     ROLE_OF_ME,
     THEM,
@@ -88,6 +89,12 @@ _TRAITS = (
 )
 _COUNT = r"(?:(?:seekor|seorang|satu|dua|tiga|empat|lima|\d+|banyak|beberapa)\s+)?"
 
+_IMPLICIT_STUDY_MAJOR_AFTER_PLACE_RE = re.compile(
+    r"^(?:(?:masih|sedang|lagi)\s+)?(?:ambil|ngambil|mengambil|masuk|pilih|memilih)\s+"
+    r"(?!(?:apa|mana|keputusan|cuti|libur|uang|barang|waktu|kesempatan|risiko|resiko|foto|gambar)\b)"
+    r"(?P<val>[A-Za-z][A-Za-z\s&\-]{2,60})$",
+    re.IGNORECASE,
+)
 _COMBINED_STUDY_RE = re.compile(
     rf"^(?P<place>(?:masih\s+)?{_STUDYING}(?:nya)?\s+(?:S[123]\s+)?di\s+\S.+?)\s+"
     rf"(?P<major>(?:(?:ambil|ngambil|mengambil|masuk|pilih|memilih)\s+)?{_STUDY_MAJOR_NOUN}(?:nya)?\s+"
@@ -130,12 +137,15 @@ _DESCRIBED_RE = re.compile(r"\b(?:orang|anak|sifat)nya(?:\s+(?:itu|tuh|emang|mem
 
 # "Hobi Cinta melukis", "makanan favoritnya seblak", "Prodi Cici Kesehatan Masyarakat"
 _OWN = (
-    r"(?:hobi|ulang\s*tahun|ultah|umur|usia|asal|jurusan|prodi|program\s+studi|kampus|universitas|univ|semester|zodiak|"
+    r"(?:hobi|tanggal\s+lahir|tgl\.?\s+lahir|ulang\s*tahun|ultah|umur|usia|asal|jurusan|prodi|program\s+studi|kampus|universitas|univ|semester|zodiak|"
     r"(?:makanan|minuman|warna|lagu|film|buku|band|penyanyi|artis|aktor|hewan|musik|genre|jajanan|camilan|cemilan)"
     r"\s+(?:favorit|kesukaan|kesayangan))"
 )
 _OWN_VALUES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("hobi", "likes", re.compile(r"(?!(?:apa|sama)\b)(?P<key>.+)", re.IGNORECASE)),
+    ("tanggal lahir", "birthday", re.compile(rf"(?:(?:itu|pada|di|tanggal|tgl\.?)\s+)*{_DATE}", re.IGNORECASE)),
+    ("tgl lahir", "birthday", re.compile(rf"(?:(?:itu|pada|di|tanggal|tgl\.?)\s+)*{_DATE}", re.IGNORECASE)),
+    ("tgl. lahir", "birthday", re.compile(rf"(?:(?:itu|pada|di|tanggal|tgl\.?)\s+)*{_DATE}", re.IGNORECASE)),
     ("ulang", "birthday", re.compile(rf"(?:(?:pada|setiap|tiap|tanggal|tgl\.?)\s+)*{_DATE}", re.IGNORECASE)),
     ("ultah", "birthday", re.compile(rf"(?:(?:pada|setiap|tiap|tanggal|tgl\.?)\s+)*{_DATE}", re.IGNORECASE)),
     ("umur", "age", re.compile(r"(?:(?:udah|sudah|baru|masih)\s+)*\d{1,2}(?:\s*(?:tahun|thn|th))?$", re.IGNORECASE)),
@@ -253,7 +263,8 @@ PERSON_FACT_LABELS_ID: dict[str, str] = {
     "work.role": "Pekerjaan",
     "profile.origin": "Asal",
     "profile.location": "Domisili",
-    "profile.birthday": "Tanggal Lahir / Ultah",
+    "profile.birth_date": "Tanggal Lahir",
+    "profile.birthday": "Ulang Tahun",
     "profile.age": "Usia",
     "profile.zodiac": "Zodiak",
     "profile.hobbies": "Hobi",
@@ -267,6 +278,7 @@ SINGLETON_PERSON_FACT_KEYS: frozenset[str] = frozenset(
         "work.role",
         "profile.origin",
         "profile.location",
+        "profile.birth_date",
         "profile.birthday",
         "profile.age",
         "profile.zodiac",
@@ -302,7 +314,7 @@ _RESIDENCE_VALUE_RE = re.compile(
     re.IGNORECASE,
 )
 _BIRTHDAY_VALUE_RE = re.compile(
-    r"^(?:ulang\s*tahun|ultah|lahir)(?:nya)?\s+(?:(?:itu|pada|di|setiap|tiap|tanggal|tgl\.?)\s+)*(?P<val>.+)$",
+    r"^(?:(?:tanggal|tgl\.?)\s+lahir|ulang\s*tahun|ultah|lahir)(?:nya)?\s+(?:(?:itu|pada|di|setiap|tiap|tanggal|tgl\.?)\s+)*(?P<val>.+)$",
     re.IGNORECASE,
 )
 _AGE_VALUE_RE = re.compile(
@@ -349,7 +361,11 @@ def canonical_person_fact(topic: str, text: str) -> tuple[str, str]:
         return "profile.location", (m.group("val").strip() if m else clean_text)
     if t == "birthday":
         m = _BIRTHDAY_VALUE_RE.match(clean_text)
-        return "profile.birthday", (m.group("val").strip() if m else clean_text)
+        raw_date = m.group("val").strip() if m else clean_text
+        parsed = parse_birth_date(raw_date, allow_without_year=True)
+        if parsed is not None:
+            return parsed.memory_key, parsed.iso_value
+        return "", ""
     if t == "age":
         m = _AGE_VALUE_RE.match(clean_text)
         return "profile.age", (m.group("val").strip() if m else clean_text)
@@ -390,6 +406,10 @@ def _read_predicate(words: str, *, is_description: bool) -> Optional[tuple[str, 
             return None
         if (topic == "origin" and _DESCENT_RE.match(said)) or (topic == "residence" and _ADDRESS_RE.search(said)):
             return None
+        if topic == "birthday":
+            bm = _BIRTHDAY_VALUE_RE.match(said)
+            if parse_birth_date(bm.group("val").strip() if bm else said, allow_without_year=True) is None:
+                return None
         return said, f"{topic}:{_key(key)}" if key else topic
     if is_description and (match := _DESCRIPTION_RE.fullmatch(said)):
         return said, f"trait:{_key(match.group('key'))}"
@@ -429,6 +449,8 @@ def _read_own(noun: str, value: str) -> Optional[tuple[str, str]]:
             match = pattern.fullmatch(said)
             if match is None:
                 return None
+            if topic == "birthday" and parse_birth_date(said, allow_without_year=True) is None:
+                return None
             key = match.groupdict().get("key")
             return f"{noun}nya {said}", f"{topic}:{_key(key)}" if key else topic
     return f"{noun}nya {said}", f"favourite:{noun.split()[0]}"
@@ -460,6 +482,7 @@ def read_facts(text: str, *, known_names: Sequence[str] = ()) -> list[FactStatem
         if _HEARSAY_RE.search(sentence.text) or re.match(r",\s*atau\b", rest, re.IGNORECASE):
             continue
         about: Optional[tuple[Optional[str], Optional[str]]] = None  # of the clause before
+        prev_topic: str = ""
         clauses = _clauses(sentence.text)
         for index, (start, end) in enumerate(clauses):
             clause = sentence.text[start:end]
@@ -476,19 +499,31 @@ def read_facts(text: str, *, known_names: Sequence[str] = ()) -> list[FactStatem
                 about = person_in(subject.group("name"), subject.group("role"))
                 if about[0] and not any(s <= subject.start("name") + 3 for s, _ in mention_spans(clause, about[0])):
                     about = None  # "cinta itu rumit" is about love
+                    prev_topic = ""
                     continue
                 filler = re.compile(_FILLER, re.IGNORECASE).match(clause, subject.end())
                 rest_idx = filler.end() if filler else subject.end()
                 is_description = _DESCRIBED_RE.search(clause[:rest_idx]) is not None
                 reads = _read_predicates(clause[rest_idx:], is_description=is_description)
+                if not reads and prev_topic == "study_place":
+                    bare_after_subj = _tidy(clause[rest_idx:])
+                    m_imp = _IMPLICIT_STUDY_MAJOR_AFTER_PLACE_RE.fullmatch(bare_after_subj)
+                    if m_imp and _is_wanted(m_imp.group("val")):
+                        reads = [(f"mengambil jurusan {m_imp.group('val').strip()}", "study_major")]
             elif about is not None:
                 # "Cinta suka kopi, nggak suka teh": the subject carries over
                 bare = re.sub(r"^\s*(?:(?:dan|juga|jg|emang|memang|sekarang)\s+)+", "", clause, flags=re.IGNORECASE)
                 reads = _read_predicates(bare, is_description=False)
+                if not reads and prev_topic == "study_place":
+                    m_imp = _IMPLICIT_STUDY_MAJOR_AFTER_PLACE_RE.fullmatch(_tidy(bare))
+                    if m_imp and _is_wanted(m_imp.group("val")):
+                        reads = [(f"mengambil jurusan {m_imp.group('val').strip()}", "study_major")]
                 if not reads:
                     about = None
+                    prev_topic = ""
             if not reads or about is None:
                 continue
+            prev_topic = reads[-1][1]
             for read in reads:
                 cur_end = end
                 if read[1].startswith("likes:") and any(mention_spans(read[0], name) for name in known_names):

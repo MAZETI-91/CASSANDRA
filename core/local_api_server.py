@@ -31,24 +31,44 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import deque
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from continual_learning.experience_store import ExperienceStore
+from continual_learning.memory.longitudinal_memory import (
+    RELATIONSHIP_DISPLAY_ID,
+    VALID_RELATIONSHIPS,
+)
 from continual_learning.memory.memory_extractor import MemoryExtractor
-from continual_learning.memory.memory_manager import MemoryCandidate, MemoryManager
+from continual_learning.memory.memory_manager import (
+    MemoryCandidate,
+    MemoryItem,
+    MemoryManager,
+    MemoryPolicyRejectedError,
+    MemoryStoreError,
+)
 from continual_learning.memory.memory_policy import MemoryPolicy
 from continual_learning.memory.memory_ranker import MemoryRanker
 from continual_learning.memory.memory_retriever import MemoryRetriever
-from continual_learning.user_profiles import ActiveSpeaker, ProfileContext
+from continual_learning.person_registry import Person
+from continual_learning.social_memory import RelationshipRecord, RelationshipStatus
+from continual_learning.user_profiles import (
+    ActiveSpeaker,
+    ConsentState,
+    LinkEvidence,
+    ProfileContext,
+    ProfileError,
+)
 from core.adaptive_greeting import AdaptiveGreetingEngine
+from core.attribution import StatementAttribution
 from core.backends.llama_cpp_backend import LlamaCppBackend, measure_llama_memory_snapshot
 from core.inference import InferenceEngine, InferenceError
 from core.model_loader import ModelLoader
@@ -61,6 +81,7 @@ from core.model_profiles import (
 from core.model_registry import ModelRegistry
 from core.process_registry import RuntimeProcessRegistry
 from core.rust_memory_backend import RustMemoryScoringBackend
+from core.speaker_session_service import PreSendDecision, SpeakerSessionService
 from core.tool_orchestrator import ToolDefinition, ToolOrchestrator, ToolPolicy
 from core.vision_client import PriorityGpuGate, QwenVisionService
 from desktop.main import load_app_config
@@ -73,6 +94,35 @@ from rag.multimodal_ingestor import MultimodalKnowledgeIngestor
 from rag.vector_store import RagIndexStore
 
 logger = logging.getLogger("cassandra.local_api")
+
+_RELATIONSHIP_VERIFICATION_LABELS_ID: dict[str, str] = {
+    RelationshipStatus.OWNER_CONFIRMED.value: "Dikonfirmasi Pemilik",
+    RelationshipStatus.OWNER_CORRECTED.value: "Diperbaiki Pemilik",
+    RelationshipStatus.SELF_CLAIMED.value: "Klaim Sendiri (Belum Dipastikan Pemilik)",
+    RelationshipStatus.DISPUTED.value: "Tidak Cocok dengan Catatan Pemilik",
+    RelationshipStatus.OUTDATED.value: "Sudah Tidak Berlaku",
+    RelationshipStatus.UNKNOWN.value: "Belum Ada Catatan",
+}
+
+_IDENTITY_VERIFICATION_LABELS_ID: dict[str, str] = {
+    "DEVICE_OWNER": "Pemilik Perangkat",
+    "OWNER_LINKED": "Dikonfirmasi Pemilik",
+    "SELF_CLAIMED_TEXT": "Klaim Teks (Belum Terverifikasi Biometrik)",
+    "UNLINKED_VISITOR": "Pengunjung (Klaim Teks)",
+    "MENTIONED_ONLY": "Dari Cerita Pemilik (Belum Pernah Ngobrol)",
+}
+
+_EXTRACTION_METHOD_LABELS_ID: dict[str, str] = {
+    "user_manual": "Edit / Input Manual Pengguna",
+    "user_explicit": "Permintaan Simpan Eksplisit",
+    "rule_structured": "Ekstraksi Percakapan Otomatis",
+    "reconciliation": "Rekonsiliasi Memori Historis",
+    "system_seed": "Bawaan Sistem",
+}
+
+_RELATIONSHIP_OPTIONS: list[dict[str, str]] = [
+    {"value": k, "label": v} for k, v in RELATIONSHIP_DISPLAY_ID.items()
+]
 
 
 def _utc_now() -> str:
@@ -447,6 +497,18 @@ class CassandraCoreRuntime:
         startup_prof = self.profile_catalog.resolve_startup_profile()
         self.engine.configure_active_version(startup_prof.to_model_version(active_status=True))
 
+        # Restore legacy M5.6 / M5.6.2 Speaker Identity, SocialMemory & Isolation pipeline
+        self.speaker_service = SpeakerSessionService(
+            memory_manager=self.memory_manager,
+            memory_extractor=self.memory_extractor,
+            on_context_reset=(
+                lambda: self.engine.reset_session_context()
+                if hasattr(self.engine, "reset_session_context")
+                else None
+            ),
+        )
+        self.speaker_service.start(identified=True)
+
         self._op_lock = threading.RLock()
         self._session_lock = threading.RLock()
         self.current_session_id = f"sess-{uuid.uuid4().hex[:10]}"
@@ -466,6 +528,9 @@ class CassandraCoreRuntime:
         }
         self._shutdown_requested = threading.Event()
         self._rust_diag = RustMemoryScoringBackend(mode="auto").get_diagnostics().__dict__
+        self._memory_traces_lock = threading.Lock()
+        self.memory_turn_traces: deque[dict[str, Any]] = deque(maxlen=100)
+        self.memory_trace_log_path: Path = self.db_path.parent / "logs" / "memory_pipeline_traces.jsonl"
 
         if not skip_preload:
             self.start_async_startup()
@@ -714,6 +779,7 @@ class CassandraCoreRuntime:
                 "search_type": self.exa_provider.config.search_type,
             },
             "rust_memory_backend": self._rust_diag,
+            "speaker": self.speaker_service.speaker_view(),
             "process_registry": self.process_registry.snapshot(),
         }
 
@@ -901,6 +967,7 @@ class CassandraCoreRuntime:
                 "memories_saved_count": self.session_saved_memories_count,
                 "saved_topics": list(self.session_saved_topics[-12:]),
                 "consolidated": self._session_consolidated,
+                "speaker": self.speaker_service.speaker_view(),
             }
 
     def append_session_message(
@@ -921,19 +988,27 @@ class CassandraCoreRuntime:
         }
         with self._session_lock:
             self.session_messages.append(msg)
-            if role == "user":
+            if role == "user" and not (meta or {}).get("is_visitor_message"):
                 self._session_consolidated = False
         return msg
 
     def consolidate_current_session(self, *, reason: str = "session_end") -> dict[str, Any]:
-        """Persist session summary, link stories/people, and ensure key facts survive into next session."""
+        """Persist owner session summary, link stories/people, and isolate visitor messages."""
+        owner_pid = self.owner_profile.profile_id
         with self._session_lock:
             if self._session_consolidated:
                 return {"consolidated": True, "skipped": True, "reason": "already_consolidated"}
-            user_msgs = [m for m in self.session_messages if m.get("role") == "user"]
+            # Strict speaker isolation: NEVER leak visitor messages into owner's conversation_summaries
+            user_msgs = [
+                m
+                for m in self.session_messages
+                if m.get("role") == "user"
+                and not (m.get("meta") or {}).get("is_visitor_message")
+                and (m.get("meta") or {}).get("speaker_profile_id") in (None, "", owner_pid)
+            ]
             if not user_msgs:
                 self._session_consolidated = True
-                return {"consolidated": False, "skipped": True, "reason": "no_user_messages"}
+                return {"consolidated": False, "skipped": True, "reason": "no_owner_messages"}
 
             session_id = self.current_session_id
             turn_count = len(user_msgs)
@@ -945,35 +1020,37 @@ class CassandraCoreRuntime:
             ]
             self._session_consolidated = True
 
+        owner_speaker = ActiveSpeaker.of(self.owner_profile)
         linked = 0
-        try:
-            if self.memory_manager.is_auto_memory_enabled():
-                linked = int(self.memory_extractor.people.connect_stories() or 0)
-        except Exception as exc:
-            logger.debug("Story link sweep skipped safely: %s", exc)
-
-        summary_lines = [
-            f"Sesi percakapan ({turn_count} pesan pengguna, {self.session_saved_memories_count} info tersimpan)."
-        ]
-        if snippets:
-            summary_lines.append("Ringkasan hal yang disampaikan pengguna: " + " | ".join(snippets))
-        summary_text = " ".join(summary_lines)[:900]
-
         saved_summary_id = None
-        try:
-            c_sum = self.memory_manager.save_conversation_summary(
-                session_id=session_id,
-                summary_text=summary_text,
-                topics=topics or ["companion_session"],
-                turn_count=turn_count,
-            )
-            saved_summary_id = getattr(c_sum, "summary_id", None)
-            self.process_registry.record_event(
-                "session_consolidated",
-                f"Ringkasan sesi disimpan ({turn_count} pesan, {self.session_saved_memories_count} memori, {linked} cerita terhubung; reason={reason}).",
-            )
-        except Exception as exc:
-            logger.warning("Failed saving session summary during consolidation: %s", exc)
+        with self.memory_manager.profile_context.bound(owner_pid, owner_speaker):
+            try:
+                if self.memory_manager.is_auto_memory_enabled():
+                    linked = int(self.memory_extractor.people.connect_stories() or 0)
+            except Exception as exc:
+                logger.debug("Story link sweep skipped safely: %s", exc)
+
+            summary_lines = [
+                f"Sesi percakapan ({turn_count} pesan pengguna, {self.session_saved_memories_count} info tersimpan)."
+            ]
+            if snippets:
+                summary_lines.append("Ringkasan hal yang disampaikan pengguna: " + " | ".join(snippets))
+            summary_text = " ".join(summary_lines)[:900]
+
+            try:
+                c_sum = self.memory_manager.save_conversation_summary(
+                    session_id=session_id,
+                    summary_text=summary_text,
+                    topics=topics or ["companion_session"],
+                    turn_count=turn_count,
+                )
+                saved_summary_id = getattr(c_sum, "summary_id", None)
+                self.process_registry.record_event(
+                    "session_consolidated",
+                    f"Ringkasan sesi disimpan ({turn_count} pesan, {self.session_saved_memories_count} memori, {linked} cerita terhubung; reason={reason}).",
+                )
+            except Exception as exc:
+                logger.warning("Failed saving session summary during consolidation: %s", exc)
 
         return {
             "consolidated": True,
@@ -988,6 +1065,7 @@ class CassandraCoreRuntime:
         """Consolidate current session into long-term memory, then begin a fresh companion session."""
         with self._op_lock:
             prev_res = self.consolidate_current_session(reason="user_new_session")
+            self.speaker_service.reset_for_new_session()
             try:
                 if hasattr(self.engine, "reset_session_context"):
                     self.engine.reset_session_context()
@@ -1008,6 +1086,661 @@ class CassandraCoreRuntime:
                 "session": self.get_current_session(),
             }
 
+    # ------------------------------------------------------------------
+    # Speaker-Scoped Memory & Owner-Gated People CRUD Helpers (M5.6/P0/P1)
+    # ------------------------------------------------------------------
+
+    def _active_speaker_context(self) -> tuple[str, ActiveSpeaker]:
+        sp = self.speaker_service.speaker
+        return sp.profile_id, sp
+
+    def serialize_memory_item(self, m: MemoryItem) -> dict[str, Any]:
+        attr = StatementAttribution.from_json(getattr(m, "attribution", None))
+        attr_dict: Optional[dict[str, Any]] = None
+        associated_person: Optional[str] = None
+        if attr is not None:
+            attr_dict = {
+                "speaker": attr.speaker,
+                "speaker_id": attr.speaker_id,
+                "subjects": list(attr.subjects),
+                "stance": attr.stance.value,
+                "basis": attr.basis.value,
+                "heard_from": attr.heard_from,
+                "about_time": attr.about_time,
+                "said_at": attr.said_at,
+                "speaker_confidence": round(float(attr.speaker_confidence), 2),
+                "note": attr.note(),
+            }
+            if attr.subjects:
+                associated_person = ", ".join(attr.subjects)
+            elif attr.speaker:
+                associated_person = attr.speaker
+        if not associated_person:
+            sp_name = self.speaker_service.speaker_view().get("name")
+            associated_person = str(sp_name) if sp_name else None
+
+        method = str(getattr(m, "extraction_method", "") or "rule_structured")
+        source_label = _EXTRACTION_METHOD_LABELS_ID.get(method, method)
+        if attr is not None and attr.speaker:
+            source_label = f"{source_label} · oleh {attr.speaker}"
+        return {
+            "memory_id": m.memory_id,
+            "category": m.category,
+            "memory_key": m.memory_key,
+            "memory_value": m.memory_value,
+            "detail": getattr(m, "detail", None),
+            "confidence": round(float(m.confidence), 3),
+            "importance": round(float(getattr(m, "importance", 0.5)), 3),
+            "status": m.status,
+            "privacy_class": str(getattr(m, "privacy_class", "local_private") or "local_private"),
+            "extraction_method": method,
+            "source_label": source_label,
+            "source_request_id": getattr(m, "source_request_id", None),
+            "created_at": getattr(m, "created_at", m.updated_at),
+            "updated_at": m.updated_at,
+            "last_accessed_at": getattr(m, "last_accessed_at", None),
+            "expires_at": getattr(m, "expires_at", None),
+            "attribution": attr_dict,
+            "associated_person": associated_person,
+        }
+
+    def _serialize_person_entry(
+        self,
+        person: Person,
+        contact: Optional[Any],
+    ) -> dict[str, Any]:
+        profile = person.profile
+        rstate = self.speaker_service.social.state(profile) if (profile and not person.is_owner) else None
+        attrs = self.speaker_service.registry.attributes(contact) if contact is not None else None
+
+        # Relationship status (lifecycle: active/ended) kept STRICTLY separate from verification status!
+        rel_code = (
+            (contact.relationship_to_user if contact is not None else None)
+            or (rstate.relationship if rstate is not None else None)
+            or ("owner" if person.is_owner else "acquaintance")
+        )
+        rel_label = (
+            "Pemilik Perangkat"
+            if person.is_owner
+            else RELATIONSHIP_DISPLAY_ID.get(rel_code, rel_code)
+        )
+        rel_lifecycle = (
+            "active"
+            if person.is_owner
+            else str(getattr(contact, "relationship_status", "active") or "active")
+        )
+
+        # Relationship verification status (who confirmed the relationship)
+        if person.is_owner:
+            ver_status = RelationshipStatus.OWNER_CONFIRMED.value
+        elif rstate is not None and rstate.status != RelationshipStatus.UNKNOWN:
+            ver_status = rstate.status.value
+        elif attrs is not None:
+            ver_status = attrs.verification_status.value
+        else:
+            ver_status = RelationshipStatus.UNKNOWN.value
+
+        # Identity verification status (how speaker identity is linked — NEVER claims biometric!)
+        if person.is_owner:
+            id_ver_status = "DEVICE_OWNER"
+        elif profile is not None:
+            if profile.link_evidence == LinkEvidence.OWNER.value:
+                id_ver_status = "OWNER_LINKED"
+            elif profile.link_evidence == LinkEvidence.SELF.value:
+                id_ver_status = "SELF_CLAIMED_TEXT"
+            else:
+                id_ver_status = "UNLINKED_VISITOR"
+        else:
+            id_ver_status = "MENTIONED_ONLY"
+
+        facts_out: list[dict[str, Any]] = []
+        if contact is not None:
+            for f in getattr(contact, "facts", ()) or ():
+                if isinstance(f, dict):
+                    facts_out.append(f)
+                else:
+                    facts_out.append(
+                        {
+                            "fact_key": getattr(f, "fact_key", None),
+                            "fact_value": getattr(f, "fact_value", None),
+                            "text": getattr(f, "text", ""),
+                            "topic": getattr(f, "topic", ""),
+                            "source": getattr(f, "source", ""),
+                            "confidence": getattr(f, "confidence", 1.0),
+                            "status": getattr(f, "status", "active"),
+                            "told_at": getattr(f, "told_at", ""),
+                        }
+                    )
+
+        pstats = self.memory_manager.profiles.memory_stats(profile.profile_id) if profile is not None else None
+        conv_count, msg_count = (
+            self.memory_manager.profiles.interaction_counts(profile.profile_id)
+            if profile is not None
+            else (0, 0)
+        )
+        canonical = contact.canonical_name if contact is not None else person.name
+        preferred = (
+            (contact.preferred_reference if contact is not None else None)
+            or (profile.preferred_name if profile is not None else None)
+        )
+        aliases_list: list[str] = []
+        seen_a = {canonical.lower()}
+        raw_aliases = list(contact.aliases) if contact is not None else list(person.aliases)
+        for al in (*raw_aliases, *person.aliases):
+            s = str(al or "").strip()
+            if s and s.lower() not in seen_a:
+                seen_a.add(s.lower())
+                aliases_list.append(s)
+
+        rel_source = (
+            "DEVICE_OWNER"
+            if person.is_owner
+            else (
+                attrs.relationship_source.value
+                if (attrs is not None and attrs.relationship_source is not None)
+                else (
+                    "SELF_INTRODUCTION"
+                    if (rstate is not None and rstate.claim is not None and not rstate.verified)
+                    else ("OWNER_STATEMENT" if contact is not None else "UNKNOWN")
+                )
+            )
+        )
+
+        return {
+            "person_id": contact.person_id if contact is not None else person.key,
+            "person_key": person.key,
+            "known_person_id": contact.person_id if contact is not None else None,
+            "profile_id": profile.profile_id if profile is not None else None,
+            "kind": person.kind.value,
+            "is_owner": person.is_owner,
+            "canonical_name": canonical,
+            "display_name": person.name,
+            "preferred_reference": preferred,
+            "aliases": aliases_list,
+            "owner_given_nickname": attrs.owner_given_nickname if attrs is not None else None,
+            "name_chosen_by_themself": attrs.name_chosen_by_themself if attrs is not None else None,
+            "relationship_to_user": rel_code,
+            "relationship_label": rel_label,
+            "relationship_status": rel_lifecycle,
+            "verification_status": ver_status,
+            "verification_label": _RELATIONSHIP_VERIFICATION_LABELS_ID.get(ver_status, ver_status),
+            "identity_verification_status": id_ver_status,
+            "identity_verification_label": _IDENTITY_VERIFICATION_LABELS_ID.get(id_ver_status, id_ver_status),
+            "relationship_source": rel_source,
+            "claimed_relationship": rstate.claim.relationship if (rstate and rstate.claim) else None,
+            "claimed_relationship_label": (
+                RELATIONSHIP_DISPLAY_ID.get(rstate.claim.relationship, rstate.claim.relationship)
+                if (rstate and rstate.claim)
+                else None
+            ),
+            "claimed_relationship_statement": rstate.claim.statement if (rstate and rstate.claim) else None,
+            "disambiguator": getattr(contact, "disambiguator", None) if contact is not None else None,
+            "has_talked_directly": bool(profile is not None and (conv_count > 0 or msg_count > 0 or profile.last_active_at)),
+            "conversation_count": int(conv_count),
+            "interaction_count": int(msg_count),
+            "memory_count": int(getattr(pstats, "memories", 0) or 0) if pstats else 0,
+            "episode_count": int(getattr(pstats, "episodes", 0) or 0) if pstats else 0,
+            "last_active_at": profile.last_active_at if profile is not None else None,
+            "consent_state": profile.consent_state if profile is not None else None,
+            "memory_enabled": bool(profile.memory_enabled) if profile is not None else None,
+            "allow_self_delete": (
+                bool((profile.privacy_settings or {}).get("allow_self_delete", True))
+                if profile is not None
+                else None
+            ),
+            "is_active": bool(profile.is_active) if profile is not None else True,
+            "can_separate": bool(
+                profile is not None
+                and not person.is_owner
+                and (profile.known_person_id is not None)
+            ),
+            "confidence": round(
+                float(
+                    contact.confidence
+                    if (contact is not None and contact.confidence is not None)
+                    else (
+                        profile.identity_confidence
+                        if (profile is not None and profile.identity_confidence is not None)
+                        else 1.0
+                    )
+                ),
+                3,
+            ),
+            "facts": facts_out,
+            "updated_at": (
+                contact.updated_at
+                if contact is not None
+                else (profile.updated_at if profile is not None else "")
+            ),
+        }
+
+    def _resolve_person_targets(
+        self, identifier: str
+    ) -> tuple[Optional[Person], Optional[Any]]:
+        """Resolve an API identifier (person_id, known_person_id, profile_id, or person_key)."""
+        clean_id = str(identifier or "").strip()
+        owner_pid = self.owner_profile.profile_id
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            contacts = {
+                c.person_id: c
+                for c in self.memory_manager.longitudinal.list_people(status="active", limit=200)
+            }
+            for person in self.speaker_service.registry.people():
+                c = contacts.get(person.known_person_id or "")
+                matches = {
+                    person.key,
+                    person.known_person_id or "",
+                    person.profile.profile_id if person.profile else "",
+                    c.person_id if c is not None else "",
+                }
+                if clean_id in matches:
+                    return person, c
+            if clean_id in contacts:
+                c = contacts[clean_id]
+                pseudo = Person(
+                    name=c.effective_reference,
+                    aliases=tuple(c.aliases),
+                    relationship=c.relationship_to_user,
+                    known_person_id=c.person_id,
+                )
+                return pseudo, c
+        return None, None
+
+    def list_people_payload(self) -> dict[str, Any]:
+        speaker_view = self.speaker_service.speaker_view()
+        if not self.speaker_service.can_administer:
+            return {
+                "restricted": True,
+                "reason": "Daftar orang hanya dapat dibuka dan dikelola oleh pemilik perangkat.",
+                "speaker": speaker_view,
+                "people": [],
+                "relationship_options": list(_RELATIONSHIP_OPTIONS),
+            }
+        owner_pid = self.owner_profile.profile_id
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            contacts = {
+                c.person_id: c
+                for c in self.memory_manager.longitudinal.list_people(status="active", limit=200)
+            }
+            entries = [
+                self._serialize_person_entry(
+                    person,
+                    contacts.get(person.known_person_id or ""),
+                )
+                for person in self.speaker_service.registry.people()
+            ]
+        return {
+            "restricted": False,
+            "speaker": speaker_view,
+            "people": entries,
+            "relationship_options": list(_RELATIONSHIP_OPTIONS),
+        }
+
+    def get_person_detail(self, identifier: str) -> Optional[dict[str, Any]]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat melihat detail orang.")
+        person, contact = self._resolve_person_targets(identifier)
+        if person is None:
+            return None
+        owner_pid = self.owner_profile.profile_id
+        owner_actor = self.memory_manager.profiles.get_owner()
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            entry = self._serialize_person_entry(person, contact)
+            rel_history: list[dict[str, Any]] = []
+            for rec in self.speaker_service.social.history(
+                profile=person.profile, contact_id=contact.person_id if contact else None
+            ):
+                rel_history.append(
+                    {
+                        "record_id": rec.record_id,
+                        "relationship": rec.relationship,
+                        "relationship_label": RELATIONSHIP_DISPLAY_ID.get(rec.relationship, rec.relationship),
+                        "status": rec.status.value,
+                        "status_label": _RELATIONSHIP_VERIFICATION_LABELS_ID.get(rec.status.value, rec.status.value),
+                        "source": rec.source,
+                        "source_name": rec.source_name,
+                        "statement": rec.statement,
+                        "note": rec.note,
+                        "valid_from": rec.valid_from,
+                        "valid_until": rec.valid_until,
+                        "verified_at": rec.verified_at,
+                    }
+                )
+            visits_out: list[dict[str, Any]] = []
+            if person.profile is not None and not person.is_owner:
+                try:
+                    for v in self.memory_manager.profiles.list_visits(
+                        actor=owner_actor, profile_id=person.profile.profile_id
+                    ):
+                        visits_out.append(
+                            {
+                                "session_id": v.session_id,
+                                "started_at": v.started_at,
+                                "ended_at": v.ended_at,
+                                "turn_count": v.turn_count,
+                                "topics": list(v.topics),
+                                "highlights": list(v.highlights),
+                            }
+                        )
+                except Exception:
+                    pass
+            entry["relationship_history"] = rel_history
+            entry["visits"] = visits_out
+            return entry
+
+    def create_person(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat menambahkan orang.")
+        canonical_name = str(body.get("canonical_name") or "").strip()
+        if len(canonical_name) < 2:
+            raise ValueError("Nama lengkap / utama minimal 2 karakter.")
+        rel = str(body.get("relationship_to_user") or "acquaintance").strip().lower()
+        if rel not in VALID_RELATIONSHIPS:
+            rel = "other"
+        rel_status = str(body.get("relationship_status") or ("ended" if rel == "ex_partner" else "active")).strip().lower()
+        preferred = str(body.get("preferred_reference") or "").strip() or None
+        disambiguator = str(body.get("disambiguator") or "").strip() or None
+        raw_aliases = body.get("aliases") or []
+        if isinstance(raw_aliases, str):
+            aliases = [a.strip() for a in raw_aliases.split(",") if a.strip()]
+        else:
+            aliases = [str(a).strip() for a in raw_aliases if str(a).strip()]
+        raw_facts = body.get("facts")
+        facts_list: Optional[list[str]] = None
+        if raw_facts is not None:
+            if isinstance(raw_facts, str):
+                facts_list = [f.strip() for f in raw_facts.splitlines() if f.strip()]
+            else:
+                facts_list = [str(f).strip() for f in raw_facts if str(f).strip()]
+
+        owner_pid = self.owner_profile.profile_id
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            rec, action = self.memory_manager.longitudinal.upsert_person(
+                canonical_name=canonical_name,
+                relationship_to_user=rel,
+                aliases=aliases,
+                preferred_reference=preferred,
+                alias_source="user_manual_edit",
+                relationship_status=rel_status,
+                disambiguator=disambiguator,
+                source_request_id=f"ui-person-{uuid.uuid4().hex[:8]}",
+                confidence=1.0,
+            )
+            if facts_list is not None:
+                self.memory_manager.longitudinal.update_person(
+                    rec.person_id,
+                    facts=facts_list,
+                    alias_source="user_manual_edit",
+                    note="user_manual_create",
+                )
+        detail = self.get_person_detail(rec.person_id)
+        return {"action": action, "person": detail}
+
+    def update_person_entry(self, identifier: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat mengubah profil orang.")
+        person, contact = self._resolve_person_targets(identifier)
+        if person is None:
+            raise KeyError(f"Orang '{identifier}' tidak ditemukan.")
+
+        owner_pid = self.owner_profile.profile_id
+        owner_actor = self.memory_manager.profiles.get_owner()
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            if person.is_owner:
+                new_name = str(body.get("preferred_reference") or body.get("canonical_name") or "").strip()
+                if new_name:
+                    self.memory_manager.rename_profile(owner_pid, new_name, actor=owner_actor)
+                    self.owner_profile = self.memory_manager.profiles.get_owner()
+                detail = self.get_person_detail(owner_pid)
+                return {"ok": True, "person": detail}
+
+            if contact is not None:
+                aliases_arg: Optional[list[str]] = None
+                if "aliases" in body and body["aliases"] is not None:
+                    if isinstance(body["aliases"], str):
+                        aliases_arg = [a.strip() for a in body["aliases"].split(",") if a.strip()]
+                    else:
+                        aliases_arg = [str(a).strip() for a in body["aliases"] if str(a).strip()]
+                facts_arg: Optional[list[str]] = None
+                if "facts" in body and body["facts"] is not None:
+                    if isinstance(body["facts"], str):
+                        facts_arg = [f.strip() for f in body["facts"].splitlines() if f.strip()]
+                    else:
+                        facts_arg = [
+                            str(f.get("text") if isinstance(f, dict) else f).strip()
+                            for f in body["facts"]
+                            if str(f.get("text") if isinstance(f, dict) else f).strip()
+                        ]
+                clear_pref = bool(body.get("clear_preferred_reference", False))
+                pref_val = body.get("preferred_reference")
+                if "preferred_reference" in body and not str(pref_val or "").strip():
+                    clear_pref = True
+                    pref_val = None
+                self.memory_manager.longitudinal.update_person(
+                    contact.person_id,
+                    canonical_name=body.get("canonical_name") if "canonical_name" in body else None,
+                    aliases=aliases_arg,
+                    preferred_reference=str(pref_val).strip() if pref_val is not None else None,
+                    clear_preferred_reference=clear_pref,
+                    relationship_to_user=body.get("relationship_to_user") if "relationship_to_user" in body else None,
+                    relationship_status=body.get("relationship_status") if "relationship_status" in body else None,
+                    disambiguator=body.get("disambiguator") if "disambiguator" in body else None,
+                    facts=facts_arg,
+                    alias_source="user_manual_edit",
+                    note="user_manual_edit",
+                )
+            elif person.profile is not None and "relationship_to_user" in body and body["relationship_to_user"]:
+                self.speaker_service.social.owner_states(
+                    person.profile,
+                    str(body["relationship_to_user"]).strip().lower(),
+                    actor=owner_actor,
+                    statement="Diubah pemilik melalui manajemen orang.",
+                )
+
+            if person.profile is not None:
+                if "display_name" in body and str(body["display_name"] or "").strip():
+                    self.memory_manager.rename_profile(
+                        person.profile.profile_id,
+                        str(body["display_name"]).strip(),
+                        actor=owner_actor,
+                    )
+                perm_kwargs: dict[str, Any] = {}
+                for k in ("memory_enabled", "allow_self_delete", "is_active"):
+                    if k in body and body[k] is not None:
+                        perm_kwargs[k] = bool(body[k])
+                if perm_kwargs:
+                    self.memory_manager.profiles.set_permissions(
+                        person.profile.profile_id, actor=owner_actor, **perm_kwargs
+                    )
+
+        refreshed = self.get_person_detail(
+            contact.person_id if contact is not None else (person.profile.profile_id if person.profile else identifier)
+        )
+        return {"ok": True, "person": refreshed}
+
+    def add_person_alias_entry(self, identifier: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat mengubah alias.")
+        alias = str(body.get("alias") or "").strip()
+        if len(alias) < 2:
+            raise ValueError("Alias minimal 2 karakter.")
+        person, contact = self._resolve_person_targets(identifier)
+        if person is None or contact is None:
+            raise KeyError("Profil kontak untuk alias tidak ditemukan.")
+        owner_pid = self.owner_profile.profile_id
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            self.memory_manager.longitudinal.add_person_alias(
+                contact.person_id,
+                alias,
+                set_as_preferred=bool(body.get("set_as_preferred", False)),
+                source="user_manual_edit",
+            )
+        return {"ok": True, "person": self.get_person_detail(contact.person_id)}
+
+    def remove_person_alias_entry(self, identifier: str, alias: str) -> dict[str, Any]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat menghapus alias.")
+        clean_alias = str(alias or "").strip()
+        if not clean_alias:
+            raise ValueError("Alias yang akan dihapus harus diisi.")
+        person, contact = self._resolve_person_targets(identifier)
+        if person is None or contact is None:
+            raise KeyError("Profil kontak untuk alias tidak ditemukan.")
+        owner_pid = self.owner_profile.profile_id
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            self.memory_manager.longitudinal.remove_person_alias(contact.person_id, clean_alias)
+        return {"ok": True, "person": self.get_person_detail(contact.person_id)}
+
+    def confirm_or_correct_person(self, identifier: str, body: dict[str, Any]) -> dict[str, Any]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat mengonfirmasi identitas atau hubungan.")
+        person, contact = self._resolve_person_targets(identifier)
+        if person is None:
+            raise KeyError(f"Orang '{identifier}' tidak ditemukan.")
+        if person.is_owner:
+            raise ValueError("Status pemilik perangkat tidak perlu dikonfirmasi di sini.")
+
+        action = str(body.get("action") or "confirm").strip().lower()
+        owner_pid = self.owner_profile.profile_id
+        owner_actor = self.memory_manager.profiles.get_owner()
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            if action == "separate":
+                if person.profile is None:
+                    raise ValueError("Entri ini tidak terhubung ke profil pengunjung.")
+                self.speaker_service.social.owner_separates(person.profile, actor=owner_actor)
+                return {"ok": True, "action": "separated", "person": self.get_person_detail(person.profile.profile_id)}
+
+            rel = body.get("relationship_to_user")
+            rel_clean = str(rel).strip().lower() if rel is not None and str(rel).strip() else None
+            if rel_clean and rel_clean not in VALID_RELATIONSHIPS:
+                rel_clean = "other"
+            denied = str(body.get("denied") or "").strip().lower() or None
+            ended = bool(body.get("ended", False))
+            statement = str(body.get("statement") or "").strip()
+
+            if person.profile is not None:
+                self.speaker_service.social.owner_states(
+                    person.profile,
+                    rel_clean,
+                    actor=owner_actor,
+                    denied=denied,
+                    ended=ended,
+                    statement=statement or "Dikonfirmasi pemilik melalui UI.",
+                )
+                return {"ok": True, "action": action, "person": self.get_person_detail(person.profile.profile_id)}
+
+            if contact is not None:
+                target_rel = rel_clean or contact.relationship_to_user
+                target_status = "ended" if ended else "active"
+                self.memory_manager.longitudinal.update_person(
+                    contact.person_id,
+                    relationship_to_user=target_rel,
+                    relationship_status=target_status,
+                    note="owner_ui_confirm" if action == "confirm" else "owner_ui_correct",
+                )
+                return {"ok": True, "action": action, "person": self.get_person_detail(contact.person_id)}
+
+        raise ValueError("Tidak ada data orang yang dapat dikonfirmasi.")
+
+    def delete_person_entry(self, identifier: str, *, mode: str = "delete") -> dict[str, Any]:
+        if not self.speaker_service.can_administer:
+            raise PermissionError("Hanya pemilik perangkat yang dapat menghapus orang.")
+        person, contact = self._resolve_person_targets(identifier)
+        if person is None:
+            raise KeyError(f"Orang '{identifier}' tidak ditemukan.")
+        if person.is_owner:
+            raise ValueError("Profil pemilik perangkat tidak dapat dihapus.")
+
+        owner_pid = self.owner_profile.profile_id
+        owner_actor = self.memory_manager.profiles.get_owner()
+        deleted_contact = False
+        deleted_profile = False
+        erased_data = False
+        with self.memory_manager.profile_context.bound(owner_pid, self.speaker_service.speaker):
+            if mode == "erase_data":
+                if person.profile is None:
+                    raise ValueError("Orang ini belum memiliki ruang memori pembicara untuk dikosongkan.")
+                self.memory_manager.profiles.delete_profile_data(person.profile.profile_id, actor=owner_actor)
+                erased_data = True
+            else:
+                if contact is not None:
+                    deleted_contact = bool(self.memory_manager.longitudinal.delete_person(contact.person_id))
+                if person.profile is not None:
+                    self.memory_manager.profiles.delete_secondary(person.profile.profile_id, actor=owner_actor)
+                    deleted_profile = True
+                    if self.speaker_service.speaker.profile_id == person.profile.profile_id:
+                        self.speaker_service.confirm_owner()
+        return {
+            "deleted": bool(deleted_contact or deleted_profile),
+            "erased_data": erased_data,
+            "deleted_contact": deleted_contact,
+            "deleted_profile": deleted_profile,
+        }
+
+    def record_memory_pipeline_trace(self, trace: dict[str, Any]) -> None:
+        """Store a strictly privacy-safe memory read/write trace in ring buffer + local JSONL."""
+        with self._memory_traces_lock:
+            self.memory_turn_traces.append(trace)
+            try:
+                self.memory_trace_log_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.memory_trace_log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(trace, ensure_ascii=False, default=str) + "\n")
+            except Exception as exc:
+                logger.debug("Memory trace log write skipped safely: %s", exc)
+
+    def list_memory_pipeline_traces(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent privacy-safe per-turn memory retrieval/write traces (owner-only)."""
+        n = max(1, min(100, int(limit)))
+        with self._memory_traces_lock:
+            return list(self.memory_turn_traces)[-n:]
+
+    def verify_persisted_memory_ids(
+        self,
+        *,
+        profile_id: str,
+        memory_ids: Sequence[str] = (),
+        person_ids: Sequence[str] = (),
+        episode_ids: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Immediately verify post-commit SQLite visibility for persisted memory records."""
+        checked = 0
+        found = 0
+        missing_ids: list[str] = []
+        with self.memory_manager.profile_context.bound(profile_id, self.speaker_service.speaker):
+            for mid in memory_ids:
+                if not mid:
+                    continue
+                checked += 1
+                item = self.memory_manager.get_memory(mid)
+                if item is not None and item.status == "active":
+                    found += 1
+                else:
+                    missing_ids.append(mid)
+            for pid in person_ids:
+                if not pid:
+                    continue
+                checked += 1
+                p = self.memory_manager.longitudinal.get_person(pid)
+                if p is not None and p.status == "active":
+                    found += 1
+                else:
+                    missing_ids.append(pid)
+            for eid in episode_ids:
+                if not eid:
+                    continue
+                checked += 1
+                eps = self.memory_manager.longitudinal.list_episodes(status="non_deleted", limit=50)
+                if any(e.episode_id == eid for e in eps):
+                    found += 1
+                else:
+                    missing_ids.append(eid)
+        return {
+            "checked": checked,
+            "found": found,
+            "verified": checked > 0 and found == checked,
+            "missing_ids": missing_ids,
+        }
+
     def shutdown(self) -> None:
         with self._op_lock:
             self._shutdown_requested.set()
@@ -1015,6 +1748,10 @@ class CassandraCoreRuntime:
                 self.consolidate_current_session(reason="app_shutdown")
             except Exception as exc:
                 logger.warning("End-of-session consolidation warning: %s", exc)
+            try:
+                self.speaker_service.shutdown()
+            except Exception:
+                pass
             try:
                 self.engine.unload_active_model()
             except Exception:
@@ -1101,6 +1838,8 @@ def create_api_server(
                 elif path == "/v1/runtime/events":
                     snap = runtime.process_registry.snapshot()
                     self._send_json({"events": snap.get("events", []), "session_metrics": snap.get("session_metrics", {})})
+                elif path == "/v1/speaker/current":
+                    self._send_json(runtime.speaker_service.speaker_view())
                 elif path == "/v1/session/current":
                     self._send_json(runtime.get_current_session())
                 elif path == "/v1/conversations":
@@ -1112,104 +1851,141 @@ def create_api_server(
                         self._send_json({"error": "not_found"}, status=404)
                     else:
                         self._send_json(conv)
-                elif path == "/v1/memory/items":
-                    cat = qs.get("category", [None])[0]
-                    q = qs.get("q", [None])[0]
-                    items = runtime.memory_manager.list_memories(category=cat, search_query=q, limit=250)
-                    self._send_json(
-                        {
-                            "items": [
-                                {
-                                    "memory_id": m.memory_id,
-                                    "category": m.category,
-                                    "memory_key": m.memory_key,
-                                    "memory_value": m.memory_value,
-                                    "detail": getattr(m, "detail", None),
-                                    "confidence": m.confidence,
-                                    "status": m.status,
-                                    "updated_at": m.updated_at,
-                                    "extraction_method": m.extraction_method,
-                                }
-                                for m in items
-                            ]
-                        }
-                    )
-                elif path == "/v1/memory/episodes":
-                    eps = runtime.memory_manager.longitudinal.list_episodes(status="non_deleted", limit=100)
-                    self._send_json(
-                        {
-                            "episodes": [
-                                {
-                                    "episode_id": e.episode_id,
-                                    "topic": e.topic,
-                                    "summary": e.summary,
-                                    "status": e.status,
-                                    "source": getattr(e, "extraction_provenance", "") or "",
-                                    "people_names": list(getattr(e, "people_names", ()) or ()),
-                                    "key_facts": list(getattr(e, "key_facts", ()) or ()),
-                                    "latest_development": getattr(e, "latest_development", None),
-                                    "created_at": e.created_at,
-                                    "updated_at": e.updated_at,
-                                }
-                                for e in eps
-                            ]
-                        }
-                    )
-                elif path == "/v1/memory/rules":
-                    rules = runtime.memory_manager.interaction_rules.list_rules(enabled_only=False)
-                    self._send_json(
-                        {
-                            "rules": [
-                                {
-                                    "rule_id": r.rule_id,
-                                    "rule_type": r.rule_type,
-                                    "trigger_text": r.trigger_text,
-                                    "response_text": r.response_text,
-                                    "enabled": r.enabled,
-                                    "trigger_count": r.trigger_count,
-                                    "last_triggered_at": r.last_triggered_at,
-                                    "created_at": r.created_at,
-                                }
-                                for r in rules
-                            ]
-                        }
-                    )
-                elif path == "/v1/people":
-                    people = runtime.memory_manager.longitudinal.list_people(status="active", limit=100)
-                    serialized_people = []
-                    for p in people:
-                        facts_out = []
-                        for f in getattr(p, "facts", ()) or ():
-                            if isinstance(f, dict):
-                                facts_out.append(f)
-                            else:
-                                facts_out.append(
-                                    {
-                                        "fact_key": getattr(f, "fact_key", None),
-                                        "fact_value": getattr(f, "fact_value", None),
-                                        "text": getattr(f, "text", ""),
-                                        "topic": getattr(f, "topic", ""),
-                                        "source": getattr(f, "source", ""),
-                                        "confidence": getattr(f, "confidence", 1.0),
-                                        "status": getattr(f, "status", "active"),
-                                        "told_at": getattr(f, "told_at", ""),
-                                    }
-                                )
-                        serialized_people.append(
+                elif path == "/v1/diagnostics/memory_traces":
+                    speaker_view = runtime.speaker_service.speaker_view()
+                    if not runtime.speaker_service.can_administer:
+                        self._send_json(
                             {
-                                "person_id": p.person_id,
-                                "canonical_name": p.canonical_name,
-                                "preferred_reference": p.preferred_reference,
-                                "aliases": list(p.aliases),
-                                "relationship_to_user": p.relationship_to_user,
-                                "relationship_status": getattr(p, "relationship_status", "confirmed"),
-                                "verification_status": getattr(p, "relationship_status", "OWNER_CONFIRMED"),
-                                "confidence": p.confidence,
-                                "facts": facts_out,
-                                "updated_at": p.updated_at,
+                                "restricted": True,
+                                "reason": "Diagnostik trace memori hanya tersedia untuk pemilik perangkat.",
+                                "speaker": speaker_view,
+                                "traces": [],
+                            },
+                            status=403,
+                        )
+                    else:
+                        try:
+                            lim = int(qs.get("limit", ["30"])[0])
+                        except (TypeError, ValueError):
+                            lim = 30
+                        self._send_json(
+                            {
+                                "restricted": False,
+                                "speaker": speaker_view,
+                                "traces": runtime.list_memory_pipeline_traces(limit=lim),
+                                "trace_log_path": str(runtime.memory_trace_log_path),
                             }
                         )
-                    self._send_json({"people": serialized_people})
+                elif path == "/v1/memory/items":
+                    speaker_view = runtime.speaker_service.speaker_view()
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {
+                                "restricted": True,
+                                "reason": "Memori pribadi tidak dapat dibuka saat pembicara belum dikenali atau belum setuju diingat.",
+                                "speaker": speaker_view,
+                                "items": [],
+                            }
+                        )
+                    else:
+                        cat = qs.get("category", [None])[0]
+                        q = qs.get("q", [None])[0]
+                        pid, sp = runtime._active_speaker_context()
+                        with runtime.memory_manager.profile_context.bound(pid, sp):
+                            items = runtime.memory_manager.list_memories(category=cat, search_query=q, limit=250)
+                        self._send_json(
+                            {
+                                "restricted": False,
+                                "speaker": speaker_view,
+                                "items": [runtime.serialize_memory_item(m) for m in items],
+                            }
+                        )
+                elif path == "/v1/memory/episodes":
+                    speaker_view = runtime.speaker_service.speaker_view()
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {
+                                "restricted": True,
+                                "reason": "Cerita & episode tidak tersedia untuk pembicara saat ini.",
+                                "speaker": speaker_view,
+                                "episodes": [],
+                            }
+                        )
+                    else:
+                        pid, sp = runtime._active_speaker_context()
+                        with runtime.memory_manager.profile_context.bound(pid, sp):
+                            eps = runtime.memory_manager.longitudinal.list_episodes(status="non_deleted", limit=100)
+                        self._send_json(
+                            {
+                                "restricted": False,
+                                "speaker": speaker_view,
+                                "episodes": [
+                                    {
+                                        "episode_id": e.episode_id,
+                                        "topic": e.topic,
+                                        "summary": e.summary,
+                                        "status": e.status,
+                                        "source": getattr(e, "extraction_provenance", "") or "",
+                                        "people_names": list(getattr(e, "people_names", ()) or ()),
+                                        "key_facts": list(getattr(e, "key_facts", ()) or ()),
+                                        "latest_development": getattr(e, "latest_development", None),
+                                        "unresolved_context": getattr(e, "unresolved_context", None),
+                                        "importance": getattr(e, "importance", "normal"),
+                                        "created_at": e.created_at,
+                                        "updated_at": e.updated_at,
+                                    }
+                                    for e in eps
+                                ],
+                            }
+                        )
+                elif path == "/v1/memory/rules":
+                    speaker_view = runtime.speaker_service.speaker_view()
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {
+                                "restricted": True,
+                                "reason": "Aturan interaksi tidak tersedia untuk pembicara saat ini.",
+                                "speaker": speaker_view,
+                                "rules": [],
+                            }
+                        )
+                    else:
+                        pid, sp = runtime._active_speaker_context()
+                        with runtime.memory_manager.profile_context.bound(pid, sp):
+                            rules = runtime.memory_manager.interaction_rules.list_rules(enabled_only=False)
+                        self._send_json(
+                            {
+                                "restricted": False,
+                                "speaker": speaker_view,
+                                "rules": [
+                                    {
+                                        "rule_id": r.rule_id,
+                                        "rule_type": r.rule_type,
+                                        "trigger_text": r.trigger_text,
+                                        "response_text": r.response_text,
+                                        "enabled": r.enabled,
+                                        "trigger_count": r.trigger_count,
+                                        "last_triggered_at": r.last_triggered_at,
+                                        "source_provenance": getattr(r, "source_provenance", ""),
+                                        "created_at": r.created_at,
+                                    }
+                                    for r in rules
+                                ],
+                            }
+                        )
+                elif path == "/v1/people":
+                    self._send_json(runtime.list_people_payload())
+                elif path.startswith("/v1/people/"):
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        pid_arg = urllib.parse.unquote(parts[3])
+                        detail = runtime.get_person_detail(pid_arg)
+                        if detail is None:
+                            self._send_json({"error": "not_found", "message": "Orang tidak ditemukan."}, status=404)
+                        else:
+                            self._send_json({"person": detail})
+                    else:
+                        self._send_json({"error": "not_found", "path": path}, status=404)
                 elif path == "/v1/knowledge/documents":
                     docs = runtime.rag_store.list_documents(profile_id=runtime.owner_profile.profile_id)
                     self._send_json(
@@ -1256,6 +2032,8 @@ def create_api_server(
                     )
                 else:
                     self._send_json({"error": "not_found", "path": path}, status=404)
+            except PermissionError as exc:
+                self._send_json({"error": "forbidden", "message": str(exc)}, status=403)
             except Exception as exc:
                 logger.exception("GET %s failed", path)
                 self._send_json({"error": "internal_error", "message": str(exc)}, status=500)
@@ -1294,23 +2072,132 @@ def create_api_server(
                     ).start()
                 elif path == "/v1/session/reset":
                     self._send_json(runtime.reset_companion_session())
+                elif path == "/v1/speaker/confirm_owner":
+                    view = runtime.speaker_service.confirm_owner()
+                    self._send_json({"ok": True, "speaker": view})
                 elif path == "/v1/conversations":
                     conv = runtime.conversations.create_conversation(str(body.get("title") or "Percakapan Baru"))
                     self._send_json(conv, status=201)
                 elif path == "/v1/chat/stream":
                     self._handle_chat_stream(body)
+                elif path == "/v1/diagnostics/memory_traces":
+                    speaker_view = runtime.speaker_service.speaker_view()
+                    if not runtime.speaker_service.can_administer:
+                        self._send_json(
+                            {
+                                "restricted": True,
+                                "reason": "Diagnostik trace memori hanya tersedia untuk pemilik perangkat.",
+                                "speaker": speaker_view,
+                                "traces": [],
+                            },
+                            status=403,
+                        )
+                    else:
+                        try:
+                            lim = int(qs.get("limit", ["30"])[0])
+                        except (TypeError, ValueError):
+                            lim = 30
+                        self._send_json(
+                            {
+                                "restricted": False,
+                                "speaker": speaker_view,
+                                "traces": runtime.list_memory_pipeline_traces(limit=lim),
+                                "trace_log_path": str(runtime.memory_trace_log_path),
+                            }
+                        )
                 elif path == "/v1/memory/items":
-                    outcome = runtime.memory_manager.save_candidate(
-                        MemoryCandidate(
-                            category=str(body.get("category") or "profile").strip(),
-                            memory_key=str(body.get("memory_key") or "").strip(),
-                            memory_value=str(body.get("memory_value") or "").strip(),
-                            confidence=1.0,
-                            source_request_id=f"ui-{uuid.uuid4().hex[:8]}",
-                        ),
-                        allow_user_manual_edit=True,
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Memori pribadi tidak dapat ditambah untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
+                    mem_key = str(body.get("memory_key") or "").strip()
+                    mem_val = str(body.get("memory_value") or "").strip()
+                    if not mem_key or not mem_val:
+                        self._send_json(
+                            {"error": "invalid_input", "message": "Kunci dan isi memori wajib diisi."},
+                            status=400,
+                        )
+                        return
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        outcome = runtime.memory_manager.save_candidate(
+                            MemoryCandidate(
+                                category=str(body.get("category") or "profile").strip(),
+                                memory_key=mem_key,
+                                memory_value=mem_val,
+                                detail=str(body.get("detail") or "").strip() or None,
+                                confidence=1.0,
+                                importance=float(body.get("importance") if body.get("importance") is not None else 0.7),
+                                extraction_method="user_manual",
+                                source_request_id=f"ui-{uuid.uuid4().hex[:8]}",
+                            ),
+                            allow_user_manual_edit=True,
+                        )
+                    item_dict = runtime.serialize_memory_item(outcome.memory) if outcome.memory is not None else None
+                    self._send_json(
+                        {
+                            "action": outcome.action,
+                            "reason": outcome.reason_detail,
+                            "memory_id": outcome.memory.memory_id if outcome.memory is not None else None,
+                            "item": item_dict,
+                        },
+                        status=200,
                     )
-                    self._send_json({"action": outcome.action, "reason": outcome.reason_detail})
+                elif path == "/v1/memory/rules":
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Aturan interaksi tidak dapat ditambah untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
+                    trig = str(body.get("trigger_text") or "").strip()
+                    resp = str(body.get("response_text") or "").strip()
+                    if not trig or not resp:
+                        self._send_json(
+                            {"error": "invalid_input", "message": "Pemicu dan respons aturan wajib diisi."},
+                            status=400,
+                        )
+                        return
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        rule = runtime.memory_manager.interaction_rules.save_rule(
+                            trigger_text=trig,
+                            response_text=resp,
+                            enabled=bool(body.get("enabled", True)),
+                            source_provenance="user_manual_ui",
+                            source_request_id=f"ui-rule-{uuid.uuid4().hex[:8]}",
+                        )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "rule": {
+                                "rule_id": rule.rule_id,
+                                "rule_type": rule.rule_type,
+                                "trigger_text": rule.trigger_text,
+                                "response_text": rule.response_text,
+                                "enabled": rule.enabled,
+                                "trigger_count": rule.trigger_count,
+                                "last_triggered_at": rule.last_triggered_at,
+                                "created_at": rule.created_at,
+                            },
+                        },
+                        status=201,
+                    )
+                elif path == "/v1/people":
+                    res = runtime.create_person(body)
+                    self._send_json(res, status=201)
+                elif path.startswith("/v1/people/"):
+                    parts = path.split("/")
+                    if len(parts) == 5 and parts[4] == "aliases":
+                        pid_arg = urllib.parse.unquote(parts[3])
+                        self._send_json(runtime.add_person_alias_entry(pid_arg, body))
+                    elif len(parts) == 5 and parts[4] == "confirm":
+                        pid_arg = urllib.parse.unquote(parts[3])
+                        self._send_json(runtime.confirm_or_correct_person(pid_arg, body))
+                    else:
+                        self._send_json({"error": "not_found", "path": path}, status=404)
                 elif path == "/v1/knowledge/ingest":
                     fpath = str(body.get("file_path") or "").strip()
                     if not fpath or not Path(fpath).is_file():
@@ -1399,6 +2286,12 @@ def create_api_server(
                     self._send_json(dict(outcome.normalized_payload))
                 else:
                     self._send_json({"error": "not_found", "path": path}, status=404)
+            except PermissionError as exc:
+                self._send_json({"error": "forbidden", "message": str(exc)}, status=403)
+            except KeyError as exc:
+                self._send_json({"error": "not_found", "message": str(exc).strip("'")}, status=404)
+            except (ValueError, ProfileError, MemoryPolicyRejectedError) as exc:
+                self._send_json({"error": "bad_request", "message": str(exc)}, status=400)
             except Exception as exc:
                 logger.exception("POST %s failed", path)
                 self._send_json({"error": "internal_error", "message": str(exc)}, status=500)
@@ -1424,14 +2317,87 @@ def create_api_server(
                             model_id=str(body.get("model_id") or runtime.engine.active_model_id),
                         )
                     self._send_json({"ok": True})
+                elif path.startswith("/v1/memory/items/"):
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Memori pribadi tidak dapat diubah untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
+                    mid = urllib.parse.unquote(path.split("/", 4)[4])
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        updated = runtime.memory_manager.update_memory(
+                            mid,
+                            memory_value=body.get("memory_value") if "memory_value" in body else None,
+                            category=body.get("category") if "category" in body else None,
+                            importance=body.get("importance") if "importance" in body else None,
+                            detail=body.get("detail") if "detail" in body else None,
+                            reason=str(body.get("reason") or "Diubah melalui UI CASSANDRA."),
+                        )
+                    self._send_json({"ok": True, "item": runtime.serialize_memory_item(updated)})
+                elif path.startswith("/v1/memory/episodes/"):
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Episode tidak dapat diubah untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
+                    eid = urllib.parse.unquote(path.split("/", 4)[4])
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        ep = runtime.memory_manager.longitudinal.update_episode(
+                            eid,
+                            topic=body.get("topic") if "topic" in body else None,
+                            summary=body.get("summary") if "summary" in body else None,
+                            unresolved_context=body.get("unresolved_context") if "unresolved_context" in body else None,
+                            importance=body.get("importance") if "importance" in body else None,
+                            status=body.get("status") if "status" in body else None,
+                        )
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "episode": {
+                                "episode_id": ep.episode_id,
+                                "topic": ep.topic,
+                                "summary": ep.summary,
+                                "status": ep.status,
+                                "unresolved_context": getattr(ep, "unresolved_context", None),
+                                "importance": getattr(ep, "importance", "normal"),
+                                "updated_at": ep.updated_at,
+                            },
+                        }
+                    )
                 elif path.startswith("/v1/memory/rules/"):
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Aturan tidak dapat diubah untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
                     rid = urllib.parse.unquote(path.split("/", 4)[4])
                     enabled = bool(body.get("enabled", True))
-                    ok = runtime.memory_manager.interaction_rules.set_rule_enabled(rid, enabled)
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        ok = runtime.memory_manager.interaction_rules.set_rule_enabled(rid, enabled)
                     self._send_json({"ok": bool(ok), "rule_id": rid, "enabled": enabled})
+                elif path.startswith("/v1/people/"):
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        pid_arg = urllib.parse.unquote(parts[3])
+                        self._send_json(runtime.update_person_entry(pid_arg, body))
+                    else:
+                        self._send_json({"error": "not_found"}, status=404)
                 else:
                     self._send_json({"error": "not_found"}, status=404)
+            except PermissionError as exc:
+                self._send_json({"error": "forbidden", "message": str(exc)}, status=403)
+            except (KeyError, MemoryStoreError) as exc:
+                self._send_json({"error": "not_found", "message": str(exc).strip("'")}, status=404)
+            except (ValueError, ProfileError, MemoryPolicyRejectedError) as exc:
+                self._send_json({"error": "bad_request", "message": str(exc)}, status=400)
             except Exception as exc:
+                logger.exception("PATCH %s failed", path)
                 self._send_json({"error": "internal_error", "message": str(exc)}, status=500)
 
         def do_DELETE(self) -> None:
@@ -1439,25 +2405,74 @@ def create_api_server(
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(parsed.query)
+            body = self._read_json_body()
             try:
                 if path.startswith("/v1/conversations/"):
                     cid = urllib.parse.unquote(path.split("/", 3)[3])
                     self._send_json({"deleted": runtime.conversations.delete_conversation(cid)})
                 elif path.startswith("/v1/memory/items/"):
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Memori pribadi tidak dapat dihapus untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
                     mid = urllib.parse.unquote(path.split("/", 4)[4])
-                    ok = runtime.memory_manager.delete_memory(mid)
-                    self._send_json({"deleted": bool(ok)})
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        ok = runtime.memory_manager.delete_memory(mid)
+                    self._send_json({"deleted": bool(ok), "memory_id": mid})
+                elif path.startswith("/v1/memory/episodes/"):
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Episode tidak dapat dihapus untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
+                    eid = urllib.parse.unquote(path.split("/", 4)[4])
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        ok = runtime.memory_manager.longitudinal.delete_episode(eid)
+                    self._send_json({"deleted": bool(ok), "episode_id": eid})
                 elif path.startswith("/v1/memory/rules/"):
+                    if not runtime.speaker_service.can_open_personal_data:
+                        self._send_json(
+                            {"error": "forbidden", "message": "Aturan tidak dapat dihapus untuk pembicara saat ini."},
+                            status=403,
+                        )
+                        return
                     rid = urllib.parse.unquote(path.split("/", 4)[4])
-                    ok = runtime.memory_manager.interaction_rules.delete_rule(rid)
-                    self._send_json({"deleted": bool(ok)})
+                    pid, sp = runtime._active_speaker_context()
+                    with runtime.memory_manager.profile_context.bound(pid, sp):
+                        ok = runtime.memory_manager.interaction_rules.delete_rule(rid)
+                    self._send_json({"deleted": bool(ok), "rule_id": rid})
+                elif path.startswith("/v1/people/"):
+                    parts = path.split("/")
+                    if len(parts) == 5 and parts[4] == "aliases":
+                        pid_arg = urllib.parse.unquote(parts[3])
+                        alias_val = str(qs.get("alias", [""])[0] or body.get("alias") or "").strip()
+                        self._send_json(runtime.remove_person_alias_entry(pid_arg, alias_val))
+                    elif len(parts) == 4:
+                        pid_arg = urllib.parse.unquote(parts[3])
+                        mode_val = str(qs.get("mode", [""])[0] or body.get("mode") or "delete").strip().lower()
+                        self._send_json(runtime.delete_person_entry(pid_arg, mode=mode_val))
+                    else:
+                        self._send_json({"error": "not_found"}, status=404)
                 elif path.startswith("/v1/knowledge/documents/"):
                     did = urllib.parse.unquote(path.split("/", 4)[4])
                     ok = runtime.ingestor.delete_document(doc_id=did, profile_id=runtime.owner_profile.profile_id)
                     self._send_json({"deleted": bool(ok)})
                 else:
                     self._send_json({"error": "not_found"}, status=404)
+            except PermissionError as exc:
+                self._send_json({"error": "forbidden", "message": str(exc)}, status=403)
+            except (KeyError, MemoryStoreError) as exc:
+                self._send_json({"error": "not_found", "message": str(exc).strip("'")}, status=404)
+            except (ValueError, ProfileError, MemoryPolicyRejectedError) as exc:
+                self._send_json({"error": "bad_request", "message": str(exc)}, status=400)
             except Exception as exc:
+                logger.exception("DELETE %s failed", path)
                 self._send_json({"error": "internal_error", "message": str(exc)}, status=500)
 
         def _handle_chat_stream(self, body: dict[str, Any]) -> None:
@@ -1472,33 +2487,102 @@ def create_api_server(
                 self._send_json({"error": "empty_message", "message": "Pesan tidak boleh kosong."}, status=400)
                 return
 
+            # P0: Resolve speaker identity & social state BEFORE any retrieval, generation, or storage
+            if user_msg:
+                pre = runtime.speaker_service.before_send(user_msg)
+            else:
+                if runtime.speaker_service.session is None:
+                    runtime.speaker_service.start()
+                assert runtime.speaker_service.session is not None
+                cur_sp = runtime.speaker_service.speaker
+                pre = PreSendDecision(
+                    text="Jelaskan gambar yang dilampirkan.",
+                    session=runtime.speaker_service.session,
+                    speaker=cur_sp,
+                    speaker_key=cur_sp.profile_id,
+                    local_reply=None,
+                )
+
+            speaker_view_now = runtime.speaker_service.speaker_view()
+            user_meta = {
+                "speaker_profile_id": pre.speaker.profile_id,
+                "speaker_name": speaker_view_now.get("name"),
+                "speaker_role": pre.speaker.role.value,
+                "identity_state": pre.speaker.state.value,
+                "evidence": pre.speaker.evidence.value,
+                "is_visitor_message": not pre.speaker.is_owner,
+            }
+
             if use_single_session:
                 sess = runtime.get_current_session()
                 conv_id = sess["session_id"]
-                history = [
-                    {"role": m["role"], "content": m["content"]}
-                    for m in sess["messages"][-16:]
-                    if m.get("role") in ("user", "assistant")
-                ]
                 runtime.append_session_message(
-                    role="user", content=user_msg or "[Lampiran Gambar]", image_paths=image_paths
+                    role="user",
+                    content=user_msg or "[Lampiran Gambar]",
+                    image_paths=image_paths,
+                    meta=user_meta,
                 )
             else:
-                conv_obj = runtime.conversations.get_conversation(conv_id)
-                history = [
-                    {"role": m["role"], "content": m["content"]}
-                    for m in (conv_obj.get("messages", []) if conv_obj else [])[-14:]
-                    if m.get("role") in ("user", "assistant")
-                ]
                 runtime.conversations.append_message(
-                    conv_id, role="user", content=user_msg or "[Lampiran Gambar]", image_paths=image_paths
+                    conv_id,
+                    role="user",
+                    content=user_msg or "[Lampiran Gambar]",
+                    image_paths=image_paths,
+                    meta=user_meta,
                 )
+
+            # Strict per-speaker prompt history isolation: NEVER mix Aris's turns into Cici's prompt or vice-versa
+            isolated_history = runtime.speaker_service.get_isolated_history(pre.speaker, limit=16)
 
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+
+            self._send_sse_event("speaker", speaker_view_now)
+
+            # Deterministic local reply from SpeakerSessionService (identity clarification, consent,
+            # privacy opt-out, visit recall, disputed-turn retraction) — zero extra LLM call!
+            if pre.local_reply is not None:
+                local_text = pre.local_reply
+                words = local_text.split(" ")
+                for idx, w in enumerate(words):
+                    tok = w if idx == len(words) - 1 else (w + " ")
+                    self._send_sse_event("token", {"delta": tok})
+
+                final_speaker_view = runtime.speaker_service.speaker_view()
+                local_meta = {
+                    "is_local_identity_reply": True,
+                    "model_id": runtime.engine.active_model_id,
+                    "speaker_profile_id": pre.speaker.profile_id,
+                    "speaker_name": final_speaker_view.get("name"),
+                    "speaker_role": pre.speaker.role.value,
+                    "identity_state": pre.speaker.state.value,
+                    "evidence": pre.speaker.evidence.value,
+                    "retracted_turn_request_id": pre.retracted_turn_request_id,
+                }
+                if use_single_session:
+                    saved_msg = runtime.append_session_message(
+                        role="assistant", content=local_text, meta=local_meta
+                    )
+                else:
+                    saved_msg = runtime.conversations.append_message(
+                        conv_id, role="assistant", content=local_text, meta=local_meta
+                    )
+                self._send_sse_event("speaker", final_speaker_view)
+                self._send_sse_event(
+                    "done",
+                    {
+                        "session_id": conv_id,
+                        "conversation_id": conv_id,
+                        "message": saved_msg,
+                        "speaker": final_speaker_view,
+                        "memories_saved_total": runtime.session_saved_memories_count,
+                        "runtime": runtime.runtime_status(),
+                    },
+                )
+                return
 
             switched_for_vision = False
             try:
@@ -1525,76 +2609,370 @@ def create_api_server(
                     except Exception:
                         pass
 
-                result = runtime.engine.generate_reply(
-                    user_message=user_msg or "Jelaskan gambar yang dilampirkan.",
-                    history=history,
-                    status_callback=_status_cb,
-                    image_paths=tuple(image_paths),
-                )
-
-                # Stream tokens progressively to the Tauri UI for crisp responsive rendering
-                text = result.response_text or ""
-                words = text.split(" ")
-                for idx, w in enumerate(words):
-                    tok = w if idx == len(words) - 1 else (w + " ")
-                    self._send_sse_event("token", {"delta": tok})
-
-                # Post-turn personal memory extraction, people learning & story linking
+                effective_text = pre.text or "Jelaskan gambar yang dilampirkan."
                 memory_saved_count = 0
                 memory_saved_categories: list[str] = []
-                batch = getattr(result, "precommitted_memory_batch", None)
-                recent_user = [m["content"] for m in history if m["role"] == "user"][-5:]
-                if batch is None:
-                    try:
-                        if result.used_model:
-                            batch = runtime.memory_extractor.process_turn(
-                                user_message=user_msg,
-                                assistant_response=text,
+                memory_operation_status = "NO_CANDIDATE"
+                persisted_memory_ids: list[str] = []
+                persisted_person_ids: list[str] = []
+                persisted_episode_ids: list[str] = []
+                persisted_keys: list[str] = []
+                memory_write_trace: dict[str, Any] = {
+                    "operation_status": "NO_CANDIDATE",
+                    "stages": [],
+                    "candidates_found": 0,
+                    "facts_created": 0,
+                    "facts_updated": 0,
+                    "created_count": 0,
+                    "updated_count": 0,
+                    "people_saved": 0,
+                    "episodes_saved": 0,
+                    "threads_updated": 0,
+                    "sensitive_saved": 0,
+                    "duplicate_count": 0,
+                    "rejected_policy_count": 0,
+                    "rejected_low_confidence_count": 0,
+                    "failed_count": 0,
+                    "persisted_categories": [],
+                    "persisted_memory_ids": [],
+                    "persisted_person_ids": [],
+                    "persisted_keys": [],
+                    "verified_fact_ids": [],
+                    "verified_in_db": False,
+                    "explicit_save_requested": False,
+                    "explicit_consent_recorded": False,
+                    "clarification_needed": False,
+                    "policy_classification": "no_candidate",
+                    "error_type": None,
+                }
+                batch: Any = None
+                recent_user = [m["content"] for m in isolated_history if m["role"] == "user"][-6:]
+                prev_assistant_msg: Optional[str] = None
+                for hist_item in reversed(isolated_history):
+                    if hist_item.get("role") == "assistant" and (hist_item.get("content") or "").strip():
+                        prev_assistant_msg = str(hist_item["content"]).strip()
+                        break
+
+                # P0: Bind thread-local speaker/profile context across retrieval, inference & extraction
+                with runtime.memory_manager.profile_context.bound(
+                    pre.session.profile_id, pre.session.speaker
+                ):
+                    result = runtime.engine.generate_reply(
+                        user_message=effective_text,
+                        history=isolated_history,
+                        status_callback=_status_cb,
+                        may_ask=pre.may_ask,
+                        keep_message=pre.keep_message,
+                        image_paths=tuple(image_paths),
+                    )
+
+                    # Stream tokens progressively to the Tauri UI for crisp responsive rendering
+                    self._send_sse_event("status", {"message": "Menjawab"})
+                    text = result.response_text or ""
+                    words = text.split(" ")
+                    for idx, w in enumerate(words):
+                        tok = w if idx == len(words) - 1 else (w + " ")
+                        self._send_sse_event("token", {"delta": tok})
+
+                    # Post-turn memory extraction ONLY when speaker has an active memory space AND turn is kept
+                    # (never stores memories for guest/unremembered visitors or "jangan bilang Aris" turns)
+                    can_store_turn = bool(
+                        pre.keep_message
+                        and not pre.session.is_guest
+                        and (pre.speaker.is_owner or pre.speaker.is_remembered)
+                    )
+                    batch = getattr(result, "precommitted_memory_batch", None) if can_store_turn else None
+                    if can_store_turn and batch is None:
+                        try:
+                            if result.resolution_source not in ("safety_layer", "interaction_rule"):
+                                batch = runtime.memory_extractor.process_turn(
+                                    user_message=effective_text,
+                                    assistant_response=text,
+                                    previous_assistant_message=prev_assistant_msg,
+                                    source_request_id=result.request_id,
+                                    recent_user_messages=recent_user,
+                                )
+                            else:
+                                runtime.memory_extractor.learn_people(
+                                    user_message=effective_text,
+                                    recent_user_messages=recent_user,
+                                )
+                        except Exception as ex:
+                            logger.warning("Post-turn memory extraction failed (%s): %s", type(ex).__name__, ex)
+                            memory_operation_status = "FAILED"
+                            memory_write_trace["operation_status"] = "FAILED"
+                            memory_write_trace["error_type"] = type(ex).__name__
+                    elif not can_store_turn:
+                        # P0.1: Strictly read-only candidate check (ZERO DB writes!).
+                        # Only emit REJECTED_BY_POLICY when an actual memory/person candidate or
+                        # explicit save request was blocked by guest/privacy policy — never on
+                        # ordinary greetings or questions with candidates_found == 0.
+                        ro_cands_count = 0
+                        ro_explicit_save = False
+                        try:
+                            from continual_learning.memory.memory_extractor import (
+                                detect_explicit_story_save_intent,
+                            )
+
+                            ro_explicit_save = bool(detect_explicit_story_save_intent(effective_text))
+                            ro_cands = runtime.memory_extractor.extract_candidates(
+                                effective_text,
                                 source_request_id=result.request_id,
                                 recent_user_messages=recent_user,
                             )
+                            ro_people = [
+                                n
+                                for n in runtime.memory_extractor.people.read(
+                                    effective_text,
+                                    recent_user_messages=recent_user,
+                                )
+                                if getattr(n, "is_news", False)
+                                or getattr(n, "is_introduced", False)
+                                or bool(getattr(n, "facts", ()))
+                            ]
+                            ro_cands_count = len(ro_cands) + len(ro_people)
+                            if ro_explicit_save and ro_cands_count == 0:
+                                ro_cands_count = 1
+                        except Exception as ro_exc:
+                            logger.debug("Read-only blocked-turn candidate inspection skipped: %s", ro_exc)
+
+                        if ro_cands_count > 0 or (not pre.keep_message and ro_explicit_save):
+                            memory_operation_status = "REJECTED_BY_POLICY"
+                            memory_write_trace["operation_status"] = "REJECTED_BY_POLICY"
+                            memory_write_trace["candidates_found"] = ro_cands_count
+                            memory_write_trace["rejected_policy_count"] = ro_cands_count
+                            memory_write_trace["stages"] = [
+                                "EXTRACTED",
+                                "policy_blocked_speaker_or_privacy",
+                                "REJECTED_BY_POLICY",
+                            ]
                         else:
-                            runtime.memory_extractor.learn_people(
-                                user_message=user_msg,
-                                recent_user_messages=recent_user,
+                            memory_operation_status = "NO_CANDIDATE"
+                            memory_write_trace["operation_status"] = "NO_CANDIDATE"
+                            memory_write_trace["candidates_found"] = 0
+                            memory_write_trace["stages"] = [
+                                "NO_CANDIDATE",
+                                "speaker_memory_inactive",
+                            ]
+
+                    pre_people_learned = int(getattr(result, "people_learned", 0) or 0) if can_store_turn else 0
+                    if batch is not None:
+                        try:
+                            saved_items = tuple(getattr(batch, "saved_items", ()) or ())
+                            updated_items = tuple(getattr(batch, "updated_items", ()) or ())
+                            created_n = len(saved_items)
+                            updated_n = len(updated_items)
+                            people_n = max(int(getattr(batch, "people_saved", 0) or 0), pre_people_learned)
+                            episodes_n = int(getattr(batch, "episodes_saved", 0) or 0)
+                            threads_n = int(getattr(batch, "threads_updated", 0) or 0)
+                            sensitive_n = int(getattr(batch, "sensitive_saved", 0) or 0)
+                            dup_n = int(getattr(batch, "duplicate_count", 0) or 0)
+                            rej_pol_n = int(getattr(batch, "rejected_policy_count", 0) or 0)
+                            rej_conf_n = int(getattr(batch, "rejected_low_confidence_count", 0) or 0)
+                            fail_n = int(getattr(batch, "failed_count", 0) or 0)
+                            cands_n = int(getattr(batch, "candidates_found", 0) or 0)
+                            batch_err = getattr(batch, "error_type", None)
+
+                            for o in (*saved_items, *updated_items):
+                                mem_obj = getattr(o, "memory", None)
+                                if mem_obj is not None:
+                                    if getattr(mem_obj, "memory_id", None):
+                                        persisted_memory_ids.append(str(mem_obj.memory_id))
+                                    if getattr(mem_obj, "memory_key", None):
+                                        persisted_keys.append(str(mem_obj.memory_key))
+                            # Include verified duplicate fact IDs (e.g. retrospective explicit consent confirmation)
+                            verified_item_ids: list[str] = list(getattr(batch, "verified_fact_ids", ()) or ())
+                            for v_item in tuple(getattr(batch, "verified_stored_items", ()) or ()):
+                                v_mem = getattr(v_item, "memory", None)
+                                if v_mem is not None:
+                                    v_mid = str(getattr(v_mem, "memory_id", "") or "")
+                                    v_key = str(getattr(v_mem, "memory_key", "") or "")
+                                    if v_mid and v_mid not in verified_item_ids:
+                                        verified_item_ids.append(v_mid)
+                                    if v_key and v_key not in persisted_keys:
+                                        persisted_keys.append(v_key)
+                            for pid_w in getattr(runtime.memory_extractor.people, "last_written_ids", ()) or ():
+                                if pid_w and str(pid_w) not in persisted_person_ids:
+                                    persisted_person_ids.append(str(pid_w))
+                            ep_id_w = getattr(batch, "explicit_save_episode_id", None)
+                            if ep_id_w:
+                                persisted_episode_ids.append(str(ep_id_w))
+
+                            # Strict separation (M-P0.2 Section 6): structured facts vs episodes vs threads
+                            facts_created_n = created_n + people_n
+                            facts_updated_n = updated_n
+                            memory_saved_count = facts_created_n + facts_updated_n + episodes_n + threads_n + sensitive_n
+                            cats_list = list(getattr(batch, "persisted_categories", ()) or ())
+                            if people_n and "people" not in cats_list:
+                                cats_list.append("people")
+                            memory_saved_categories = sorted(dict.fromkeys(c for c in cats_list if c))
+                            clarification_needed = bool(getattr(batch, "clarification_needed", False))
+                            explicit_save_req = bool(getattr(batch, "explicit_save_requested", False))
+                            explicit_consent_rec = bool(getattr(batch, "explicit_consent_recorded", False))
+                            p_classification = str(getattr(batch, "policy_classification", "no_candidate") or "no_candidate")
+
+                            stages: list[str] = []
+                            if cands_n > 0 or memory_saved_count > 0:
+                                stages.append("EXTRACTED")
+                            if clarification_needed or batch.status == "ambiguous_clarification":
+                                stages.append("AMBIGUOUS_CLARIFICATION_ASKED")
+                                memory_operation_status = "NO_CANDIDATE"
+                            elif fail_n > 0 or batch.status == "error" or batch_err:
+                                memory_operation_status = "FAILED" if memory_saved_count == 0 else "PERSISTED"
+                            elif facts_created_n > 0 or episodes_n > 0 or sensitive_n > 0:
+                                memory_operation_status = "PERSISTED"
+                            elif facts_updated_n > 0 or threads_n > 0:
+                                memory_operation_status = "UPDATED"
+                            elif dup_n > 0:
+                                memory_operation_status = "DUPLICATE"
+                            elif rej_pol_n > 0 or (
+                                batch.status in ("skipped_profile_memory_disabled", "skipped_paused")
+                                and cands_n > 0
+                            ):
+                                memory_operation_status = "REJECTED_BY_POLICY"
+                            elif rej_conf_n > 0:
+                                stages.append("LOW_CONFIDENCE_SKIPPED")
+                                memory_operation_status = "NO_CANDIDATE"
+                            else:
+                                memory_operation_status = "NO_CANDIDATE"
+                            stages.append(memory_operation_status)
+
+                            ids_to_verify_mem = list(dict.fromkeys([*persisted_memory_ids, *verified_item_ids]))
+                            verify_res = (
+                                runtime.verify_persisted_memory_ids(
+                                    profile_id=pre.session.profile_id,
+                                    memory_ids=ids_to_verify_mem,
+                                    person_ids=persisted_person_ids,
+                                    episode_ids=persisted_episode_ids,
+                                )
+                                if (ids_to_verify_mem or persisted_person_ids or persisted_episode_ids)
+                                else {"checked": 0, "found": 0, "verified": False, "missing_ids": []}
                             )
-                    except Exception as ex:
-                        logger.debug("Post-turn memory extraction skipped safely: %s", ex)
+                            missing_set = set(verify_res.get("missing_ids") or ())
+                            verified_fact_ids_final = [
+                                fid for fid in [*ids_to_verify_mem, *persisted_person_ids] if fid not in missing_set
+                            ]
+                            verified_in_db_flag = (
+                                bool(verify_res["verified"])
+                                if verify_res["checked"] > 0
+                                else bool(sensitive_n > 0)
+                            )
 
-                if batch is not None:
-                    try:
-                        saved_outcomes = [
-                            o for o in getattr(batch, "outcomes", ()) or ()
-                            if getattr(o, "action", "") in ("created", "updated", "merged")
-                        ]
-                        ep_count = len(getattr(batch, "saved_episodes", ()) or ())
-                        people_count = len(getattr(batch, "saved_people", ()) or ())
-                        rules_count = len(getattr(batch, "saved_rules", ()) or ())
-                        memory_saved_count = len(saved_outcomes) + ep_count + people_count + rules_count
-                        cats = {
-                            str(getattr(getattr(o, "candidate", None), "category", "") or "memory")
-                            for o in saved_outcomes
+                            memory_write_trace = {
+                                "operation_status": memory_operation_status,
+                                "stages": stages,
+                                "candidates_found": cands_n,
+                                "facts_created": facts_created_n,
+                                "facts_updated": facts_updated_n,
+                                "created_count": created_n,
+                                "updated_count": updated_n,
+                                "people_saved": people_n,
+                                "episodes_saved": episodes_n,
+                                "threads_updated": threads_n,
+                                "sensitive_saved": sensitive_n,
+                                "duplicate_count": dup_n,
+                                "rejected_policy_count": rej_pol_n,
+                                "rejected_low_confidence_count": rej_conf_n,
+                                "failed_count": fail_n,
+                                "persisted_categories": memory_saved_categories,
+                                "persisted_memory_ids": persisted_memory_ids[:16],
+                                "persisted_person_ids": persisted_person_ids[:8],
+                                "persisted_keys": persisted_keys[:16],
+                                "verified_fact_ids": verified_fact_ids_final[:16],
+                                "verified_in_db": verified_in_db_flag,
+                                "verification_checked": int(verify_res["checked"]),
+                                "verification_found": int(verify_res["found"]),
+                                "explicit_save_requested": explicit_save_req,
+                                "explicit_consent_recorded": explicit_consent_rec,
+                                "clarification_needed": clarification_needed,
+                                "policy_classification": p_classification,
+                                "error_type": str(batch_err) if batch_err else None,
+                            }
+                        except Exception as ex:
+                            logger.warning("Memory batch inspection failed (%s): %s", type(ex).__name__, ex)
+                            memory_operation_status = "FAILED"
+                            memory_write_trace["operation_status"] = "FAILED"
+                            memory_write_trace["error_type"] = type(ex).__name__
+                    elif pre_people_learned > 0:
+                        memory_saved_count = pre_people_learned
+                        memory_saved_categories = ["people"]
+                        memory_operation_status = "PERSISTED"
+                        memory_write_trace.update(
+                            {
+                                "operation_status": "PERSISTED",
+                                "stages": ["EXTRACTED", "PERSISTED"],
+                                "candidates_found": pre_people_learned,
+                                "facts_created": pre_people_learned,
+                                "people_saved": pre_people_learned,
+                                "persisted_categories": ["people"],
+                                "verified_in_db": True,
+                            }
+                        )
+
+                    if memory_saved_count > 0:
+                        if pre.speaker.is_owner:
+                            with runtime._session_lock:
+                                runtime.session_saved_memories_count += memory_saved_count
+                                for c in memory_saved_categories:
+                                    if c not in runtime.session_saved_topics:
+                                        runtime.session_saved_topics.append(c)
+                        try:
+                            runtime.memory_extractor.people.connect_stories()
+                        except Exception:
+                            pass
+
+                    # Record privacy-safe combined read/write trace (metadata/IDs/keys/statuses ONLY)
+                    retrieval_trace_payload = (
+                        (result.rag_diagnostics or {}).get("memory_retrieval_trace")
+                        if isinstance(result.rag_diagnostics, dict)
+                        else None
+                    )
+                    runtime.record_memory_pipeline_trace(
+                        {
+                            "timestamp_utc": _utc_now(),
+                            "request_id": result.request_id,
+                            "session_id": conv_id,
+                            "active_profile_id": pre.session.profile_id,
+                            "speaker_role": pre.speaker.role.value,
+                            "identity_state": pre.speaker.state.value,
+                            "retrieval": retrieval_trace_payload,
+                            "write": memory_write_trace,
                         }
-                        if ep_count:
-                            cats.add("story")
-                        if people_count:
-                            cats.add("people")
-                        if rules_count:
-                            cats.add("rule")
-                        memory_saved_categories = sorted(c for c in cats if c)
-                    except Exception:
-                        pass
+                    )
+                    if memory_operation_status in ("PERSISTED", "UPDATED", "DUPLICATE", "REJECTED_BY_POLICY", "FAILED"):
+                        self._send_sse_event(
+                            "memory_write",
+                            {
+                                "request_id": result.request_id,
+                                "status": memory_operation_status,
+                                "saved_count": memory_saved_count,
+                                "facts_created": int(memory_write_trace.get("facts_created", 0)),
+                                "facts_updated": int(memory_write_trace.get("facts_updated", 0)),
+                                "episodes_saved": int(memory_write_trace.get("episodes_saved", 0)),
+                                "threads_updated": int(memory_write_trace.get("threads_updated", 0)),
+                                "sensitive_saved": int(memory_write_trace.get("sensitive_saved", 0)),
+                                "rejected_policy_count": int(memory_write_trace.get("rejected_policy_count", 0)),
+                                "failed_count": int(memory_write_trace.get("failed_count", 0)),
+                                "verified_fact_ids": list(memory_write_trace.get("verified_fact_ids", [])),
+                                "categories": memory_saved_categories,
+                                "verified_in_db": bool(memory_write_trace.get("verified_in_db", False)),
+                                "memories_saved_total": runtime.session_saved_memories_count,
+                            },
+                        )
 
-                if memory_saved_count > 0:
-                    with runtime._session_lock:
-                        runtime.session_saved_memories_count += memory_saved_count
-                        for c in memory_saved_categories:
-                            if c not in runtime.session_saved_topics:
-                                runtime.session_saved_topics.append(c)
-                    try:
-                        runtime.memory_extractor.people.connect_stories()
-                    except Exception:
-                        pass
+                # Finalize speaker turn tracking, visit logging, and optional consent/privacy follow-up
+                followup_text = runtime.speaker_service.after_turn(
+                    session=pre.session,
+                    speaker=pre.speaker,
+                    request_id=result.request_id,
+                    user_text=effective_text,
+                    assistant_text=text,
+                    used_model=bool(result.used_model),
+                    keep_message=pre.keep_message,
+                    memory_batch=batch,
+                    persisted_count=memory_saved_count,
+                )
+                final_speaker_view = runtime.speaker_service.speaker_view()
 
                 meta = {
                     "model_id": result.model_id,
@@ -1608,9 +2986,20 @@ def create_api_server(
                     "rag_citations": list(result.rag_citations),
                     "retrieved_memory_ids": list(result.retrieved_memory_ids),
                     "conversation_level": result.conversation_level,
+                    "response_depth": getattr(result, "response_depth", None),
+                    "deliberate_telemetry": getattr(result, "deliberate_telemetry", None),
                     "switched_for_vision": switched_for_vision,
                     "memory_saved_count": memory_saved_count,
                     "memory_saved_categories": memory_saved_categories,
+                    "memory_operation_status": memory_operation_status,
+                    "memory_verified_in_db": bool(memory_write_trace.get("verified_in_db", False)),
+                    "memory_retrieval_trace": retrieval_trace_payload,
+                    "memory_write_trace": memory_write_trace,
+                    "speaker_profile_id": pre.speaker.profile_id,
+                    "speaker_name": final_speaker_view.get("name"),
+                    "speaker_role": pre.speaker.role.value,
+                    "identity_state": pre.speaker.state.value,
+                    "evidence": pre.speaker.evidence.value,
                 }
                 if use_single_session:
                     saved_msg = runtime.append_session_message(role="assistant", content=text, meta=meta)
@@ -1618,6 +3007,23 @@ def create_api_server(
                     saved_msg = runtime.conversations.append_message(
                         conv_id, role="assistant", content=text, meta=meta
                     )
+
+                followup_msg: Optional[dict[str, Any]] = None
+                if followup_text:
+                    fu_meta = {
+                        "is_followup_prompt": True,
+                        "is_local_identity_reply": True,
+                        "speaker_profile_id": pre.speaker.profile_id,
+                        "speaker_name": final_speaker_view.get("name"),
+                    }
+                    if use_single_session:
+                        followup_msg = runtime.append_session_message(
+                            role="assistant", content=followup_text, meta=fu_meta
+                        )
+                    else:
+                        followup_msg = runtime.conversations.append_message(
+                            conv_id, role="assistant", content=followup_text, meta=fu_meta
+                        )
 
                 # Record telemetry for Resource Monitor
                 if result.rag_used_local_knowledge or result.rag_used_external_web:
@@ -1634,13 +3040,20 @@ def create_api_server(
                     self._send_sse_event("status", {"message": "Kembali ke Gemma Full-VRAM Text..."})
                     runtime.exit_vision_mode()
 
+                self._send_sse_event("speaker", final_speaker_view)
                 self._send_sse_event(
                     "done",
                     {
                         "session_id": conv_id,
                         "conversation_id": conv_id,
                         "message": saved_msg,
+                        "followup_message": followup_msg,
+                        "speaker": final_speaker_view,
                         "memories_saved_total": runtime.session_saved_memories_count,
+                        "memory_operation_status": memory_operation_status,
+                        "memory_write_trace": memory_write_trace,
+                        "memory_retrieval_trace": retrieval_trace_payload,
+                        "deliberate_telemetry": getattr(result, "deliberate_telemetry", None),
                         "runtime": runtime.runtime_status(),
                     },
                 )

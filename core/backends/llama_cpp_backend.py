@@ -740,10 +740,21 @@ class LlamaCppBackend:
         if request.cancel_event is not None and request.cancel_event.is_set():
             raise BackendCancelledError("Permintaan dibatalkan.")
 
+        eff_max_tokens = max(16, int(request.max_new_tokens))
+        srv_budget = getattr(self._manager.config, "reasoning_budget", None)
+        if request.enable_thinking and isinstance(srv_budget, int) and srv_budget > 0:
+            # Reserve explicit visible-answer headroom above server reasoning_budget so Gemma never
+            # exhausts max_tokens inside <|channel>thought and returns an empty visible reply.
+            max_ctx_cap = max(512, int(self._context_length) - 1024)
+            eff_max_tokens = min(
+                max_ctx_cap,
+                max(eff_max_tokens, srv_budget + max(320, int(request.max_new_tokens))),
+            )
+
         payload: dict[str, Any] = {
             "model": self._active_model_id,
             "messages": request.messages,
-            "max_tokens": max(16, int(request.max_new_tokens)),
+            "max_tokens": eff_max_tokens,
             "stream": False,
             "chat_template_kwargs": {
                 "enable_thinking": bool(request.enable_thinking),
@@ -873,10 +884,19 @@ class LlamaCppBackend:
         if request.cancel_event is not None and request.cancel_event.is_set():
             raise BackendCancelledError("Permintaan dibatalkan.")
 
+        eff_max_tokens = max(16, int(request.max_new_tokens))
+        srv_budget = getattr(self._manager.config, "reasoning_budget", None)
+        if request.enable_thinking and isinstance(srv_budget, int) and srv_budget > 0:
+            max_ctx_cap = max(512, int(self._context_length) - 1024)
+            eff_max_tokens = min(
+                max_ctx_cap,
+                max(eff_max_tokens, srv_budget + max(320, int(request.max_new_tokens))),
+            )
+
         payload: dict[str, Any] = {
             "model": self._active_model_id,
             "messages": request.messages,
-            "max_tokens": max(16, int(request.max_new_tokens)),
+            "max_tokens": eff_max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
             "chat_template_kwargs": {
@@ -918,6 +938,45 @@ class LlamaCppBackend:
         usage: dict[str, Any] = {}
         finish_reason = "stop"
         t0 = time.perf_counter()
+        in_hidden_thought = False
+        pending_tag_buf = ""
+
+        def _emit_safe_visible(raw_tok: str) -> None:
+            nonlocal in_hidden_thought, pending_tag_buf
+            if not callable(on_token):
+                return
+            buf = pending_tag_buf + raw_tok
+            pending_tag_buf = ""
+            while buf:
+                if in_hidden_thought:
+                    end_g4 = buf.find("<channel|>")
+                    end_th = buf.lower().find("</think>")
+                    ends = [p for p in ((end_g4, 10), (end_th, 8)) if p[0] >= 0]
+                    if ends:
+                        pos, ln = min(ends, key=lambda x: x[0])
+                        buf = buf[pos + ln :]
+                        in_hidden_thought = False
+                        continue
+                    pending_tag_buf = buf[-12:]
+                    return
+                start_g4 = buf.find("<|channel>thought")
+                start_th = buf.lower().find("<think>")
+                starts = [p for p in ((start_g4, 17), (start_th, 7)) if p[0] >= 0]
+                if starts:
+                    pos, ln = min(starts, key=lambda x: x[0])
+                    if pos > 0:
+                        on_token(buf[:pos])
+                    buf = buf[pos + ln :]
+                    in_hidden_thought = True
+                    continue
+                lt = buf.rfind("<")
+                if lt >= 0 and (len(buf) - lt) < 18:
+                    if lt > 0:
+                        on_token(buf[:lt])
+                    pending_tag_buf = buf[lt:]
+                    return
+                on_token(buf)
+                return
 
         try:
             conn.request(
@@ -965,8 +1024,7 @@ class LlamaCppBackend:
                     if c_tok:
                         tok_str = str(c_tok)
                         content_parts.append(tok_str)
-                        if callable(on_token):
-                            on_token(tok_str)
+                        _emit_safe_visible(tok_str)
                     if r_tok:
                         reasoning_parts.append(str(r_tok))
                     if isinstance(t_toks, list):
@@ -996,6 +1054,11 @@ class LlamaCppBackend:
                 conn.close()
             except Exception:
                 pass
+
+        if pending_tag_buf and not in_hidden_thought and callable(on_token):
+            safe_tail, _ = strip_reasoning_from_content(pending_tag_buf)
+            if safe_tail:
+                on_token(safe_tail)
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         clean_content, extracted_reasoning = strip_reasoning_from_content(
