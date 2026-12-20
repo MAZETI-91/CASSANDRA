@@ -34,6 +34,7 @@ DEFAULT_EXPERIMENTAL_PROFILES_PATH = PROJECT_ROOT / "configs" / "experimental_mo
 DEFAULT_RUNTIME_PREF_PATH = PROJECT_ROOT / "data" / "runtime_model_pref.json"
 
 GEMMA4_FULL_VRAM_MODEL_ID = "gemma4-e4b-q4-k-m-text-fullvram"
+GEMMA4_AUDIO_FULL_VRAM_MODEL_ID = "gemma4-e4b-q4-k-m-audio-fullvram"
 PRODUCTION_QWEN_MODEL_ID = "qwen35-4b-q4-k-m"
 GEMMA4_TEXT_MODEL_ID = "gemma4-e4b-q4-k-m-text"
 GEMMA4_VISION_MODEL_ID = "gemma4-e4b-q4-k-m-vision"
@@ -518,7 +519,7 @@ def _profile_from_dict(raw: dict[str, Any]) -> ModelProfile:
             int(raw["image_max_tokens"]) if raw.get("image_max_tokens") is not None else None
         ),
         strict_mmproj=bool(raw.get("strict_mmproj", False)),
-        audio_enabled=False,  # Audio explicitly disabled in RUNTIME-GEMMA-INTEGRATION-1
+        audio_enabled=bool(raw.get("audio_enabled", False)),
         extra_args=tuple(str(x) for x in (raw.get("extra_args") or ())),
         min_free_ram_mb=float(pre.get("min_free_ram_mb", 3800.0)),
         min_free_vram_mb=float(pre.get("min_free_vram_mb", 3200.0)),
@@ -629,6 +630,82 @@ def default_experimental_profiles() -> tuple[ModelProfile, ...]:
             ),
             notes="Gemma 4 E4B Q4_K_M + mmproj-F16 (Experimental Vision, --lazy-mode on, audio OFF).",
         ),
+    )
+
+
+def build_gemma4_audio_fullvram_profile(primary: Optional[ModelProfile] = None) -> ModelProfile:
+    """Build on-demand Gemma 4 E4B Full-VRAM + CPU-projector Native Audio/Vision profile.
+
+    Preserves the exact verified Full-VRAM D3 GPU tensor layout (0 MiB extra VRAM) while
+    attaching ``mmproj-F16.gguf`` with ``--no-mmproj-offload`` so Gemma 4's native audio
+    encoder handles local Indonesian/English STT (~0.85s) without installing another model.
+    """
+    if primary is not None and primary.expected_architecture == "gemma4" and primary.is_full_vram:
+        return replace(
+            primary,
+            model_id=GEMMA4_AUDIO_FULL_VRAM_MODEL_ID,
+            display_name="Gemma 4 E4B — Full VRAM + Native Audio",
+            modality="multimodal",
+            no_mmproj=False,
+            mmproj_path="models/gguf/gemma4-e4b/mmproj-F16.gguf",
+            mmproj_sha256=GEMMA4_EXPECTED_MMPROJ_SHA256,
+            mmproj_size_bytes=GEMMA4_EXPECTED_MMPROJ_SIZE_BYTES,
+            mmproj_offload=False,
+            image_max_tokens=512,
+            strict_mmproj=True,
+            audio_enabled=True,
+            min_free_ram_mb=1500.0,
+            min_free_vram_mb=5200.0,
+            warn_free_ram_mb=550.0,
+            warn_free_vram_mb=400.0,
+            notes=(
+                "On-demand Gemma 4 E4B Full-VRAM D3 + CPU mmproj-F16 (--no-mmproj-offload): "
+                "native audio STT + vision with ~4.98 GiB VRAM (0 MiB extra VRAM) and ~1.5-1.8 GiB RAM."
+            ),
+        )
+    return ModelProfile(
+        model_id=GEMMA4_AUDIO_FULL_VRAM_MODEL_ID,
+        display_name="Gemma 4 E4B — Full VRAM + Native Audio",
+        short_label="GEMMA 4 E4B",
+        tier="primary",
+        status="experimental",
+        modality="multimodal",
+        base_model="google/gemma-4-E4B-it",
+        base_model_revision="unsloth/gemma-4-E4B-it-GGUF@bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+        runtime_backend="llama.cpp",
+        quantization="Q4_K_M",
+        expected_architecture="gemma4",
+        model_path="models/gguf/gemma4-e4b/gemma-4-E4B-it-Q4_K_M.gguf",
+        model_size_bytes=GEMMA4_EXPECTED_MODEL_SIZE_BYTES,
+        model_sha256=GEMMA4_EXPECTED_MODEL_SHA256,
+        context_length=4096,
+        n_gpu_layers=99,
+        batch_size=256,
+        ubatch_size=128,
+        parallel_slots=1,
+        jinja=True,
+        reasoning_mode="off",
+        reasoning_format=None,
+        spec_type=None,
+        cache_ram_mib=512,
+        flash_attn="auto",
+        lazy_mode="off",
+        load_mode="dio",
+        fit_mode="off",
+        override_tensor=GEMMA4_D3_OVERRIDE_TENSOR,
+        no_webui=True,
+        no_mmproj=False,
+        mmproj_path="models/gguf/gemma4-e4b/mmproj-F16.gguf",
+        mmproj_sha256=GEMMA4_EXPECTED_MMPROJ_SHA256,
+        mmproj_size_bytes=GEMMA4_EXPECTED_MMPROJ_SIZE_BYTES,
+        mmproj_offload=False,
+        image_max_tokens=512,
+        strict_mmproj=True,
+        audio_enabled=True,
+        min_free_ram_mb=1500.0,
+        min_free_vram_mb=5200.0,
+        warn_free_ram_mb=550.0,
+        warn_free_vram_mb=400.0,
     )
 
 
@@ -771,6 +848,12 @@ class ModelProfileCatalog:
                 return p
         return None
 
+    @property
+    def audio_full_vram_profile(self) -> ModelProfile:
+        """On-demand Gemma 4 E4B Full-VRAM D3 + CPU mmproj profile for native local STT."""
+        base = self.get_profile(GEMMA4_FULL_VRAM_MODEL_ID) or self._production
+        return build_gemma4_audio_fullvram_profile(base)
+
     def list_profiles(self) -> list[ModelProfile]:
         """Return ordered profiles: Primary first, then Vision, Fallback, and optional profiles."""
         return list(self._profiles.values())
@@ -778,7 +861,10 @@ class ModelProfileCatalog:
     def get_profile(self, model_id: Optional[str]) -> Optional[ModelProfile]:
         if not model_id:
             return None
-        return self._profiles.get(str(model_id).strip())
+        key = str(model_id).strip()
+        if key == GEMMA4_AUDIO_FULL_VRAM_MODEL_ID:
+            return self.audio_full_vram_profile
+        return self._profiles.get(key)
 
     def resolve_startup_profile(self) -> ModelProfile:
         """Resolve which profile to boot on fresh launch (Primary default unless explicitly remembered)."""

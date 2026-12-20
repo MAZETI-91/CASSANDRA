@@ -9,11 +9,13 @@ import {
   Globe,
   ImagePlus,
   Loader2,
+  Mic,
   PanelRight,
   RefreshCw,
   RotateCcw,
   Send,
   Sparkles,
+  Square,
   X,
 } from "lucide-react";
 import { coreApi, listenChatEvents, pickImageFiles, startChatStream } from "../api";
@@ -25,6 +27,7 @@ import type {
   ProfilesResponse,
   RuntimeStatus,
   SpeakerView,
+  VoiceInputStatus,
 } from "../types";
 
 interface Props {
@@ -36,6 +39,7 @@ interface Props {
   onRefreshRuntime: () => Promise<void>;
   onMemoryMutated?: () => void;
   compact?: boolean;
+  wakeVoiceTriggerId?: number;
 }
 
 export function ChatView({
@@ -47,6 +51,7 @@ export function ChatView({
   onRefreshRuntime,
   onMemoryMutated,
   compact = false,
+  wakeVoiceTriggerId = 0,
 }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [memoriesSavedTotal, setMemoriesSavedTotal] = useState(0);
@@ -61,6 +66,16 @@ export function ChatView({
   const [streamText, setStreamText] = useState("");
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [voiceStatus, setVoiceStatus] = useState<VoiceInputStatus | null>(runtime?.voice_input ?? null);
+  const [autoSendVoice, setAutoSendVoice] = useState<boolean>(
+    () => localStorage.getItem("cassandra_voice_auto_send") !== "false",
+  );
+  const [voiceAutoStop, setVoiceAutoStop] = useState<boolean>(
+    () => localStorage.getItem("cassandra_voice_auto_stop") !== "false",
+  );
+  const handledVoiceJobId = useRef<string>(runtime?.voice_input?.last_result?.job_id ?? "");
+  const handledWakeTriggerId = useRef<number>(wakeVoiceTriggerId);
 
   const [profilesData, setProfilesData] = useState<ProfilesResponse | null>(null);
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -211,9 +226,9 @@ export function ChatView({
     }
   };
 
-  const handleSend = async () => {
-    const trimmed = input.trim();
-    if ((!trimmed && attachedImages.length === 0) || streaming) return;
+  const sendUserMessage = async (rawText: string, images: string[] = []) => {
+    const trimmed = rawText.trim();
+    if ((!trimmed && images.length === 0) || streaming) return;
     setErrorBanner(null);
     setSessionNotice(null);
 
@@ -221,11 +236,11 @@ export function ChatView({
       message_id: `tmp-${Date.now()}`,
       role: "user",
       content: trimmed || "[Lampiran Gambar]",
-      image_paths: [...attachedImages],
+      image_paths: [...images],
       meta: {},
       created_at: new Date().toISOString(),
     };
-    const imgsToSend = [...attachedImages];
+    const imgsToSend = [...images];
 
     setMessages((prev) => [...prev, optimisticUser]);
     setInput("");
@@ -247,6 +262,109 @@ export function ChatView({
       setLiveStatus(null);
     }
   };
+
+  const handleSend = async () => {
+    await sendUserMessage(input, attachedImages);
+  };
+
+  const handleStartVoiceInput = async (modeOverride?: "auto_vad" | "manual") => {
+    if (streaming || voiceStatus?.recording || voiceStatus?.transcribing) return;
+    const chosenMode = modeOverride ?? (voiceAutoStop ? "auto_vad" : "manual");
+    setErrorBanner(null);
+    setSessionNotice(null);
+    try {
+      const res = await coreApi.voiceInputStart({
+        mode: chosenMode,
+        silence_timeout_s: 2.4,
+        no_speech_timeout_s: 10.0,
+        max_duration_s: 180.0,
+        language_hint: "id",
+      });
+      setVoiceStatus(res.voice_input);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopVoiceInput = async () => {
+    try {
+      const res = await coreApi.voiceInputStop(false);
+      setVoiceStatus(res.voice_input);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelVoiceInput = async () => {
+    try {
+      const res = await coreApi.voiceInputCancel();
+      setVoiceStatus(res.voice_input);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  // Persist Auto-Send & Auto-Stop Voice preferences
+  useEffect(() => {
+    localStorage.setItem("cassandra_voice_auto_send", autoSendVoice ? "true" : "false");
+  }, [autoSendVoice]);
+
+  useEffect(() => {
+    localStorage.setItem("cassandra_voice_auto_stop", voiceAutoStop ? "true" : "false");
+  }, [voiceAutoStop]);
+
+  // Hands-free trigger from Wake Word detection
+  useEffect(() => {
+    if (wakeVoiceTriggerId > handledWakeTriggerId.current) {
+      handledWakeTriggerId.current = wakeVoiceTriggerId;
+      handleStartVoiceInput("auto_vad");
+    }
+  }, [wakeVoiceTriggerId]);
+
+  // Fast 250 ms polling while RECORDING or TRANSCRIBING so live audio level, VAD & transcript stay snappy
+  useEffect(() => {
+    if (!voiceStatus?.recording && !voiceStatus?.transcribing) return;
+    let alive = true;
+    const tick = async () => {
+      try {
+        const st = await coreApi.voiceInputStatus();
+        if (!alive) return;
+        setVoiceStatus(st);
+        if (st.state === "ERROR" && st.last_error) {
+          setErrorBanner(st.last_error);
+        }
+        const res = st.last_result;
+        if (!st.recording && !st.transcribing && res && res.job_id && res.job_id !== handledVoiceJobId.current) {
+          handledVoiceJobId.current = res.job_id;
+          await onRefreshRuntime();
+          if (res.error) {
+            setErrorBanner(res.error);
+          } else if (res.transcript.trim()) {
+            const clean = res.transcript.trim();
+            setSessionNotice(
+              `Gemma Audio STT (${(res.transcribe_ms / 1000).toFixed(2)} dtk): "${clean.slice(0, 72)}${clean.length > 72 ? "…" : ""}"`,
+            );
+            if (autoSendVoice) {
+              sendUserMessage(clean, attachedImages);
+            } else {
+              setInput((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
+            }
+          } else if (res.stop_reason === "no_speech") {
+            setSessionNotice("Tidak ada suara yang terdeteksi.");
+          } else {
+            setSessionNotice("Suara terlalu pelan atau tidak terdengar ucapan yang jelas.");
+          }
+        }
+      } catch {
+        /* retry next tick */
+      }
+    };
+    const tid = window.setInterval(tick, 250);
+    return () => {
+      alive = false;
+      window.clearInterval(tid);
+    };
+  }, [voiceStatus?.recording, voiceStatus?.transcribing, autoSendVoice, attachedImages, onRefreshRuntime]);
 
   const handleSwitchProfile = async (profile: ModelProfileItem) => {
     setSwitcherOpen(false);
@@ -753,14 +871,120 @@ export function ChatView({
               </div>
             )}
 
+            {(voiceStatus?.recording || voiceStatus?.transcribing) && (
+              <div
+                className={`mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs ${
+                  voiceStatus.recording
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-200"
+                    : "border-brand-500/40 bg-brand-500/10 text-brand-700 dark:text-brand-200"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {voiceStatus.recording ? (
+                    <span className="relative flex h-2.5 w-2.5 shrink-0">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-rose-500 opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-rose-500" />
+                    </span>
+                  ) : (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-brand-500" />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-medium truncate">
+                      {voiceStatus.recording
+                        ? voiceStatus.speech_detected
+                          ? `Merekam suara (${voiceStatus.elapsed_s.toFixed(1)}s) · Suara terdeteksi`
+                          : `Mendengarkan (${voiceStatus.elapsed_s.toFixed(1)}s)... silakan bicara`
+                        : voiceStatus.status_message || "Gemma 4 E4B sedang mentranskripsi suara..."}
+                    </div>
+                    {voiceStatus.recording && (
+                      <div className="mt-1 h-1.5 w-36 overflow-hidden rounded-full bg-rose-500/20">
+                        <div
+                          className="h-full rounded-full bg-rose-500 transition-all duration-100"
+                          style={{ width: `${Math.max(8, Math.round(voiceStatus.audio_level * 100))}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <label
+                    title="Jika OFF (Manual), rekaman tidak berhenti otomatis saat kamu jeda mikir (maks 3 menit)."
+                    className="inline-flex items-center gap-1 text-[11px] cursor-pointer select-none opacity-90"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={voiceAutoStop}
+                      onChange={(e) => setVoiceAutoStop(e.target.checked)}
+                      className="rounded border-slate-400"
+                    />
+                    Auto-stop VAD
+                  </label>
+                  <label className="inline-flex items-center gap-1 text-[11px] cursor-pointer select-none opacity-90">
+                    <input
+                      type="checkbox"
+                      checked={autoSendVoice}
+                      onChange={(e) => setAutoSendVoice(e.target.checked)}
+                      className="rounded border-slate-400"
+                    />
+                    Auto-kirim
+                  </label>
+                  {voiceStatus.recording && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleStopVoiceInput}
+                        className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500 transition"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        Selesai
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCancelVoiceInput}
+                        className="rounded-lg border border-rose-500/30 px-2 py-1 text-[11px] hover:bg-rose-500/15 transition"
+                      >
+                        Batal
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="flex items-end gap-2">
               <button
                 onClick={handleAttachImages}
-                disabled={streaming}
+                disabled={streaming || voiceStatus?.recording || voiceStatus?.transcribing}
                 title="Lampirkan gambar (otomatis beralih ke Vision)"
                 className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-brand-500 hover:text-brand-500 disabled:opacity-50 transition"
               >
                 <ImagePlus className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => (voiceStatus?.recording ? handleStopVoiceInput() : handleStartVoiceInput())}
+                disabled={streaming || voiceStatus?.transcribing}
+                title={
+                  voiceStatus?.recording
+                    ? "Klik untuk selesai merekam & transkripsi dengan Gemma 4 Audio"
+                    : "Input suara lokal via Gemma 4 E4B Native Audio (hingga 3 menit, Ctrl+Shift+V untuk Hands-Free Bubble)"
+                }
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
+                  voiceStatus?.recording
+                    ? "border-rose-500 bg-rose-500 text-white shadow-sm animate-pulse hover:bg-rose-600"
+                    : voiceStatus?.transcribing
+                      ? "border-brand-500/60 bg-brand-500/15 text-brand-500"
+                      : "border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-emerald-500 hover:text-emerald-500"
+                }`}
+              >
+                {voiceStatus?.transcribing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : voiceStatus?.recording ? (
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                ) : (
+                  <Mic className="h-4 w-4" />
+                )}
               </button>
 
               <textarea
@@ -773,7 +997,11 @@ export function ChatView({
                   }
                 }}
                 rows={1}
-                placeholder="Cerita atau tanya sesuatu ke CASSANDRA..."
+                placeholder={
+                  voiceStatus?.recording
+                    ? "Sedang mendengarkan suara..."
+                    : "Cerita atau tanya sesuatu ke CASSANDRA..."
+                }
                 disabled={streaming}
                 className="flex-1 resize-none rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-brand-500 focus:outline-none max-h-36"
               />

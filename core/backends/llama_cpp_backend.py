@@ -711,7 +711,7 @@ class LlamaCppBackend:
             "tier": prof.tier if prof is not None else "production",
             "modality": prof.modality if prof is not None else ("vision" if vision_on else "text"),
             "vision_enabled": vision_on,
-            "audio_enabled": False,
+            "audio_enabled": bool(prof.audio_enabled) if prof is not None else False,
             "status_badge": status_badge,
             "runtime_backend": self.backend_name,
             "runtime_version": self.runtime_version,
@@ -1105,3 +1105,108 @@ class LlamaCppBackend:
             thinking_disabled=not bool(request.enable_thinking),
             timings=dict(timings),
         )
+
+    def supports_native_audio(self) -> bool:
+        """Return True if the active loaded llama-server supports Gemma 4 native ``input_audio``."""
+        prof = self._active_profile
+        cfg = self._manager.config
+        arch = str(getattr(cfg, "expected_architecture", "") or "").lower()
+        has_mmproj = bool(not getattr(cfg, "no_mmproj", True) and getattr(cfg, "mmproj_path", None))
+        is_gemma4 = ("gemma4" in arch) or (prof is not None and "gemma4" in (prof.expected_architecture or "").lower())
+        return bool(self.is_loaded and is_gemma4 and has_mmproj)
+
+    def transcribe_audio_wav(
+        self,
+        wav_bytes: bytes,
+        *,
+        language_hint: str = "id",
+        timeout_s: float = 45.0,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        """Transcribe 16 kHz mono WAV bytes directly via Gemma 4 E4B native ``input_audio`` (100% local RAM)."""
+        import base64
+
+        if not wav_bytes:
+            return {
+                "text": "",
+                "transcribe_ms": 0.0,
+                "prompt_ms": 0.0,
+                "tokens_per_second": None,
+                "model_id": self._active_model_id,
+            }
+        if not self.supports_native_audio():
+            raise BackendError(
+                "Model aktif saat ini tidak memuat multimodal audio projector Gemma 4 (`mmproj-F16.gguf`)."
+            )
+
+        b64_wav = base64.b64encode(wav_bytes).decode("ascii")
+        if language_hint.lower().startswith("en"):
+            prompt_text = (
+                "Transcribe verbatim what is spoken in this audio without commentary, without answering, "
+                "and without wrapping quotes. If there is only silence or unintelligible noise, reply exactly: [SILENCE]"
+            )
+        else:
+            prompt_text = (
+                "Transkripsikan persis apa yang diucapkan pada audio ini (Bahasa Indonesia atau campuran "
+                "Indonesia-Inggris) tanpa komentar, tanpa menjawab isi ucapannya, dan tanpa tanda kutip. "
+                "Jika hanya hening atau tidak ada ucapan yang jelas, balas tepat: [SILENCE]"
+            )
+
+        payload: dict[str, Any] = {
+            "model": self._manager.config.model_alias or self._active_model_id,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt_text},
+                        {"type": "input_audio", "input_audio": {"data": b64_wav, "format": "wav"}},
+                    ],
+                }
+            ],
+            "max_tokens": 220,
+            "temperature": 0.05,
+            "top_p": 0.9,
+            "stream": False,
+        }
+
+        t0 = time.perf_counter()
+        status_code, data = self._http_post(
+            self._manager.config.host,
+            self._manager.config.port,
+            "/v1/chat/completions",
+            payload,
+            max(10.0, float(timeout_s)),
+            cancel_event,
+        )
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if status_code >= 400:
+            err_msg = (data.get("error") or {}).get("message") if isinstance(data.get("error"), dict) else data.get("error")
+            raise BackendError(f"Gemma native audio STT gagal (HTTP {status_code}): {err_msg or data}")
+
+        choices = data.get("choices") or []
+        raw_content = ""
+        raw_reasoning = None
+        if choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            raw_content = str(msg.get("content") or "")
+            raw_reasoning = msg.get("reasoning_content")
+        clean_text, _ = strip_reasoning_from_content(raw_content, raw_reasoning)
+        clean_text = PromptManager.strip_residual_think_tags(clean_text).strip()
+        # Strip accidental surrounding quotation marks if the model added them
+        if len(clean_text) >= 2 and clean_text[0] in ('"', "'", "“") and clean_text[-1] in ('"', "'", "”"):
+            clean_text = clean_text[1:-1].strip()
+        if clean_text.upper() in ("[SILENCE]", "SILENCE", "[HENNING]", "[HENING]", "(SILENCE)", "(HENING)"):
+            clean_text = ""
+
+        timings = data.get("timings") if isinstance(data.get("timings"), dict) else {}
+        return {
+            "text": clean_text,
+            "transcribe_ms": wall_ms,
+            "prompt_ms": round(float(timings.get("prompt_ms") or 0.0), 2),
+            "tokens_per_second": (
+                round(float(timings["predicted_per_second"]), 2)
+                if timings.get("predicted_per_second") is not None
+                else None
+            ),
+            "model_id": self._active_model_id,
+        }

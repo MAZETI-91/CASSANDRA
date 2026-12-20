@@ -74,6 +74,7 @@ from core.inference import InferenceEngine, InferenceError
 from core.model_loader import ModelLoader
 from core.model_monitor import ModelMonitor
 from core.model_profiles import (
+    GEMMA4_AUDIO_FULL_VRAM_MODEL_ID,
     ModelProfileCatalog,
     check_profile_artifacts,
     evaluate_profile_preflight,
@@ -92,6 +93,14 @@ from rag.exa_security import ExaApiKeyVault
 from rag.exa_tools import ExaTurnBudget, build_exa_tool_definitions
 from rag.multimodal_ingestor import MultimodalKnowledgeIngestor
 from rag.vector_store import RagIndexStore
+from voice import (
+    AudioCaptureError,
+    VoiceInputService,
+    WakeWordConfig,
+    WakeWordEvent,
+    WakeWordModelError,
+    WakeWordService,
+)
 
 logger = logging.getLogger("cassandra.local_api")
 
@@ -532,10 +541,66 @@ class CassandraCoreRuntime:
         self.memory_turn_traces: deque[dict[str, Any]] = deque(maxlen=100)
         self.memory_trace_log_path: Path = self.db_path.parent / "logs" / "memory_pipeline_traces.jsonl"
 
+        # Voice V0.1: Isolated local CPU-only openWakeWord subsystem (Default OFF unless explicitly opted-in)
+        raw_ww_cfg = (self.config.get("voice") or {}).get("wake_word") if isinstance(self.config, dict) else None
+        wake_cfg = WakeWordConfig.from_dict(raw_ww_cfg if isinstance(raw_ww_cfg, dict) else {})
+        if skip_preload:
+            # Never auto-open OS microphone during isolated test/headless runtimes
+            wake_cfg.enabled = False
+        self.wake_word_service = WakeWordService(
+            config=wake_cfg,
+            models_dir=self.project_root / "models" / "voice" / "openwakeword",
+            custom_models_dir=self.project_root / "models" / "voice" / "custom",
+            on_config_persist=self._persist_wake_word_config,
+            on_wake_callback=self._on_wake_word_detected,
+        )
+        self.voice_input_service = VoiceInputService(
+            transcribe_fn=self._transcribe_voice_wav,
+            wake_word_service=self.wake_word_service,
+            gemma_audio_ready_fn=self.llama_backend.supports_native_audio,
+            models_dir=self.project_root / "models" / "voice" / "openwakeword",
+        )
+
         if not skip_preload:
             self.start_async_startup()
         else:
             self._ensure_session_greeting()
+
+    def _persist_wake_word_config(self, cfg: WakeWordConfig) -> None:
+        self.config.setdefault("voice", {})["wake_word"] = cfg.to_persisted_dict()
+        if self._persist_app_config_allowed:
+            self.persist_app_config()
+
+    def _on_wake_word_detected(self, ev: WakeWordEvent) -> None:
+        """Record metadata-only wake event (ZERO raw audio, NEVER elevates speaker identity/auth)."""
+        self.process_registry.record_event(
+            "wake_word_detected",
+            f"model={ev.model_id} phrase={ev.active_phrase} score={ev.score:.2f} placeholder={ev.is_placeholder_model}",
+        )
+
+    def _transcribe_voice_wav(self, wav_bytes: bytes, language_hint: str = "id") -> dict[str, Any]:
+        """Transcribe recorded in-memory 16 kHz mono WAV via Gemma 4 E4B native audio (ZERO extra STT model).
+
+        If the active runtime is Full-VRAM Text (``--no-mmproj``), automatically loads the on-demand
+        Gemma 4 E4B Full-VRAM + CPU-projector Native Audio profile (``--no-mmproj-offload``, ~0 MiB extra VRAM)
+        once per session, then transcribes locally in RAM without writing audio to disk.
+        """
+        auto_switched = False
+        with self._op_lock:
+            if not self.llama_backend.supports_native_audio():
+                sw = self.switch_profile(GEMMA4_AUDIO_FULL_VRAM_MODEL_ID, remember=False)
+                if not sw.get("success") or not self.llama_backend.supports_native_audio():
+                    raise RuntimeError(
+                        str(sw.get("error") or sw.get("message") or "Gagal memuat Gemma 4 Native Audio.")
+                    )
+                auto_switched = True
+            res = self.llama_backend.transcribe_audio_wav(wav_bytes, language_hint=language_hint)
+            res["auto_switched_audio_profile"] = auto_switched
+            self.process_registry.record_event(
+                "voice_stt_completed",
+                f"model={res.get('model_id')} ms={res.get('transcribe_ms')} auto_switched={auto_switched}",
+            )
+            return res
 
     def _reclaim_orphan_llama_servers(self) -> int:
         """Clean up orphaned CASSANDRA llama-server.exe processes left by an abnormal prior exit."""
@@ -750,7 +815,7 @@ class CassandraCoreRuntime:
             "modality": prof.modality if prof else "text",
             "is_loaded": bool(rt.get("is_loaded", False)),
             "vision_enabled": bool(rt.get("vision_enabled", False)),
-            "audio_enabled": False,
+            "audio_enabled": bool(rt.get("audio_enabled", False)),
             "residency_mode": residency,
             "status_badge": rt.get("status_badge") or "",
             "runtime_backend": rt.get("runtime_backend", "llama.cpp"),
@@ -780,6 +845,8 @@ class CassandraCoreRuntime:
             },
             "rust_memory_backend": self._rust_diag,
             "speaker": self.speaker_service.speaker_view(),
+            "wake_word": self.wake_word_service.get_status().to_dict(),
+            "voice_input": self.voice_input_service.get_status(),
             "process_registry": self.process_registry.snapshot(),
         }
 
@@ -1749,6 +1816,14 @@ class CassandraCoreRuntime:
             except Exception as exc:
                 logger.warning("End-of-session consolidation warning: %s", exc)
             try:
+                self.voice_input_service.release()
+            except Exception:
+                pass
+            try:
+                self.wake_word_service.release()
+            except Exception:
+                pass
+            try:
                 self.speaker_service.shutdown()
             except Exception:
                 pass
@@ -2015,6 +2090,23 @@ def create_api_server(
                             "max_results": runtime.exa_provider.config.max_results,
                         }
                     )
+                elif path == "/v1/voice/wake-word/status":
+                    self._send_json(runtime.wake_word_service.get_status().to_dict())
+                elif path == "/v1/voice/input/status":
+                    self._send_json(runtime.voice_input_service.get_status())
+                elif path == "/v1/voice/wake-word/devices":
+                    self._send_json(
+                        {"devices": [d.to_dict() for d in runtime.wake_word_service.list_devices()]}
+                    )
+                elif path == "/v1/voice/wake-word/events":
+                    if qs.get("stream", ["0"])[0] in ("1", "true", "yes"):
+                        self._handle_wake_word_events_stream()
+                    else:
+                        try:
+                            lim = int(qs.get("limit", ["20"])[0])
+                        except (TypeError, ValueError):
+                            lim = 20
+                        self._send_json({"events": runtime.wake_word_service.recent_events(limit=lim)})
                 elif path == "/v1/settings":
                     remembered, rem_id = runtime.profile_catalog.read_remembered_selection()
                     self._send_json(
@@ -2271,6 +2363,89 @@ def create_api_server(
                             "ask_every_time": bool(runtime.exa_provider.config.ask_every_time),
                         }
                     )
+                elif path == "/v1/voice/input/start":
+                    try:
+                        st = runtime.voice_input_service.start_recording(
+                            mode=str(body.get("mode") or "auto_vad"),
+                            silence_timeout_s=float(body.get("silence_timeout_s", 2.2)),
+                            no_speech_timeout_s=float(body.get("no_speech_timeout_s", 300.0)),
+                            max_duration_s=float(body.get("max_duration_s", 180.0)),
+                            language_hint=str(body.get("language_hint") or "id"),
+                            device_index=(
+                                int(body["device_index"])
+                                if body.get("device_index") is not None
+                                else None
+                            ),
+                            device_name=(
+                                str(body["device_name"])
+                                if body.get("device_name") is not None
+                                else None
+                            ),
+                        )
+                        self._send_json({"ok": True, "voice_input": st})
+                    except (AudioCaptureError, Exception) as exc:
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "error": "voice_input_start_failed",
+                                "message": str(exc),
+                                "voice_input": runtime.voice_input_service.get_status(),
+                            },
+                            status=503,
+                        )
+                elif path == "/v1/voice/input/stop":
+                    st = runtime.voice_input_service.stop_recording(
+                        wait=bool(body.get("wait", False)),
+                        wait_timeout_s=float(body.get("wait_timeout_s", 60.0)),
+                    )
+                    self._send_json({"ok": True, "voice_input": st})
+                elif path == "/v1/voice/input/cancel":
+                    st = runtime.voice_input_service.cancel_recording()
+                    self._send_json({"ok": True, "voice_input": st})
+                elif path == "/v1/voice/wake-word/enable":
+                    try:
+                        runtime.wake_word_service.start()
+                        self._send_json(
+                            {"ok": True, "wake_word": runtime.wake_word_service.get_status().to_dict()}
+                        )
+                    except (AudioCaptureError, WakeWordModelError, Exception) as exc:
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "error": "wake_word_start_failed",
+                                "message": str(exc),
+                                "wake_word": runtime.wake_word_service.get_status().to_dict(),
+                            },
+                            status=503,
+                        )
+                elif path == "/v1/voice/wake-word/disable":
+                    runtime.wake_word_service.stop()
+                    self._send_json(
+                        {"ok": True, "wake_word": runtime.wake_word_service.get_status().to_dict()}
+                    )
+                elif path == "/v1/voice/wake-word/mute":
+                    muted_val = bool(body.get("muted", True))
+                    if muted_val:
+                        runtime.wake_word_service.mute()
+                        self._send_json(
+                            {"ok": True, "wake_word": runtime.wake_word_service.get_status().to_dict()}
+                        )
+                    else:
+                        try:
+                            runtime.wake_word_service.unmute()
+                            self._send_json(
+                                {"ok": True, "wake_word": runtime.wake_word_service.get_status().to_dict()}
+                            )
+                        except (AudioCaptureError, WakeWordModelError, Exception) as exc:
+                            self._send_json(
+                                {
+                                    "ok": False,
+                                    "error": "wake_word_unmute_failed",
+                                    "message": str(exc),
+                                    "wake_word": runtime.wake_word_service.get_status().to_dict(),
+                                },
+                                status=503,
+                            )
                 elif path == "/v1/research/search":
                     q = str(body.get("query") or "").strip()
                     p_terms, d_terms = runtime.rag_orchestrator._collect_private_terms()
@@ -2381,6 +2556,42 @@ def create_api_server(
                     with runtime.memory_manager.profile_context.bound(pid, sp):
                         ok = runtime.memory_manager.interaction_rules.set_rule_enabled(rid, enabled)
                     self._send_json({"ok": bool(ok), "rule_id": rid, "enabled": enabled})
+                elif path == "/v1/voice/wake-word/config":
+                    try:
+                        status_obj = runtime.wake_word_service.update_config(
+                            enabled=bool(body["enabled"]) if "enabled" in body else None,
+                            muted=bool(body["muted"]) if "muted" in body else None,
+                            threshold=float(body["threshold"]) if "threshold" in body else None,
+                            vad_threshold=float(body["vad_threshold"]) if "vad_threshold" in body else None,
+                            cooldown_seconds=float(body["cooldown_seconds"]) if "cooldown_seconds" in body else None,
+                            device_index=(
+                                int(body["device_index"])
+                                if "device_index" in body and body["device_index"] is not None
+                                else None
+                            ),
+                            device_name=(
+                                str(body["device_name"])
+                                if "device_name" in body and body["device_name"] is not None
+                                else None
+                            ),
+                            use_default_device=bool(
+                                ("device_index" in body and body["device_index"] is None)
+                                or body.get("use_default_device", False)
+                            ),
+                            model_id=str(body["model_id"]) if "model_id" in body and body["model_id"] else None,
+                            patience_frames=int(body["patience_frames"]) if "patience_frames" in body else None,
+                        )
+                        self._send_json({"ok": True, "wake_word": status_obj.to_dict()})
+                    except (AudioCaptureError, WakeWordModelError, Exception) as exc:
+                        self._send_json(
+                            {
+                                "ok": False,
+                                "error": "wake_word_config_failed",
+                                "message": str(exc),
+                                "wake_word": runtime.wake_word_service.get_status().to_dict(),
+                            },
+                            status=503,
+                        )
                 elif path.startswith("/v1/people/"):
                     parts = path.split("/")
                     if len(parts) == 4:
@@ -2474,6 +2685,31 @@ def create_api_server(
             except Exception as exc:
                 logger.exception("DELETE %s failed", path)
                 self._send_json({"error": "internal_error", "message": str(exc)}, status=500)
+
+        def _handle_wake_word_events_stream(self) -> None:
+            """Stream metadata-only WakeWordEvents over authenticated loopback SSE."""
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            sub_q = runtime.wake_word_service.subscribe()
+            try:
+                self._send_sse_event("status", runtime.wake_word_service.get_status().to_dict())
+                while not runtime._shutdown_requested.is_set():
+                    try:
+                        ev = sub_q.get(timeout=5.0)
+                        self._send_sse_event(ev.event_type, ev.to_dict())
+                    except Exception:
+                        try:
+                            self.wfile.write(b": heartbeat\n\n")
+                            self.wfile.flush()
+                        except Exception:
+                            break
+            except Exception:
+                pass
+            finally:
+                runtime.wake_word_service.unsubscribe(sub_q)
 
         def _handle_chat_stream(self, body: dict[str, Any]) -> None:
             user_msg = str(body.get("message") or "").strip()

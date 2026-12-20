@@ -117,6 +117,78 @@ mod win_job {
     }
 }
 
+#[cfg(windows)]
+mod win_hotkey {
+    use std::ffi::c_void;
+    use tauri::Emitter;
+
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_SHIFT: u32 = 0x0004;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_V: u32 = 0x56;
+    const WM_HOTKEY: u32 = 0x0312;
+    const HANDSFREE_HOTKEY_ID: i32 = 1;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    extern "system" {
+        fn RegisterHotKey(h_wnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(h_wnd: *mut c_void, id: i32) -> i32;
+        fn GetMessageW(lp_msg: *mut Msg, h_wnd: *mut c_void, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    }
+
+    /// Spawn a lightweight Win32 message thread listening globally for Ctrl+Shift+V.
+    pub fn spawn_handsfree_hotkey_listener(app_handle: tauri::AppHandle) {
+        std::thread::spawn(move || unsafe {
+            let ok = RegisterHotKey(
+                std::ptr::null_mut(),
+                HANDSFREE_HOTKEY_ID,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                VK_V,
+            );
+            if ok == 0 {
+                // Retry without MOD_NOREPEAT on older configurations if needed
+                let ok2 = RegisterHotKey(
+                    std::ptr::null_mut(),
+                    HANDSFREE_HOTKEY_ID,
+                    MOD_CONTROL | MOD_SHIFT,
+                    VK_V,
+                );
+                if ok2 == 0 {
+                    return;
+                }
+            }
+            let mut msg = Msg::default();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_HOTKEY && msg.w_param == (HANDSFREE_HOTKEY_ID as usize) {
+                    let _ = app_handle.emit(
+                        "cassandra://handsfree-shortcut",
+                        serde_json::json!({ "shortcut": "Ctrl+Shift+V" }),
+                    );
+                }
+            }
+            let _ = UnregisterHotKey(std::ptr::null_mut(), HANDSFREE_HOTKEY_ID);
+        });
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LauncherConfig {
     project_root: String,
@@ -532,7 +604,12 @@ async fn api_request(
         other => return Err(format!("HTTP method tidak didukung: {other}")),
     };
 
-    let timeout_secs = if path.contains("/switch") || path.contains("/vision") || path.contains("/ingest") || path.contains("/research/") {
+    let timeout_secs = if path.contains("/switch")
+        || path.contains("/vision")
+        || path.contains("/ingest")
+        || path.contains("/research/")
+        || path.contains("/voice/input")
+    {
         180
     } else {
         30
@@ -628,7 +705,7 @@ async fn chat_stream(
 
 #[derive(Debug, Clone, Serialize)]
 struct WindowUiState {
-    mode: String, // bubble | panel | workspace
+    mode: String, // bubble | bubble_chat | panel | workspace
     pinned: bool,
 }
 
@@ -690,7 +767,7 @@ fn set_window_mode(
     mode: String,
 ) -> Result<WindowUiState, String> {
     let target = match mode.as_str() {
-        "bubble" | "panel" | "workspace" => mode,
+        "bubble" | "bubble_chat" | "panel" | "workspace" => mode,
         other => return Err(format!("Mode jendela tidak dikenal: {other}")),
     };
 
@@ -700,11 +777,19 @@ fn set_window_mode(
         .ok()
         .map(|p| (p.x as f64 / sf, p.y as f64 / sf));
 
+    const BUBBLE_CHAT_W: f64 = 420.0;
+    const BUBBLE_CHAT_H: f64 = 264.0;
+
     let (prev_mode, saved_bubble, mut pinned) = {
         let mut g = layout.inner.lock().unwrap();
         if g.mode == "bubble" {
             if let Some(pos) = cur_pos_logical {
                 g.last_bubble_pos = Some(pos);
+            }
+        } else if g.mode == "bubble_chat" {
+            if let Some((cx, cy)) = cur_pos_logical {
+                // Keep orb anchor aligned to the right edge of the bubble_chat overlay
+                g.last_bubble_pos = Some((cx + BUBBLE_CHAT_W - 88.0, cy));
             }
         }
         (g.mode.clone(), g.last_bubble_pos, g.pinned)
@@ -736,6 +821,20 @@ fn set_window_mode(
                 let _ = window.set_position(Position::Logical(LogicalPosition::new(bx, by)));
             } else {
                 let _ = position_bubble_bottom_right(&window);
+            }
+        }
+        "bubble_chat" => {
+            pinned = true;
+            let _ = window.set_resizable(false);
+            let _ = window.set_min_size(Some(Size::Logical(LogicalSize::new(320.0, 140.0))));
+            let _ = window.set_size(Size::Logical(LogicalSize::new(BUBBLE_CHAT_W, BUBBLE_CHAT_H)));
+            let _ = window.set_always_on_top(true);
+            if let Some((mx, my, mw, mh)) = mon_bounds {
+                let (anchor_x, anchor_y) = saved_bubble.unwrap_or((mx + mw - 112.0, my + mh - 156.0));
+                let target_x = (anchor_x + 88.0 - BUBBLE_CHAT_W)
+                    .clamp(mx + 12.0, (mx + mw - BUBBLE_CHAT_W - 12.0).max(mx + 12.0));
+                let target_y = anchor_y.clamp(my + 12.0, (my + mh - BUBBLE_CHAT_H - 52.0).max(my + 12.0));
+                let _ = window.set_position(Position::Logical(LogicalPosition::new(target_x, target_y)));
             }
         }
         "panel" => {
@@ -844,6 +943,8 @@ pub fn run() {
                     }
                 }
             }
+            #[cfg(windows)]
+            win_hotkey::spawn_handsfree_hotkey_listener(app.handle().clone());
             spawn_core_backend(bridge_for_setup.clone(), app.handle().clone());
             Ok(())
         })

@@ -147,8 +147,17 @@ def main() -> int:
     results: dict[str, dict[str, str]] = {}
 
     if target in ("all", "desktop"):
+        exe_src = PROJECT_ROOT / "apps" / "desktop-tauri" / "src-tauri" / "target" / "release" / "cassandra-desktop.exe"
+        dist_js = sorted((PROJECT_ROOT / "apps" / "desktop-tauri" / "dist" / "assets").glob("index-*.js"))
+        if dist_js and exe_src.is_file():
+            exe_bytes = exe_src.read_bytes()
+            if dist_js[-1].name.encode("utf-8") not in exe_bytes:
+                raise RuntimeError(
+                    f"Refusing to package {exe_src.name}: embedded dist asset '{dist_js[-1].name}' not found. "
+                    "Build with `cargo build --release --features custom-protocol` (or `npm run tauri build`)."
+                )
         results["desktop"] = install_app(
-            exe_src=PROJECT_ROOT / "apps" / "desktop-tauri" / "src-tauri" / "target" / "release" / "cassandra-desktop.exe",
+            exe_src=exe_src,
             icon_src=PROJECT_ROOT / "apps" / "desktop-tauri" / "src-tauri" / "icons" / "icon.ico",
             install_dir=local_app / "CASSANDRA",
             exe_name="CASSANDRA.exe",

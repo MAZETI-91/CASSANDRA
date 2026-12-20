@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  AudioInputDevice,
   CompanionSession,
   CoreBridgeStatus,
   EpisodeItem,
@@ -17,6 +18,9 @@ import type {
   ResearchStatus,
   RuntimeStatus,
   SpeakerView,
+  VoiceInputStatus,
+  WakeWordEvent,
+  WakeWordStatus,
   WindowMode,
   WindowUiState,
 } from "./types";
@@ -233,6 +237,44 @@ export const coreApi = {
   getSettings: () => api<AppSettings>("GET", "/v1/settings"),
   patchSettings: (payload: Partial<{ auto_memory_enabled: boolean; adaptive_greeting_enabled: boolean; remember_model_selection: boolean; model_id: string }>) =>
     api<{ ok: boolean }>("PATCH", "/v1/settings", payload),
+
+  // Voice V0.1: Isolated Wake Word controls (engine-agnostic API)
+  wakeWordStatus: () => api<WakeWordStatus>("GET", "/v1/voice/wake-word/status"),
+  wakeWordDevices: () => api<{ devices: AudioInputDevice[] }>("GET", "/v1/voice/wake-word/devices"),
+  wakeWordEvents: (limit = 20) =>
+    api<{ events: WakeWordEvent[] }>("GET", `/v1/voice/wake-word/events?limit=${encodeURIComponent(String(limit))}`),
+  wakeWordEnable: () => api<{ ok: boolean; wake_word: WakeWordStatus }>("POST", "/v1/voice/wake-word/enable", {}),
+  wakeWordDisable: () => api<{ ok: boolean; wake_word: WakeWordStatus }>("POST", "/v1/voice/wake-word/disable", {}),
+  wakeWordMute: (muted: boolean) =>
+    api<{ ok: boolean; wake_word: WakeWordStatus }>("POST", "/v1/voice/wake-word/mute", { muted }),
+  wakeWordUpdateConfig: (
+    payload: Partial<{
+      enabled: boolean;
+      muted: boolean;
+      threshold: number;
+      vad_threshold: number;
+      cooldown_seconds: number;
+      device_index: number | null;
+      device_name: string | null;
+      use_default_device: boolean;
+      patience_frames: number;
+    }>,
+  ) => api<{ ok: boolean; wake_word: WakeWordStatus }>("PATCH", "/v1/voice/wake-word/config", payload),
+
+  // Voice Input: Local mic capture + Silero VAD endpointing + Gemma 4 native audio STT
+  voiceInputStatus: () => api<VoiceInputStatus>("GET", "/v1/voice/input/status"),
+  voiceInputStart: (
+    payload: Partial<{
+      mode: "auto_vad" | "manual";
+      silence_timeout_s: number;
+      no_speech_timeout_s: number;
+      max_duration_s: number;
+      language_hint: string;
+    }> = {},
+  ) => api<{ ok: boolean; voice_input: VoiceInputStatus }>("POST", "/v1/voice/input/start", payload),
+  voiceInputStop: (wait = false) =>
+    api<{ ok: boolean; voice_input: VoiceInputStatus }>("POST", "/v1/voice/input/stop", { wait }),
+  voiceInputCancel: () => api<{ ok: boolean; voice_input: VoiceInputStatus }>("POST", "/v1/voice/input/cancel", {}),
 };
 
 export interface ChatStreamPayload {
@@ -249,6 +291,10 @@ export interface ChatStreamEvent {
 
 export async function listenChatEvents(cb: (ev: ChatStreamEvent) => void): Promise<UnlistenFn> {
   return listen<ChatStreamEvent>("cassandra://chat-event", (event) => cb(event.payload));
+}
+
+export async function listenHandsFreeShortcut(cb: () => void): Promise<UnlistenFn> {
+  return listen("cassandra://handsfree-shortcut", () => cb());
 }
 
 export async function startChatStream(payload: ChatStreamPayload): Promise<void> {

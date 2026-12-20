@@ -1,6 +1,8 @@
 import {
   CircleDot,
   Maximize2,
+  Mic,
+  MicOff,
   Minimize2,
   Minus,
   Pin,
@@ -18,10 +20,16 @@ interface Props {
   runtime: RuntimeStatus | null;
   onSetMode: (mode: WindowMode) => void;
   onTogglePin: () => void;
+  onToggleMicMute?: () => void;
 }
 
-export function TitleBar({ mode, pinned, bridge, runtime, onSetMode, onTogglePin }: Props) {
+export function TitleBar({ mode, pinned, bridge, runtime, onSetMode, onTogglePin, onToggleMicMute }: Props) {
   const isReady = Boolean(bridge?.connected && runtime?.startup.status === "ready");
+  const ww = runtime?.wake_word;
+  const micActive = Boolean(ww?.microphone_active);
+  const micMuted = Boolean(ww?.muted);
+  const wakeDetected = ww?.state === "WAKE_DETECTED";
+  const showMicControl = Boolean(ww && (ww.enabled || micActive || micMuted || ww.state === "ERROR"));
   const badgeText = !isReady
     ? "Memuat..."
     : runtime?.vision_enabled
@@ -59,6 +67,33 @@ export function TitleBar({ mode, pinned, bridge, runtime, onSetMode, onTogglePin
         <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${badgeClass}`}>
           {badgeText}
         </span>
+        {showMicControl && (
+          <button
+            type="button"
+            onClick={onToggleMicMute}
+            title={
+              micActive
+                ? `Mikrofon Wake Word AKTIF (${ww?.state}) — klik untuk Mute segera`
+                : micMuted
+                  ? "Mikrofon dibisukan — klik untuk aktifkan kembali"
+                  : `Wake Word: ${ww?.state ?? "DISABLED"}`
+            }
+            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-semibold transition ${
+              wakeDetected
+                ? "bg-amber-500/20 text-amber-500 animate-pulse"
+                : micActive
+                  ? "bg-emerald-500/15 text-emerald-500 hover:bg-rose-500/15 hover:text-rose-500"
+                  : ww?.state === "ERROR"
+                    ? "bg-rose-500/15 text-rose-500"
+                    : "bg-slate-200 dark:bg-slate-800 text-slate-500 hover:text-emerald-500"
+            }`}
+          >
+            {micActive ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
+            <span>
+              {wakeDetected ? "Wake!" : micActive ? "Mic ON" : micMuted ? "Muted" : ww?.state ?? "OFF"}
+            </span>
+          </button>
+        )}
       </div>
 
       <div className="flex items-center gap-1">

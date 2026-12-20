@@ -38,6 +38,7 @@ models/base/*
 models/adapters/*
 !models/adapters/.gitkeep
 models/gguf/
+models/voice/
 
 # Managed local runtime binaries (never commit executables)
 tools/llama.cpp/
@@ -51,6 +52,8 @@ data/runtime_model_pref.json
 data/runtime_pids.json
 data/monitor_logs/
 data/logs/
+data/voice_training/
+asset/wakeword_train/
 data/knowledge/*
 !data/knowledge/.gitkeep
 experiments/embeddinggemma2/.venv_eg2/

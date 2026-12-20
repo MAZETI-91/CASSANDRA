@@ -86,6 +86,135 @@ export interface RuntimeStatus {
     self_check_passed: boolean;
   };
   speaker?: SpeakerView;
+  wake_word?: WakeWordStatus;
+  voice_input?: VoiceInputStatus;
+}
+
+export type VoiceInputState = "IDLE" | "RECORDING" | "TRANSCRIBING" | "ERROR";
+
+export interface VoiceInputResult {
+  job_id: string;
+  transcript: string;
+  duration_s: number;
+  transcribe_ms: number;
+  prompt_ms: number;
+  tokens_per_second: number | null;
+  model_id: string;
+  auto_switched_audio_profile: boolean;
+  stop_reason: string;
+  chunks_count?: number;
+  completed_at_utc: string;
+  error: string | null;
+}
+
+export interface VoiceInputStatus {
+  state: VoiceInputState;
+  recording: boolean;
+  transcribing: boolean;
+  job_id: string | null;
+  mode: string;
+  elapsed_s: number;
+  remaining_standby_s?: number;
+  audio_level: number;
+  speech_detected: boolean;
+  silence_ms: number;
+  vad_active: boolean;
+  device_name: string | null;
+  status_message: string;
+  last_error: string | null;
+  gemma_audio_ready: boolean;
+  last_result: VoiceInputResult | null;
+}
+
+export type WakeWordState =
+  | "DISABLED"
+  | "INITIALIZING"
+  | "STANDBY"
+  | "WAKE_DETECTED"
+  | "COOLDOWN"
+  | "ERROR";
+
+export interface AudioInputDevice {
+  index: number;
+  name: string;
+  hostapi: string;
+  max_input_channels: number;
+  default_samplerate: number;
+  is_default: boolean;
+}
+
+export interface WakeWordEvent {
+  event_id: string;
+  event_type: string;
+  timestamp_utc: string;
+  state: WakeWordState;
+  model_id: string;
+  active_phrase: string;
+  target_phrase: string;
+  is_placeholder_model: boolean;
+  score: number;
+  threshold: number;
+  vad_threshold: number;
+  vad_enabled: boolean;
+  detection_latency_ms: number;
+  pre_roll_ms: number;
+  handoff_status: string;
+  grants_identity_or_auth: boolean;
+  message: string;
+}
+
+export interface WakeWordMetrics {
+  init_time_ms: number;
+  avg_frame_infer_ms: number;
+  avg_vad_infer_ms: number;
+  avg_capture_latency_ms: number;
+  last_detection_latency_ms: number;
+  last_score: number;
+  last_vad_score: number | null;
+  frames_processed: number;
+  dropped_frames: number;
+  overflow_count: number;
+  pre_roll_buffer_bytes: number;
+  worker_rss_mb: number;
+  onnx_delta_ram_mb: number;
+  dedicated_vram_delta_mb: number;
+  execution_provider: string;
+  vad_enabled: boolean;
+  vad_execution_provider: string | null;
+}
+
+export interface WakeWordStatus {
+  state: WakeWordState;
+  enabled: boolean;
+  muted: boolean;
+  microphone_active: boolean;
+  device_index: number | null;
+  device_name: string | null;
+  native_samplerate: number | null;
+  target_samplerate: number;
+  frame_samples: number;
+  threshold: number;
+  vad_threshold: number;
+  vad_enabled: boolean;
+  vad_model_available: boolean;
+  vad_role_note: string;
+  cooldown_seconds: number;
+  model_id: string;
+  active_phrase: string;
+  target_phrase: string;
+  is_placeholder_model: boolean;
+  custom_model_validated: boolean;
+  model_license: string;
+  last_error: string | null;
+  wake_count: number;
+  last_wake_event: WakeWordEvent | null;
+  metrics: WakeWordMetrics;
+  privacy_guarantees: {
+    on_device_only: boolean;
+    raw_audio_persisted_to_disk: boolean;
+    audio_uploaded: boolean;
+    grants_speaker_authentication: boolean;
+  };
 }
 
 export interface ProfilePreflight {
@@ -489,7 +618,7 @@ export interface AppSettings {
 
 export type NavSection = "chat" | "memory" | "people" | "knowledge" | "research" | "settings";
 
-export type WindowMode = "bubble" | "panel" | "workspace";
+export type WindowMode = "bubble" | "bubble_chat" | "panel" | "workspace";
 
 export interface WindowUiState {
   mode: WindowMode;

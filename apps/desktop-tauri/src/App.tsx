@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   Brain,
   Globe,
   MessageSquare,
+  Mic,
   Moon,
   Settings,
   Sun,
   Users,
 } from "lucide-react";
-import { coreApi, getCoreStatus, windowApi } from "./api";
+import { coreApi, getCoreStatus, listenChatEvents, listenHandsFreeShortcut, startChatStream, windowApi } from "./api";
 import { ChatView } from "./components/ChatView";
-import { FloatingBubble } from "./components/FloatingBubble";
+import { FloatingBubble, type BubbleHandsFreeState } from "./components/FloatingBubble";
 import { KnowledgeView } from "./components/KnowledgeView";
 import { MemoryView } from "./components/MemoryView";
 import { PeopleView } from "./components/PeopleView";
@@ -43,7 +44,32 @@ export default function App() {
   const [confirmingOwner, setConfirmingOwner] = useState(false);
   const [dismissedOverlay, setDismissedOverlay] = useState(false);
   const [memoryRevision, setMemoryRevision] = useState(0);
+  const [wakeBanner, setWakeBanner] = useState<string | null>(null);
+  const [wakeVoiceTriggerId, setWakeVoiceTriggerId] = useState<number>(0);
+  const [bubbleHandsFree, setBubbleHandsFree] = useState<BubbleHandsFreeState>({
+    voiceStatus: null,
+    replyText: "",
+    streaming: false,
+    error: null,
+  });
+  const wakeBaselineReady = useRef<boolean>(false);
+  const lastSeenWakeEventId = useRef<string>("");
+  const wakeBannerTimer = useRef<number | null>(null);
+  const handledBubbleVoiceJobId = useRef<string>("");
+  const bubbleStreamingRef = useRef<boolean>(false);
+  const windowModeRef = useRef<WindowMode>("bubble");
+  const handsFreeUntilRef = useRef<number>(0);
+  const rearmTimerRef = useRef<number | null>(null);
+  const HANDSFREE_VAD_WINDOW_MS = 5 * 60 * 1000; // 5 minutes continuous Silero VAD standby
   const bumpMemoryRevision = useCallback(() => setMemoryRevision((r) => r + 1), []);
+
+  useEffect(() => {
+    windowModeRef.current = windowMode;
+  }, [windowMode]);
+
+  useEffect(() => {
+    bubbleStreamingRef.current = bubbleHandsFree.streaming;
+  }, [bubbleHandsFree.streaming]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -106,7 +132,7 @@ export default function App() {
     };
 
     poll();
-    const timer = window.setInterval(poll, 1200);
+    const timer = window.setInterval(poll, 700);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -132,6 +158,356 @@ export default function App() {
     }
   }, [pinned]);
 
+  const handleToggleMicMute = useCallback(async () => {
+    const ww = runtime?.wake_word;
+    if (!ww) return;
+    try {
+      if (!ww.enabled && !ww.microphone_active) {
+        await coreApi.wakeWordEnable();
+      } else {
+        const nextMuted = ww.microphone_active ? true : !ww.muted;
+        await coreApi.wakeWordMute(nextMuted);
+      }
+      await refreshRuntime();
+    } catch {
+      /* reflected in next runtime poll */
+    }
+  }, [runtime?.wake_word, refreshRuntime]);
+
+  const startBubbleVoiceCapture = useCallback(
+    async (refreshWindow = true) => {
+      if (rearmTimerRef.current !== null) {
+        window.clearTimeout(rearmTimerRef.current);
+        rearmTimerRef.current = null;
+      }
+      if (refreshWindow) {
+        handsFreeUntilRef.current = Date.now() + HANDSFREE_VAD_WINDOW_MS;
+      }
+      const remainingSec = Math.max(
+        5,
+        Math.min(300, Math.ceil((handsFreeUntilRef.current - Date.now()) / 1000)),
+      );
+      if (handsFreeUntilRef.current <= Date.now()) {
+        handsFreeUntilRef.current = 0;
+        return;
+      }
+      setBubbleHandsFree((prev) => ({
+        ...prev,
+        error: null,
+      }));
+      try {
+        const res = await coreApi.voiceInputStart({
+          mode: "auto_vad",
+          silence_timeout_s: 2.2,
+          no_speech_timeout_s: remainingSec,
+          max_duration_s: 180.0,
+          language_hint: "id",
+        });
+        setBubbleHandsFree((prev) => ({
+          ...prev,
+          voiceStatus: res.voice_input,
+          error: null,
+        }));
+      } catch (err) {
+        handsFreeUntilRef.current = 0;
+        setBubbleHandsFree((prev) => ({
+          ...prev,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        if (windowModeRef.current === "bubble") {
+          await handleSetMode("bubble_chat");
+        }
+      }
+    },
+    [handleSetMode],
+  );
+
+  const stopBubbleVoiceCapture = useCallback(async () => {
+    try {
+      const res = await coreApi.voiceInputStop(false);
+      setBubbleHandsFree((prev) => ({ ...prev, voiceStatus: res.voice_input }));
+    } catch (err) {
+      setBubbleHandsFree((prev) => ({
+        ...prev,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }, []);
+
+  const stopContinuousHandsFree = useCallback(async () => {
+    handsFreeUntilRef.current = 0;
+    if (rearmTimerRef.current !== null) {
+      window.clearTimeout(rearmTimerRef.current);
+      rearmTimerRef.current = null;
+    }
+    try {
+      const res = await coreApi.voiceInputCancel();
+      setBubbleHandsFree((prev) => ({ ...prev, voiceStatus: res.voice_input, error: null }));
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const scheduleContinuousVadRearm = useCallback(() => {
+    if (rearmTimerRef.current !== null) {
+      window.clearTimeout(rearmTimerRef.current);
+      rearmTimerRef.current = null;
+    }
+    if (handsFreeUntilRef.current <= Date.now()) {
+      handsFreeUntilRef.current = 0;
+      return;
+    }
+    rearmTimerRef.current = window.setTimeout(() => {
+      rearmTimerRef.current = null;
+      if (
+        handsFreeUntilRef.current > Date.now() &&
+        (windowModeRef.current === "bubble" || windowModeRef.current === "bubble_chat") &&
+        !bubbleStreamingRef.current
+      ) {
+        startBubbleVoiceCapture(false);
+      }
+    }, 350);
+  }, [startBubbleVoiceCapture]);
+
+  const triggerHandsFreeBubbleMode = useCallback(async () => {
+    // Ctrl+Shift+V: Toggle 5-minute continuous Silero VAD Hands-Free Bubble mode!
+    // - From panel/workspace -> enter compact bubble + start 5-min continuous VAD.
+    // - While actively speaking -> stop & send immediately (keeps 5-min session active for next turn).
+    // - While silently waiting in 5-min VAD standby -> turn OFF continuous VAD & release mic cleanly.
+    // - While idle in bubble -> start 5-min continuous Silero VAD immediately (no "Hey Jarvis" needed!).
+    if (windowModeRef.current !== "bubble" && windowModeRef.current !== "bubble_chat") {
+      await handleSetMode("bubble");
+      await startBubbleVoiceCapture(true);
+      await refreshRuntime();
+      return;
+    }
+    try {
+      const st = await coreApi.voiceInputStatus();
+      if (st.recording && st.speech_detected) {
+        await stopBubbleVoiceCapture();
+        return;
+      }
+      if (st.recording && !st.speech_detected) {
+        await stopContinuousHandsFree();
+        await refreshRuntime();
+        return;
+      }
+      if (st.transcribing || bubbleStreamingRef.current) {
+        return;
+      }
+    } catch {
+      /* continue */
+    }
+    if (handsFreeUntilRef.current > Date.now()) {
+      await stopContinuousHandsFree();
+      await refreshRuntime();
+      return;
+    }
+    await startBubbleVoiceCapture(true);
+    await refreshRuntime();
+  }, [handleSetMode, startBubbleVoiceCapture, stopBubbleVoiceCapture, stopContinuousHandsFree, refreshRuntime]);
+
+  // Listen to global Windows Ctrl+Shift+V hotkey from Rust AND in-window keydown fallback
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    listenHandsFreeShortcut(() => {
+      triggerHandsFreeBubbleMode();
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "v") {
+        e.preventDefault();
+        triggerHandsFreeBubbleMode();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      if (unlisten) unlisten();
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [triggerHandsFreeBubbleMode]);
+
+  // Listen to SSE chat tokens when streaming directly inside the Hands-Free Speech Bubble
+  useEffect(() => {
+    if (windowMode !== "bubble" && windowMode !== "bubble_chat") return;
+    let unlisten: (() => void) | null = null;
+    listenChatEvents((ev) => {
+      if (!bubbleStreamingRef.current) return;
+      if (ev.event === "token") {
+        const delta = String(ev.data.delta || "");
+        if (delta) {
+          if (windowModeRef.current === "bubble") {
+            handleSetMode("bubble_chat");
+          }
+          setBubbleHandsFree((prev) => ({
+            ...prev,
+            replyText: prev.replyText + delta,
+          }));
+        }
+      } else if (ev.event === "speaker" && ev.data.speaker) {
+        setSpeaker(ev.data.speaker as SpeakerView);
+      } else if (ev.event === "memory_write") {
+        bumpMemoryRevision();
+      } else if (ev.event === "done") {
+        const msgObj = ev.data.message as { content?: string } | undefined;
+        const finalTxt = msgObj?.content ? String(msgObj.content) : "";
+        if (finalTxt && windowModeRef.current === "bubble") {
+          handleSetMode("bubble_chat");
+        }
+        setBubbleHandsFree((prev) => ({
+          ...prev,
+          replyText: finalTxt || prev.replyText,
+          streaming: false,
+        }));
+        refreshRuntime();
+        // Automatically re-arm continuous 5-min Silero VAD for seamless follow-up turns!
+        scheduleContinuousVadRearm();
+      } else if (ev.event === "error") {
+        if (windowModeRef.current === "bubble") {
+          handleSetMode("bubble_chat");
+        }
+        setBubbleHandsFree((prev) => ({
+          ...prev,
+          streaming: false,
+          error: String(ev.data.message || "Gagal menghasilkan jawaban."),
+        }));
+        scheduleContinuousVadRearm();
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [windowMode, handleSetMode, bumpMemoryRevision, refreshRuntime, scheduleContinuousVadRearm]);
+
+  // Fast 250ms polling while Hands-Free Orb/Bubble is RECORDING or TRANSCRIBING -> opens speech bubble with ONLY CASSANDRA's response!
+  useEffect(() => {
+    if (windowMode !== "bubble" && windowMode !== "bubble_chat") return;
+    const vs = bubbleHandsFree.voiceStatus;
+    if (!vs?.recording && !vs?.transcribing) return;
+    let alive = true;
+    const tick = async () => {
+      try {
+        const st = await coreApi.voiceInputStatus();
+        if (!alive) return;
+        setBubbleHandsFree((prev) => ({
+          ...prev,
+          voiceStatus: st,
+          error: st.state === "ERROR" && st.last_error ? st.last_error : prev.error,
+        }));
+        if (st.state === "ERROR" && st.last_error && windowModeRef.current === "bubble") {
+          await handleSetMode("bubble_chat");
+        }
+        const res = st.last_result;
+        if (!st.recording && !st.transcribing && res && res.job_id && res.job_id !== handledBubbleVoiceJobId.current) {
+          handledBubbleVoiceJobId.current = res.job_id;
+          await refreshRuntime();
+          if (res.error) {
+            setBubbleHandsFree((prev) => ({ ...prev, replyText: "", error: res.error }));
+            if (windowModeRef.current === "bubble") {
+              await handleSetMode("bubble_chat");
+            }
+            scheduleContinuousVadRearm();
+          } else if (res.transcript.trim()) {
+            const clean = res.transcript.trim();
+            // Refresh the 5-minute continuous VAD idle window on every actual spoken turn
+            if (handsFreeUntilRef.current > 0) {
+              handsFreeUntilRef.current = Date.now() + HANDSFREE_VAD_WINDOW_MS;
+            }
+            setBubbleHandsFree((prev) => ({
+              ...prev,
+              replyText: "",
+              streaming: true,
+              error: null,
+            }));
+            // Pop open the clean speech bubble (shows subtle "..." until first CASSANDRA token arrives)
+            if (windowModeRef.current === "bubble") {
+              await handleSetMode("bubble_chat");
+            }
+            try {
+              await startChatStream({
+                message: clean,
+                image_paths: [],
+                auto_vision_switch: false,
+                return_to_primary_after_vision: false,
+              });
+            } catch (err) {
+              setBubbleHandsFree((prev) => ({
+                ...prev,
+                streaming: false,
+                error: err instanceof Error ? err.message : String(err),
+              }));
+              scheduleContinuousVadRearm();
+            }
+          } else if (res.stop_reason === "no_speech") {
+            // 5-minute standby window naturally expired -> stay quiet & mic released
+            handsFreeUntilRef.current = 0;
+          } else {
+            // Brief non-speech noise -> keep listening within remaining 5-min VAD window
+            scheduleContinuousVadRearm();
+          }
+        }
+      } catch {
+        /* retry next tick */
+      }
+    };
+    const tid = window.setInterval(tick, 250);
+    return () => {
+      alive = false;
+      window.clearInterval(tid);
+    };
+  }, [windowMode, bubbleHandsFree.voiceStatus?.recording, bubbleHandsFree.voiceStatus?.transcribing, handleSetMode, refreshRuntime, scheduleContinuousVadRearm]);
+
+  // React immediately when backend emits a new WAKE_DETECTED event (never elevates identity/auth)
+  useEffect(() => {
+    const ww = runtime?.wake_word;
+    if (!ww) return;
+    const ev = ww.last_wake_event;
+    if (!wakeBaselineReady.current) {
+      wakeBaselineReady.current = true;
+      lastSeenWakeEventId.current = ev?.event_id ?? "";
+      return;
+    }
+    if (ev && ev.event_id && ev.event_id !== lastSeenWakeEventId.current) {
+      lastSeenWakeEventId.current = ev.event_id;
+      if (windowMode === "bubble" || windowMode === "bubble_chat") {
+        // Wake word once opens a full 5-minute continuous Silero VAD window (no need to repeat wake word!)
+        startBubbleVoiceCapture(true);
+      } else {
+        setWakeBanner(
+          `Wake phrase terdeteksi ("${ev.active_phrase}", skor ${ev.score.toFixed(2)}) — mendengarkan input suara untuk Gemma 4 Audio...`,
+        );
+        setSection("chat");
+        setWakeVoiceTriggerId((n) => n + 1);
+        if (wakeBannerTimer.current !== null) {
+          window.clearTimeout(wakeBannerTimer.current);
+        }
+        wakeBannerTimer.current = window.setTimeout(() => {
+          setWakeBanner(null);
+          wakeBannerTimer.current = null;
+        }, 4500);
+      }
+    }
+  }, [runtime?.wake_word, windowMode, startBubbleVoiceCapture]);
+
+  useEffect(() => {
+    return () => {
+      if (wakeBannerTimer.current !== null) {
+        window.clearTimeout(wakeBannerTimer.current);
+      }
+      if (rearmTimerRef.current !== null) {
+        window.clearTimeout(rearmTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleSelectNav = useCallback(
     async (id: NavSection) => {
       setSection(id);
@@ -155,13 +531,25 @@ export default function App() {
     }
   };
 
-  // Mode 1: Transparent Floating Bubble (startup default!)
-  if (windowMode === "bubble") {
+  // Mode 1 & 2: Transparent Floating Orb ("bubble") or Response-Only Speech Bubble ("bubble_chat")
+  if (windowMode === "bubble" || windowMode === "bubble_chat") {
     return (
       <FloatingBubble
+        mode={windowMode}
+        theme={theme}
         bridge={bridge}
         runtime={runtime}
-        onOpenPanel={() => handleSetMode("panel")}
+        handsFree={bubbleHandsFree}
+        onOpenPanel={() => {
+          stopContinuousHandsFree();
+          handleSetMode("panel");
+        }}
+        onCloseBubbleChat={() => {
+          // Dismiss reply card back to orb while keeping 5-min continuous VAD active if enabled
+          setBubbleHandsFree((prev) => ({ ...prev, replyText: "", error: null }));
+          handleSetMode("bubble");
+        }}
+        onStopVoice={stopBubbleVoiceCapture}
       />
     );
   }
@@ -179,7 +567,24 @@ export default function App() {
           runtime={runtime}
           onSetMode={handleSetMode}
           onTogglePin={handleTogglePin}
+          onToggleMicMute={handleToggleMicMute}
         />
+
+        {wakeBanner && (
+          <div className="shrink-0 flex items-center justify-between gap-2 bg-amber-500/15 border-b border-amber-500/30 px-3 py-1.5 text-[11px] text-amber-600 dark:text-amber-300">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Mic className="h-3.5 w-3.5 shrink-0 animate-pulse" />
+              <span className="truncate">{wakeBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWakeBanner(null)}
+              className="text-[10px] font-semibold underline shrink-0"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
 
         <div className="relative flex flex-1 min-h-0 overflow-hidden">
           {/* Left navigation rail (Full Workspace mode) */}
@@ -252,6 +657,7 @@ export default function App() {
                   onRefreshRuntime={refreshRuntime}
                   onMemoryMutated={bumpMemoryRevision}
                   compact={isPanel}
+                  wakeVoiceTriggerId={wakeVoiceTriggerId}
                 />
               )}
               {section === "memory" && (

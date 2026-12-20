@@ -136,6 +136,20 @@
     "adaptive_depth_enabled": true,
     "deep_max_new_tokens": 448
   },
+  "voice": {
+    "wake_word": {
+      "enabled": false,
+      "threshold": 0.5,
+      "vad_threshold": 0.35,
+      "cooldown_seconds": 2.0,
+      "device_index": null,
+      "device_name": null,
+      "model_id": "hey_cassandra_v0.1",
+      "model_path": null,
+      "pre_roll_seconds": 1.0,
+      "patience_frames": 4
+    }
+  },
   "paths": {
     "data_dir": "data",
     "journal_dir": "data/journal",
